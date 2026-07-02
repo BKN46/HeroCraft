@@ -1,0 +1,127 @@
+from __future__ import annotations
+
+from datetime import date
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from ..db import get_db
+from ..models import User, utcnow
+from ..schemas import AuthRequest, AuthResponse, ChangePasswordRequest, RegisterRequest, RenameRequest, UserPublic
+from ..security import clear_auth_cookie, get_current_user, hash_password, set_auth_cookie, verify_password
+from ..services.bootstrap import grant_initial_objects
+from ..services.battle import elo_ratings_payload, reset_daily_counters
+from ..services.economy import STAMINA_MAX, settle_stamina, stamina_next_recovery_at
+from ..services.player_objects import PLAYER_OBJECT_STORAGE_LIMIT, player_object_count
+from .objects import SYNC_DAILY_LIMIT
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+def user_public(db: Session, user: User) -> UserPublic:
+    reset_daily_counters(user)
+    settle_stamina(user)
+    return UserPublic(
+        id=user.id,
+        login=user.login,
+        nickname=user.nickname,
+        is_admin=user.is_admin,
+        is_banned=user.is_banned,
+        solo_elo=user.solo_elo,
+        team_elo=user.team_elo,
+        elo_ratings=elo_ratings_payload(user),
+        battle_chances=user.battle_chances,
+        sync_count_today=user.sync_count,
+        sync_remaining_today=max(0, SYNC_DAILY_LIMIT - user.sync_count),
+        stamina=user.stamina,
+        stamina_max=STAMINA_MAX,
+        stamina_next_recovery_at=stamina_next_recovery_at(user),
+        diamonds=user.diamonds,
+        object_storage_count=player_object_count(db, user.id),
+        object_storage_limit=PLAYER_OBJECT_STORAGE_LIMIT,
+        created_at=user.created_at,
+        last_login_at=user.last_login_at,
+    )
+
+
+@router.post("/register", response_model=AuthResponse)
+def register(payload: RegisterRequest, response: Response, db: Session = Depends(get_db)) -> AuthResponse:
+    if payload.login.strip() != payload.login or " " in payload.login:
+        raise HTTPException(status_code=400, detail="登录名不能包含空格")
+    if len(payload.password) < 8:
+        raise HTTPException(status_code=400, detail="密码至少 8 位")
+    user = User(
+        login=payload.login.lower(),
+        nickname=payload.nickname.strip(),
+        password_hash=hash_password(payload.password),
+        battle_chances_date=date.today(),
+        stamina=STAMINA_MAX,
+        stamina_updated_at=utcnow(),
+        diamonds=0,
+        sync_count_date=date.today(),
+        last_login_at=utcnow(),
+    )
+    db.add(user)
+    try:
+        db.flush()
+        grant_initial_objects(db, user)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="登录名或昵称已存在") from exc
+    set_auth_cookie(response, user.id)
+    return AuthResponse(user=user_public(db, user))
+
+
+@router.post("/login", response_model=AuthResponse)
+def login(payload: AuthRequest, response: Response, db: Session = Depends(get_db)) -> AuthResponse:
+    user = db.scalar(select(User).where(User.login == payload.login.lower()))
+    if not user or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登录名或密码错误")
+    user.last_login_at = utcnow()
+    set_auth_cookie(response, user.id)
+    db.commit()
+    return AuthResponse(user=user_public(db, user))
+
+
+@router.post("/logout")
+def logout(response: Response) -> dict[str, bool]:
+    clear_auth_cookie(response)
+    return {"ok": True}
+
+
+@router.get("/me", response_model=AuthResponse)
+def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> AuthResponse:
+    reset_daily_counters(user)
+    db.commit()
+    return AuthResponse(user=user_public(db, user))
+
+
+@router.patch("/profile", response_model=AuthResponse)
+def rename(
+    payload: RenameRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AuthResponse:
+    user.nickname = payload.nickname.strip()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="昵称已存在") from exc
+    return AuthResponse(user=user_public(db, user))
+
+
+@router.patch("/password")
+def change_password(
+    payload: ChangePasswordRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, bool]:
+    if not verify_password(payload.old_password, user.password_hash):
+        raise HTTPException(status_code=400, detail="旧密码错误")
+    user.password_hash = hash_password(payload.new_password)
+    db.commit()
+    return {"ok": True}

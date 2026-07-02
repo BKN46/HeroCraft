@@ -1,0 +1,207 @@
+import { KeyRound, Save } from "lucide-react";
+import { type FormEvent, useEffect, useState } from "react";
+import { api } from "../../api";
+import { DESKTOP_OBJECT_CARD_SCALE_STORAGE_KEY, MAX_OBJECT_CARD_SCALE, MIN_OBJECT_CARD_SCALE, MOBILE_OBJECT_CARD_SCALE_STORAGE_KEY, clamp, eloPairText, errorText, rankedBackgrounds } from "../../shared/common";
+import type { User } from "../../types";
+
+export function AccountPanel({
+  user,
+  mobileObjectCardScale,
+  desktopObjectCardScale,
+  onMobileObjectCardScaleChanged,
+  onDesktopObjectCardScaleChanged,
+  onUserChanged,
+  onToast
+}: {
+  user: User;
+  mobileObjectCardScale: number;
+  desktopObjectCardScale: number;
+  onMobileObjectCardScaleChanged: (scale: number) => void;
+  onDesktopObjectCardScaleChanged: (scale: number) => void;
+  onUserChanged: (user: User) => void;
+  onToast: (message: string) => void;
+}) {
+  const [nickname, setNickname] = useState(user.nickname);
+  const [oldPassword, setOldPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [profileError, setProfileError] = useState("");
+  const [passwordError, setPasswordError] = useState("");
+  const [profileLoading, setProfileLoading] = useState(false);
+  const [passwordLoading, setPasswordLoading] = useState(false);
+
+  useEffect(() => {
+    setNickname(user.nickname);
+  }, [user.nickname]);
+
+  async function submitProfile(event: FormEvent) {
+    event.preventDefault();
+    setProfileError("");
+    setProfileLoading(true);
+    try {
+      const response = await api.updateProfile(nickname);
+      onUserChanged(response.user);
+      onToast("昵称已更新");
+    } catch (err) {
+      setProfileError(errorText(err));
+    } finally {
+      setProfileLoading(false);
+    }
+  }
+
+  async function submitPassword(event: FormEvent) {
+    event.preventDefault();
+    setPasswordError("");
+    if (newPassword !== confirmPassword) {
+      setPasswordError("两次输入的新密码不一致");
+      return;
+    }
+    setPasswordLoading(true);
+    try {
+      await api.changePassword(oldPassword, newPassword);
+      setOldPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      onToast("密码已更新");
+    } catch (err) {
+      setPasswordError(errorText(err));
+    } finally {
+      setPasswordLoading(false);
+    }
+  }
+
+  function changeObjectCardScale(storageKey: string, onChanged: (scale: number) => void, rawValue: string) {
+    const nextScale = clamp(Number(rawValue) / 100, MIN_OBJECT_CARD_SCALE, MAX_OBJECT_CARD_SCALE);
+    onChanged(nextScale);
+    try {
+      window.localStorage.setItem(storageKey, String(nextScale));
+    } catch {
+      onToast("显示偏好保存失败");
+    }
+  }
+
+  return (
+    <section className="panel-column">
+      <div className="section-heading">
+        <h2>账号设置</h2>
+      </div>
+      <div className="account-grid">
+        <form className="account-panel" onSubmit={submitProfile}>
+          <h3>个人资料</h3>
+          <label>
+            登录名
+            <input value={user.login} disabled />
+          </label>
+          <label>
+            昵称
+            <input
+              value={nickname}
+              onChange={(event) => setNickname(event.target.value)}
+              minLength={2}
+              maxLength={40}
+              required
+              disabled={profileLoading}
+            />
+          </label>
+          <div className="account-stat-row">
+            {rankedBackgrounds.map((background) => (
+              <span key={background}>{eloPairText(user, background)}</span>
+            ))}
+            <span>钻石 {user.diamonds}</span>
+            <span>体力 {user.stamina}/{user.stamina_max}</span>
+            <span>战斗次数 {user.battle_chances}</span>
+          </div>
+          {profileError && <p className="form-error">{profileError}</p>}
+          <button className="primary-button" disabled={profileLoading || nickname.trim() === user.nickname}>
+            <Save size={18} />
+            {profileLoading ? "保存中" : "保存资料"}
+          </button>
+        </form>
+
+        <form className="account-panel" onSubmit={submitPassword}>
+          <h3>修改密码</h3>
+          <label>
+            旧密码
+            <input
+              value={oldPassword}
+              onChange={(event) => setOldPassword(event.target.value)}
+              minLength={8}
+              type="password"
+              required
+              disabled={passwordLoading}
+            />
+          </label>
+          <label>
+            新密码
+            <input
+              value={newPassword}
+              onChange={(event) => setNewPassword(event.target.value)}
+              minLength={8}
+              type="password"
+              required
+              disabled={passwordLoading}
+            />
+          </label>
+          <label>
+            确认新密码
+            <input
+              value={confirmPassword}
+              onChange={(event) => setConfirmPassword(event.target.value)}
+              minLength={8}
+              type="password"
+              required
+              disabled={passwordLoading}
+            />
+          </label>
+          {passwordError && <p className="form-error">{passwordError}</p>}
+          <button className="primary-button" disabled={passwordLoading}>
+            <KeyRound size={18} />
+            {passwordLoading ? "更新中" : "更新密码"}
+          </button>
+        </form>
+
+        <section className="account-panel display-preferences-panel">
+          <h3>显示偏好</h3>
+          <label className="range-control">
+            <span>移动端卡片大小</span>
+            <input
+              type="range"
+              min="70"
+              max="150"
+              step="5"
+              value={Math.round(mobileObjectCardScale * 100)}
+              onChange={(event) =>
+                changeObjectCardScale(MOBILE_OBJECT_CARD_SCALE_STORAGE_KEY, onMobileObjectCardScaleChanged, event.target.value)
+              }
+            />
+            <strong>{Math.round(mobileObjectCardScale * 100)}%</strong>
+          </label>
+          <label className="range-control">
+            <span>桌面端卡片大小</span>
+            <input
+              type="range"
+              min="70"
+              max="150"
+              step="5"
+              value={Math.round(desktopObjectCardScale * 100)}
+              onChange={(event) =>
+                changeObjectCardScale(DESKTOP_OBJECT_CARD_SCALE_STORAGE_KEY, onDesktopObjectCardScaleChanged, event.target.value)
+              }
+            />
+            <strong>{Math.round(desktopObjectCardScale * 100)}%</strong>
+          </label>
+          <button
+            className="text-button compact-action"
+            onClick={() => {
+              changeObjectCardScale(MOBILE_OBJECT_CARD_SCALE_STORAGE_KEY, onMobileObjectCardScaleChanged, "100");
+              changeObjectCardScale(DESKTOP_OBJECT_CARD_SCALE_STORAGE_KEY, onDesktopObjectCardScaleChanged, "100");
+            }}
+          >
+            重置显示偏好
+          </button>
+        </section>
+      </div>
+    </section>
+  );
+}
+

@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+
+from sqlalchemy import (
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    LargeBinary,
+    String,
+    Text,
+    Index,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from .db import Base
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (
+        Index("ix_users_solo_elo_id", "solo_elo", "id"),
+        Index("ix_users_team_elo_id", "team_elo", "id"),
+        Index("ix_users_solo_reality_elo_id", "solo_reality_elo", "id"),
+        Index("ix_users_solo_history_elo_id", "solo_history_elo", "id"),
+        Index("ix_users_solo_fantasy_elo_id", "solo_fantasy_elo", "id"),
+        Index("ix_users_team_reality_elo_id", "team_reality_elo", "id"),
+        Index("ix_users_team_history_elo_id", "team_history_elo", "id"),
+        Index("ix_users_team_fantasy_elo_id", "team_fantasy_elo", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    login: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    nickname: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(256))
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
+    solo_elo: Mapped[int] = mapped_column(Integer, default=1000)
+    team_elo: Mapped[int] = mapped_column(Integer, default=1000)
+    solo_reality_elo: Mapped[int] = mapped_column(Integer, default=1000)
+    solo_history_elo: Mapped[int] = mapped_column(Integer, default=1000)
+    solo_fantasy_elo: Mapped[int] = mapped_column(Integer, default=1000)
+    team_reality_elo: Mapped[int] = mapped_column(Integer, default=1000)
+    team_history_elo: Mapped[int] = mapped_column(Integer, default=1000)
+    team_fantasy_elo: Mapped[int] = mapped_column(Integer, default=1000)
+    battle_chances: Mapped[int] = mapped_column(Integer, default=5)
+    battle_chances_date: Mapped[date] = mapped_column(Date, default=date.today)
+    stamina: Mapped[int] = mapped_column(Integer, default=30)
+    stamina_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    diamonds: Mapped[int] = mapped_column(Integer, default=0)
+    sync_count: Mapped[int] = mapped_column(Integer, default=0)
+    sync_count_date: Mapped[date] = mapped_column(Date, default=date.today)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class GameObject(Base):
+    __tablename__ = "objects"
+    __table_args__ = (
+        UniqueConstraint("name", "type", name="uq_object_name_type"),
+        Index("ix_objects_type_name", "type", "name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), index=True)
+    emoji: Mapped[str] = mapped_column(String(64))
+    type: Mapped[str] = mapped_column(String(24), index=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    character_summary: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    background: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    specialty: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    weakness: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
+    ban_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    banned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    banned_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    first_discoverer_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    first_discoverer_nickname: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Recipe(Base):
+    __tablename__ = "recipes"
+    __table_args__ = (
+        UniqueConstraint("operation", "ingredient_a_id", "ingredient_b_id", name="uq_recipe_operation_pair"),
+        Index("ix_recipes_updated_id", "updated_at", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    operation: Mapped[str] = mapped_column(String(16), default="add")
+    ingredient_a_id: Mapped[int] = mapped_column(ForeignKey("objects.id"), index=True)
+    ingredient_b_id: Mapped[int] = mapped_column(ForeignKey("objects.id"), index=True)
+    result_object_id: Mapped[int | None] = mapped_column(ForeignKey("objects.id"), nullable=True)
+    failed: Mapped[bool] = mapped_column(Boolean, default=False)
+    failure_reason: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    llm_raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    llm_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PlayerDiscovery(Base):
+    __tablename__ = "player_discoveries"
+    __table_args__ = (UniqueConstraint("user_id", "object_id", name="uq_player_object"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    object_id: Mapped[int] = mapped_column(ForeignKey("objects.id"), index=True)
+    method: Mapped[str] = mapped_column(String(24), default="system")
+    discovered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ObjectCategory(Base):
+    __tablename__ = "object_categories"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_object_category_user_name"),
+        Index("ix_object_categories_user_name", "user_id", "name"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    name: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class ObjectCategoryAssignment(Base):
+    __tablename__ = "object_category_assignments"
+    __table_args__ = (
+        UniqueConstraint("user_id", "object_id", "category_id", name="uq_object_category_assignment"),
+        Index("ix_object_category_assignments_user_object", "user_id", "object_id"),
+        Index("ix_object_category_assignments_user_category", "user_id", "category_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    object_id: Mapped[int] = mapped_column(ForeignKey("objects.id"), index=True)
+    category_id: Mapped[int] = mapped_column(ForeignKey("object_categories.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PlayerBitmap(Base):
+    __tablename__ = "player_bitmaps"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    bits: Mapped[bytes] = mapped_column(LargeBinary, default=b"")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PlazaDisplay(Base):
+    __tablename__ = "plaza_displays"
+    __table_args__ = (
+        UniqueConstraint("user_id", name="uq_plaza_display_user"),
+        Index("ix_plaza_displays_object_updated", "object_id", "updated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    object_id: Mapped[int] = mapped_column(ForeignKey("objects.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class PlazaCraftUse(Base):
+    __tablename__ = "plaza_craft_uses"
+    __table_args__ = (
+        Index("ix_plaza_craft_uses_user_date", "user_id", "usage_date"),
+        Index("ix_plaza_craft_uses_hotness", "display_user_id", "display_object_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    display_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    display_object_id: Mapped[int] = mapped_column(ForeignKey("objects.id"), index=True)
+    plaza_display_id: Mapped[int | None] = mapped_column(ForeignKey("plaza_displays.id"), nullable=True)
+    operation: Mapped[str] = mapped_column(String(16), default="add")
+    result_status: Mapped[str] = mapped_column(String(16), default="pending")
+    result_object_id: Mapped[int | None] = mapped_column(ForeignKey("objects.id"), nullable=True)
+    usage_date: Mapped[date] = mapped_column(Date, default=date.today, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Loadout(Base):
+    __tablename__ = "loadouts"
+    __table_args__ = (UniqueConstraint("user_id", "mode", name="uq_loadout_user_mode"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    mode: Mapped[str] = mapped_column(String(12), index=True)
+    data_json: Mapped[str] = mapped_column(Text)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class Battle(Base):
+    __tablename__ = "battles"
+    __table_args__ = (
+        Index("ix_battles_attacker_created", "attacker_id", "created_at"),
+        Index("ix_battles_defender_created", "defender_id", "created_at"),
+        Index("ix_battles_mode_created", "mode", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attacker_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    defender_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    mode: Mapped[str] = mapped_column(String(12), index=True)
+    battle_type: Mapped[str] = mapped_column(String(16), index=True)
+    background_pool: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
+    attacker_snapshot: Mapped[str] = mapped_column(Text)
+    defender_snapshot: Mapped[str] = mapped_column(Text)
+    environment: Mapped[str] = mapped_column(String(80))
+    weather: Mapped[str] = mapped_column(String(80))
+    winner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    summary: Mapped[str] = mapped_column(String(500))
+    attacker_elo_before: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    attacker_elo_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    defender_elo_before: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    defender_elo_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    llm_raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    llm_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    trophy_status: Mapped[str] = mapped_column(String(24), default="not_applicable")
+    trophy_object_id: Mapped[int | None] = mapped_column(ForeignKey("objects.id"), nullable=True)
+    trophy_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Season(Base):
+    __tablename__ = "seasons"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    month: Mapped[str] = mapped_column(String(7), unique=True, index=True)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(16), default="active", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SeasonStanding(Base):
+    __tablename__ = "season_standings"
+    __table_args__ = (
+        UniqueConstraint("season_id", "user_id", "mode", "background_pool", name="uq_season_user_mode_background"),
+        Index("ix_season_standings_season_mode_background_rank", "season_id", "mode", "background_pool", "rank"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    season_id: Mapped[int] = mapped_column(ForeignKey("seasons.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    mode: Mapped[str] = mapped_column(String(12), index=True)
+    background_pool: Mapped[str] = mapped_column(String(20), default="现实", index=True)
+    final_elo: Mapped[int] = mapped_column(Integer)
+    rank: Mapped[int] = mapped_column(Integer)
+    archived_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class LeaderboardCache(Base):
+    __tablename__ = "leaderboard_caches"
+    __table_args__ = (UniqueConstraint("season_id", "mode", "background_pool", name="uq_leaderboard_season_mode_background"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    season_id: Mapped[int] = mapped_column(ForeignKey("seasons.id"), index=True)
+    mode: Mapped[str] = mapped_column(String(12), index=True)
+    background_pool: Mapped[str] = mapped_column(String(20), default="现实", index=True)
+    entries_json: Mapped[str] = mapped_column(Text)
+    generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class DailyContest(Base):
+    __tablename__ = "daily_contests"
+    __table_args__ = (
+        UniqueConstraint("contest_date", name="uq_daily_contest_date"),
+        Index("ix_daily_contests_date", "contest_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    contest_date: Mapped[date] = mapped_column(Date)
+    title: Mapped[str] = mapped_column(String(120))
+    description: Mapped[str] = mapped_column(Text)
+    judging_goal: Mapped[str] = mapped_column(String(240))
+    constraints_json: Mapped[str] = mapped_column(Text)
+    llm_raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    llm_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    leaderboard_version: Mapped[int] = mapped_column(Integer, default=0)
+    reward_status: Mapped[str] = mapped_column(String(24), default="pending")
+    reward_payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reward_granted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class DailyContestSubmission(Base):
+    __tablename__ = "daily_contest_submissions"
+    __table_args__ = (
+        Index("ix_daily_contest_submissions_contest_rank", "contest_id", "entered_leaderboard", "final_rank"),
+        Index("ix_daily_contest_submissions_user_contest", "user_id", "contest_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    contest_id: Mapped[int] = mapped_column(ForeignKey("daily_contests.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_nickname: Mapped[str] = mapped_column(String(40))
+    object_id: Mapped[int] = mapped_column(ForeignKey("objects.id"), index=True)
+    object_snapshot_json: Mapped[str] = mapped_column(Text)
+    eligible: Mapped[bool] = mapped_column(Boolean, default=False)
+    entered_leaderboard: Mapped[bool] = mapped_column(Boolean, default=False)
+    final_rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    judge_comment: Mapped[str] = mapped_column(Text)
+    comparison_json: Mapped[str] = mapped_column(Text)
+    leaderboard_version: Mapped[int] = mapped_column(Integer, default=0)
+    llm_raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    llm_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reward_status: Mapped[str] = mapped_column(String(24), default="pending")
+    reward_payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reward_granted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class FriendRequest(Base):
+    __tablename__ = "friend_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    from_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    to_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class Friendship(Base):
+    __tablename__ = "friendships"
+    __table_args__ = (UniqueConstraint("user_a_id", "user_b_id", name="uq_friend_pair"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_a_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_b_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Message(Base):
+    __tablename__ = "messages"
+    __table_args__ = (Index("ix_messages_user_created", "user_id", "created_at"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(24), index=True)
+    title: Mapped[str] = mapped_column(String(120))
+    body: Mapped[str] = mapped_column(Text)
+    related_battle_id: Mapped[int | None] = mapped_column(ForeignKey("battles.id"), nullable=True)
+    read: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RedemptionCode(Base):
+    __tablename__ = "redemption_codes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch: Mapped[str] = mapped_column(String(80), index=True)
+    code: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    reward_chances: Mapped[int] = mapped_column(Integer, default=1)
+    reward_diamonds: Mapped[int] = mapped_column(Integer, default=1000)
+    redeemed_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    redeemed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    disabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RedemptionCodeBatch(Base):
+    __tablename__ = "redemption_code_batches"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    batch: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    note: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    reward_chances: Mapped[int] = mapped_column(Integer, default=1)
+    reward_diamonds: Mapped[int] = mapped_column(Integer, default=1000)
+    count: Mapped[int] = mapped_column(Integer, default=0)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    disabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class AdminAudit(Base):
+    __tablename__ = "admin_audits"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    admin_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    action: Mapped[str] = mapped_column(String(80), index=True)
+    target: Mapped[str] = mapped_column(String(120))
+    detail_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

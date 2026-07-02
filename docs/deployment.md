@@ -1,0 +1,234 @@
+# 部署与启动指南
+
+本文档覆盖本地直接启动和单机生产部署。当前项目不依赖 Docker；所有命令默认在 `/ssd/herocraft` 执行。
+
+## 本地启动
+
+### 1. 安装依赖
+
+后端：
+
+```bash
+cd /ssd/herocraft
+python -m venv .venv
+source .venv/bin/activate
+pip install -r backend/requirements.txt
+```
+
+前端：
+
+```bash
+cd /ssd/herocraft/frontend
+npm install
+```
+
+### 2. 配置环境变量
+
+复制模板：
+
+```bash
+cd /ssd/herocraft
+cp .env.example .env
+```
+
+后端不会自动读取 `.env` 文件；本地 shell 启动前需要显式导入：
+
+```bash
+cd /ssd/herocraft
+set -a
+source .env
+set +a
+```
+
+默认建议保持 `HEROCRAFT_LLM_MOCK=true`，这样本地测试和开发不会消耗真实 LLM 额度。接入真实 DeepSeek 时设置：
+
+```bash
+DEEPSEEK_API_KEY=...
+HEROCRAFT_LLM_MOCK=false
+```
+
+### 3. 数据库迁移
+
+```bash
+cd /ssd/herocraft
+alembic -c backend/alembic.ini upgrade head
+```
+
+默认 SQLite 文件位于 `data/herocraft.db`。如果设置了 `HEROCRAFT_DATABASE_URL`，迁移、后端、备份脚本都必须使用同一个值。
+
+### 4. 启动后端
+
+```bash
+cd /ssd/herocraft
+set -a; source .env; set +a
+python -m uvicorn backend.app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+健康检查：
+
+```bash
+curl http://localhost:8000/health
+```
+
+OpenAPI：
+
+```text
+http://localhost:8000/docs
+```
+
+### 5. 启动前端
+
+如果需要覆盖 API 地址，确保启动前已经导出 `VITE_API_BASE_URL`：
+
+```bash
+cd /ssd/herocraft
+set -a; source .env; set +a
+cd frontend
+npm run dev
+```
+
+默认前端地址：
+
+```text
+http://localhost:5173
+```
+
+当前线上约定：
+
+- `http://toogle.club:36024`：Nginx 托管的生产静态资源，不随源码热更新变化。
+- `http://toogle.club:36034`：Vite dev 测试服务，用于前端开发验收。
+- `http://toogle.club:36025`：后端 API 与健康检查端口。
+
+## 生产部署
+
+### 环境变量
+
+生产环境至少应配置：
+
+```bash
+HEROCRAFT_DATABASE_URL=sqlite:////var/lib/herocraft/herocraft.db
+HEROCRAFT_SECRET_KEY=<long-random-secret>
+HEROCRAFT_CORS_ORIGINS=https://game.example.com
+DEEPSEEK_API_KEY=<deepseek-key>
+HEROCRAFT_LLM_MOCK=false
+HEROCRAFT_LLM_MODEL=deepseek-v4-pro
+HEROCRAFT_ADMIN_LOGIN=admin
+HEROCRAFT_ADMIN_PASSWORD=<bootstrap-password>
+HEROCRAFT_ADMIN_NICKNAME=管理员
+VITE_API_BASE_URL=https://game.example.com/api
+```
+
+不要把生产 `.env` 提交到仓库。`HEROCRAFT_SECRET_KEY` 更换会让旧登录 cookie 失效。
+
+### 静态资源构建
+
+```bash
+cd /ssd/herocraft
+set -a; source .env; set +a
+cd frontend
+npm ci
+VITE_API_BASE_URL=/api npm run build
+restorecon -Rv /ssd/herocraft/frontend/dist
+```
+
+构建产物位于 `frontend/dist/`，由 Nginx 静态托管。生产站使用 `/api` 同源反代到后端，因此生产 build 必须使用 `VITE_API_BASE_URL=/api`。在启用 SELinux 的主机上，`frontend/dist` 需要 `httpd_sys_content_t` 上下文；已配置持久规则后每次构建运行 `restorecon -Rv /ssd/herocraft/frontend/dist` 即可恢复。
+
+测试前端继续使用 Vite dev 服务：
+
+```bash
+cd /ssd/herocraft/frontend
+VITE_API_BASE_URL=http://toogle.club:36025/api \
+npm run dev -- --host 0.0.0.0 --port 36034 --strictPort
+```
+
+### 后端进程
+
+示例启动：
+
+```bash
+cd /ssd/herocraft
+source .venv/bin/activate
+set -a; source .env; set +a
+alembic -c backend/alembic.ini upgrade head
+python -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+生产建议用 systemd、supervisor 或同等进程管理器托管，并把环境变量注入到服务环境中。单机 SQLite 部署只运行一个后端写进程最简单；多进程部署前需要重新评估内存缓存、进程内锁和指标聚合策略。
+
+### SQLite 文件与备份
+
+建议将数据库放在持久化目录，例如：
+
+```text
+/var/lib/herocraft/herocraft.db
+```
+
+目录需要后端进程可读写。备份使用在线备份脚本：
+
+```bash
+cd /ssd/herocraft
+set -a; source .env; set +a
+python backend/scripts/backup_database.py --dest /var/backups/herocraft
+```
+
+恢复前先停止后端进程，再替换 SQLite 文件并运行：
+
+```bash
+alembic -c backend/alembic.ini upgrade head
+python backend/scripts/check_consistency.py
+```
+
+### 反向代理
+
+Nginx 示例：
+
+```nginx
+server {
+    listen 36024;
+    server_name _;
+
+    root /ssd/herocraft/frontend/dist;
+    index index.html;
+
+    location /assets/ {
+        try_files $uri =404;
+        expires 1y;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:36025/api/;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location /health {
+        proxy_pass http://127.0.0.1:36025/health;
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
+```
+
+线上生产入口为 `toogle.club:36024`，测试前端入口为 `toogle.club:36034`。`HEROCRAFT_CORS_ORIGINS` 需要包含测试前端来源；生产静态站走同源 `/api`，不依赖 CORS。
+
+## 发布前检查
+
+```bash
+cd /ssd/herocraft
+pytest -q backend/tests
+cd frontend && VITE_API_BASE_URL=/api npm run build
+restorecon -Rv /ssd/herocraft/frontend/dist
+cd /ssd/herocraft
+alembic -c backend/alembic.ini upgrade head
+python backend/scripts/check_consistency.py
+nginx -t
+curl http://localhost:36025/health
+curl -I http://localhost:36024/
+```
+
+这些命令全部通过后，再切换流量或重启生产进程。

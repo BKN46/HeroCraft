@@ -1,0 +1,287 @@
+import type {
+  Battle,
+  BattleMode,
+  CraftIngredientSource,
+  CraftOperation,
+  CraftFailureListResponse,
+  CraftResponse,
+  DailyContestSubmitResponse,
+  DailyContestTodayResponse,
+  AdminDailyContestUpdateResponse,
+  AdminPlayerActionResponse,
+  Friend,
+  AdminRecipeListResponse,
+  AdminCodeBatch,
+  AdminAuditListResponse,
+  AdminMetrics,
+  AdminPlayerListResponse,
+  GameObject,
+  LeaderboardEntry,
+  LeaderboardResponse,
+  Loadout,
+  LoadoutMember,
+  Message,
+  ObjectDetail,
+  ObjectCategory,
+  ObjectDestroyResponse,
+  ObjectListResponse,
+  PlazaDisplayListResponse,
+  PlazaStatus,
+  RankedBackground,
+  User
+} from "./types";
+
+const DEFAULT_API_BASE =
+  typeof window === "undefined" ? "http://localhost:36025/api" : `${window.location.protocol}//${window.location.hostname}:36025/api`;
+const API_BASE = import.meta.env.VITE_API_BASE_URL ?? DEFAULT_API_BASE;
+let unauthorizedHandler: (() => void) | null = null;
+let recoverableErrorHandler: ((message: string, error: ApiError) => void) | null = null;
+
+export type ApiRequestOptions = {
+  signal?: AbortSignal;
+  suppressRecoverableError?: boolean;
+};
+
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
+export function setRecoverableErrorHandler(handler: ((message: string, error: ApiError) => void) | null): void {
+  recoverableErrorHandler = handler;
+}
+
+export function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+function shouldShowRecoverableError(status: number): boolean {
+  return status === 0 || status === 408 || status === 429 || status >= 500;
+}
+
+function emitRecoverableError(error: ApiError, options: ApiRequestOptions): void {
+  if (!options.suppressRecoverableError && shouldShowRecoverableError(error.status)) {
+    recoverableErrorHandler?.(error.message, error);
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}, options: ApiRequestOptions = {}): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      signal: options.signal ?? init.signal,
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        ...(init.headers ?? {})
+      }
+    });
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    const apiError = new ApiError(0, "网络连接失败，请稍后重试");
+    emitRecoverableError(apiError, options);
+    throw apiError;
+  }
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      unauthorizedHandler?.();
+    }
+    let message = response.statusText;
+    try {
+      const body = await response.json();
+      message = body.detail ?? body.error ?? message;
+    } catch {
+      // keep status text
+    }
+    const error = new ApiError(response.status, message);
+    emitRecoverableError(error, options);
+    throw error;
+  }
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  return response.json() as Promise<T>;
+}
+
+export const api = {
+  register: (login: string, nickname: string, password: string, options?: ApiRequestOptions) =>
+    request<{ user: User }>("/auth/register", {
+      method: "POST",
+      body: JSON.stringify({ login, nickname, password })
+    }, options),
+  login: (login: string, password: string, options?: ApiRequestOptions) =>
+    request<{ user: User }>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ login, password })
+    }, options),
+  logout: (options?: ApiRequestOptions) => request<{ ok: boolean }>("/auth/logout", { method: "POST" }, options),
+  me: (options?: ApiRequestOptions) => request<{ user: User }>("/auth/me", {}, options),
+  updateProfile: (nickname: string, options?: ApiRequestOptions) =>
+    request<{ user: User }>("/auth/profile", {
+      method: "PATCH",
+      body: JSON.stringify({ nickname })
+    }, options),
+  changePassword: (old_password: string, new_password: string, options?: ApiRequestOptions) =>
+    request<{ ok: boolean }>("/auth/password", {
+      method: "PATCH",
+      body: JSON.stringify({ old_password, new_password })
+    }, options),
+  objects: (params = "", options?: ApiRequestOptions) => request<ObjectListResponse>(`/objects/mine${params}`, {}, options),
+  objectDetail: (objectId: number, options?: ApiRequestOptions) => request<ObjectDetail>(`/objects/${objectId}`, {}, options),
+  objectCategories: (options?: ApiRequestOptions) => request<ObjectCategory[]>("/object-categories", {}, options),
+  createObjectCategory: (name: string, options?: ApiRequestOptions) =>
+    request<ObjectCategory>("/object-categories", {
+      method: "POST",
+      body: JSON.stringify({ name })
+    }, options),
+  renameObjectCategory: (categoryId: number, name: string, options?: ApiRequestOptions) =>
+    request<ObjectCategory>(`/object-categories/${categoryId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name })
+    }, options),
+  deleteObjectCategory: (categoryId: number, options?: ApiRequestOptions) =>
+    request<{ ok: boolean }>(`/object-categories/${categoryId}`, { method: "DELETE" }, options),
+  updateObjectCategories: (objectId: number, categoryIds: number[], options?: ApiRequestOptions) =>
+    request<GameObject>(`/objects/${objectId}/categories`, {
+      method: "PUT",
+      body: JSON.stringify({ category_ids: categoryIds })
+    }, options),
+  destroyObject: (objectId: number, options?: ApiRequestOptions) =>
+    request<ObjectDestroyResponse>(`/objects/${objectId}`, { method: "DELETE" }, options),
+  syncPull: (page = 1, pageSize = 200, options?: ApiRequestOptions) => request<{ items: GameObject[]; page: number; page_size: number; total: number; sync_count_today: number }>(`/sync/pull?page=${page}&page_size=${pageSize}`, {}, options),
+  craft: (ingredientIds: number[], operation: CraftOperation = "add", options?: ApiRequestOptions) =>
+    request<CraftResponse>("/craft", {
+      method: "POST",
+      body: JSON.stringify({ ingredient_ids: ingredientIds, operation })
+    }, options),
+  plazaCraft: (ingredientSources: CraftIngredientSource[], operation: CraftOperation = "add", options?: ApiRequestOptions) =>
+    request<CraftResponse>("/craft", {
+      method: "POST",
+      body: JSON.stringify({ ingredient_sources: ingredientSources, operation })
+    }, options),
+  craftFailures: (options?: ApiRequestOptions) => request<CraftFailureListResponse>("/craft/failures", {}, options),
+  plazaStatus: (options?: ApiRequestOptions) => request<PlazaStatus>("/plaza/status", {}, options),
+  plazaDisplays: (params = "", options?: ApiRequestOptions) => request<PlazaDisplayListResponse>(`/plaza/displays${params}`, {}, options),
+  setPlazaDisplay: (object_id: number, options?: ApiRequestOptions) =>
+    request<PlazaStatus>("/plaza/display", {
+      method: "PUT",
+      body: JSON.stringify({ object_id })
+    }, options),
+  clearPlazaDisplay: (options?: ApiRequestOptions) =>
+    request<PlazaStatus>("/plaza/display", { method: "DELETE" }, options),
+  loadouts: (options?: ApiRequestOptions) => request<Loadout[]>("/loadouts", {}, options),
+  saveLoadout: (mode: BattleMode, members: LoadoutMember[], options?: ApiRequestOptions) =>
+    request<Loadout>(`/loadouts/${mode}`, {
+      method: "PUT",
+      body: JSON.stringify({ members })
+    }, options),
+  startBattle: (mode: BattleMode, battle_type: "ranked" | "casual", options?: ApiRequestOptions) =>
+    request<Battle>("/battles/match", {
+      method: "POST",
+      body: JSON.stringify({ mode, battle_type })
+    }, options),
+  friendBattle: (friend_id: number, mode: BattleMode, options?: ApiRequestOptions) =>
+    request<Battle>("/battles/friend", {
+      method: "POST",
+      body: JSON.stringify({ friend_id, mode })
+    }, options),
+  battles: (options?: ApiRequestOptions) => request<Battle[]>("/battles/mine", {}, options),
+  battleDetail: (battleId: number, options?: ApiRequestOptions) => request<Battle>(`/battles/${battleId}`, {}, options),
+  leaderboard: (mode: BattleMode, background: RankedBackground = "现实", options?: ApiRequestOptions) =>
+    request<LeaderboardEntry[]>(`/leaderboard/${mode}?background=${encodeURIComponent(background)}`, {}, options),
+  leaderboardSnapshot: (mode: BattleMode, background: RankedBackground = "现实", options?: ApiRequestOptions) =>
+    request<LeaderboardResponse>(`/leaderboard/${mode}/snapshot?background=${encodeURIComponent(background)}`, {}, options),
+  dailyContestToday: (options?: ApiRequestOptions) =>
+    request<DailyContestTodayResponse>("/daily-contest/today", {}, options),
+  submitDailyContest: (object_id: number, options?: ApiRequestOptions) =>
+    request<DailyContestSubmitResponse>("/daily-contest/submit", {
+      method: "POST",
+      body: JSON.stringify({ object_id })
+    }, options),
+  friends: (options?: ApiRequestOptions) => request<Friend[]>("/friends", {}, options),
+  searchFriends: (q: string, options?: ApiRequestOptions) => request<Array<{ id: number; nickname: string }>>(`/friends/search?q=${encodeURIComponent(q)}`, {}, options),
+  sendFriendRequest: (to_user_id: number, options?: ApiRequestOptions) =>
+    request<{ request_id: number }>("/friends/requests", {
+      method: "POST",
+      body: JSON.stringify({ to_user_id })
+    }, options),
+  incomingRequests: (options?: ApiRequestOptions) => request<Array<{ id: number; from_user_id: number; from_nickname: string }>>("/friends/requests", {}, options),
+  acceptFriend: (request_id: number, options?: ApiRequestOptions) =>
+    request<{ ok: boolean }>("/friends/requests/accept", {
+      method: "POST",
+      body: JSON.stringify({ request_id })
+    }, options),
+  rejectFriend: (request_id: number, options?: ApiRequestOptions) =>
+    request<{ ok: boolean }>("/friends/requests/reject", {
+      method: "POST",
+      body: JSON.stringify({ request_id })
+    }, options),
+  messages: (options?: ApiRequestOptions) => request<Message[]>("/messages", {}, options),
+  markMessageRead: (messageId: number, options?: ApiRequestOptions) => request<{ ok: boolean }>(`/messages/${messageId}/read`, { method: "POST" }, options),
+  redeem: (code: string, options?: ApiRequestOptions) =>
+    request<{ reward_diamonds: number; diamonds: number; stamina: number; battle_chances: number }>("/codes/redeem", {
+      method: "POST",
+      body: JSON.stringify({ code })
+    }, options),
+  exchangeWallet: (target: "stamina" | "battle_chance", amount: number, options?: ApiRequestOptions) =>
+    request<{ target: "stamina" | "battle_chance"; amount: number; cost_diamonds: number; diamonds: number; stamina: number; stamina_max: number; stamina_next_recovery_at?: string | null; battle_chances: number }>("/wallet/exchange", {
+      method: "POST",
+      body: JSON.stringify({ target, amount })
+    }, options),
+  createCodes: (batch: string, count: number, reward_diamonds: number, note?: string, options?: ApiRequestOptions) =>
+    request<{ batch: string; codes: string[] }>("/admin/codes/batches", {
+      method: "POST",
+      body: JSON.stringify({ batch, count, reward_diamonds, note })
+    }, options),
+  adminCodeBatches: (options?: ApiRequestOptions) => request<AdminCodeBatch[]>("/admin/codes/batches", {}, options),
+  adminRecipes: (params = "", options?: ApiRequestOptions) => request<AdminRecipeListResponse>(`/admin/recipes${params}`, {}, options),
+  adminFailRecipe: (recipeId: number, failure_reason: string, options?: ApiRequestOptions) =>
+    request(`/admin/recipes/${recipeId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ failed: true, failure_reason })
+    }, options),
+  adminRegenerateRecipe: (recipeId: number, options?: ApiRequestOptions) =>
+    request(`/admin/recipes/${recipeId}/regenerate`, {
+      method: "POST"
+    }, options),
+  adminUpdateObject: (
+    objectId: number,
+    payload: { is_banned?: boolean; ban_reason?: string | null },
+    options?: ApiRequestOptions
+  ) =>
+    request<GameObject>(`/admin/objects/${objectId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload)
+    }, options),
+  adminUpdateDailyContest: (
+    payload: { title: string; description: string; judging_goal: string; constraints: string[] },
+    options?: ApiRequestOptions
+  ) =>
+    request<AdminDailyContestUpdateResponse>("/admin/daily-contest/today", {
+      method: "PATCH",
+      body: JSON.stringify(payload)
+    }, options),
+  adminPlayers: (params = "", options?: ApiRequestOptions) => request<AdminPlayerListResponse>(`/admin/players${params}`, {}, options),
+  adminAddPlayerDiamonds: (userId: number, amount: number, note?: string, options?: ApiRequestOptions) =>
+    request<AdminPlayerActionResponse>(`/admin/players/${userId}/diamonds`, {
+      method: "POST",
+      body: JSON.stringify({ amount, note })
+    }, options),
+  adminResetPlayerPassword: (userId: number, new_password: string, options?: ApiRequestOptions) =>
+    request<AdminPlayerActionResponse>(`/admin/players/${userId}/password/reset`, {
+      method: "POST",
+      body: JSON.stringify({ new_password })
+    }, options),
+  adminAudits: (params = "", options?: ApiRequestOptions) => request<AdminAuditListResponse>(`/admin/audits${params}`, {}, options),
+  adminMetrics: (options?: ApiRequestOptions) => request<AdminMetrics>("/admin/metrics", {}, options)
+};

@@ -1,0 +1,2 @@
+"""HeroCraft backend package."""
+

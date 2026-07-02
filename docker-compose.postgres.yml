@@ -1,0 +1,21 @@
+services:
+  herocraft-postgres:
+    image: postgres:16
+    container_name: herocraft-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: herocraft
+      POSTGRES_USER: herocraft_app
+      POSTGRES_PASSWORD: ${HEROCRAFT_POSTGRES_PASSWORD:?set HEROCRAFT_POSTGRES_PASSWORD}
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - herocraft_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U herocraft_app -d herocraft"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  herocraft_postgres_data:

@@ -1,0 +1,655 @@
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+
+ObjectType = Literal["element", "item", "equipment", "creature", "concept"]
+ObjectBackground = Literal["现实", "历史", "幻想", "神话"]
+RankedBackground = Literal["现实", "历史", "幻想"]
+BattleMode = Literal["solo", "team"]
+BattleType = Literal["ranked", "casual", "friend"]
+CraftOperation = Literal["add", "subtract"]
+CraftIngredientSourceType = Literal["owned", "plaza"]
+PlazaDisplaySort = Literal["hot", "recent"]
+TrophyStatus = Literal["not_applicable", "granted", "no_candidate"]
+
+
+class ErrorResponse(BaseModel):
+    error: str
+    detail: str | None = None
+
+
+class EloRatings(BaseModel):
+    solo: dict[str, int]
+    team: dict[str, int]
+
+
+class UserPublic(BaseModel):
+    id: int
+    login: str
+    nickname: str
+    is_admin: bool
+    is_banned: bool = False
+    solo_elo: int
+    team_elo: int
+    elo_ratings: EloRatings
+    battle_chances: int
+    sync_count_today: int
+    sync_remaining_today: int
+    stamina: int
+    stamina_max: int
+    stamina_next_recovery_at: datetime | None = None
+    diamonds: int
+    object_storage_count: int
+    object_storage_limit: int
+    created_at: datetime
+    last_login_at: datetime | None = None
+
+
+class AuthRequest(BaseModel):
+    login: str = Field(min_length=3, max_length=80)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class RegisterRequest(AuthRequest):
+    nickname: str = Field(min_length=2, max_length=40)
+
+
+class AuthResponse(BaseModel):
+    user: UserPublic
+
+
+class RenameRequest(BaseModel):
+    nickname: str = Field(min_length=2, max_length=40)
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str = Field(min_length=8, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class GameObjectOut(BaseModel):
+    id: int
+    name: str
+    emoji: str
+    type: ObjectType
+    description: str | None = None
+    character_summary: str | None = None
+    background: ObjectBackground | None = None
+    specialty: str | None = None
+    weakness: str | None = None
+    is_banned: bool = False
+    ban_reason: str | None = None
+    banned_at: datetime | None = None
+    banned_by_user_id: int | None = None
+    first_discoverer_nickname: str | None = None
+    created_at: datetime
+    discovered_at: datetime | None = None
+    category_ids: list[int] = Field(default_factory=list)
+
+
+class ObjectCategoryOut(BaseModel):
+    id: int
+    name: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class ObjectCategoryWriteRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=32)
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("category name must not be empty")
+        if len(normalized) > 32:
+            raise ValueError("category name is too long")
+        return normalized
+
+
+class ObjectCategoryAssignmentRequest(BaseModel):
+    category_ids: list[int] = Field(default_factory=list)
+
+    @field_validator("category_ids")
+    @classmethod
+    def ids_must_be_positive(cls, value: list[int]) -> list[int]:
+        if any(item <= 0 for item in value):
+            raise ValueError("category ids must be positive")
+        return list(dict.fromkeys(value))
+
+
+class CraftSourceOut(BaseModel):
+    operation: CraftOperation = "add"
+    ingredient_a: GameObjectOut
+    ingredient_b: GameObjectOut
+
+
+class ObjectDetailOut(GameObjectOut):
+    craft_sources: list[CraftSourceOut] = Field(default_factory=list)
+
+
+class ObjectListResponse(BaseModel):
+    items: list[GameObjectOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class ObjectDestroyResponse(BaseModel):
+    ok: bool
+    destroyed_object_id: int
+    object_storage_count: int
+    object_storage_limit: int
+
+
+class CraftIngredientSource(BaseModel):
+    object_id: int
+    source: CraftIngredientSourceType = "owned"
+    plaza_display_id: int | None = None
+
+    @field_validator("object_id")
+    @classmethod
+    def object_id_must_be_positive(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("object id must be positive")
+        return value
+
+    @field_validator("plaza_display_id")
+    @classmethod
+    def plaza_display_id_must_be_positive(cls, value: int | None) -> int | None:
+        if value is not None and value <= 0:
+            raise ValueError("plaza display id must be positive")
+        return value
+
+
+class CraftRequest(BaseModel):
+    ingredient_ids: list[int] | None = Field(default=None, min_length=2, max_length=2)
+    ingredient_sources: list[CraftIngredientSource] | None = Field(default=None, min_length=2, max_length=2)
+    operation: CraftOperation = "add"
+
+    @field_validator("ingredient_ids")
+    @classmethod
+    def ids_must_be_positive(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return value
+        if any(item <= 0 for item in value):
+            raise ValueError("object ids must be positive")
+        return value
+
+
+class CraftResponse(BaseModel):
+    success: bool
+    result: GameObjectOut | None = None
+    failure_reason: str | None = None
+    cached: bool
+    new_discovery: bool = False
+    first_discovery: bool = False
+    plaza_craft_remaining_today: int | None = None
+
+
+class CraftFailureOut(BaseModel):
+    id: int
+    operation: CraftOperation = "add"
+    ingredient_a: GameObjectOut
+    ingredient_b: GameObjectOut
+    failure_reason: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CraftFailureListResponse(BaseModel):
+    items: list[CraftFailureOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class PlazaDisplayOut(BaseModel):
+    id: int
+    user_id: int
+    nickname: str
+    object: GameObjectOut
+    hotness: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class PlazaStatusResponse(BaseModel):
+    unlocked: bool
+    discovered_count: int
+    required_discoveries: int
+    daily_limit: int
+    used_today: int
+    remaining_today: int
+    my_display: PlazaDisplayOut | None = None
+
+
+class PlazaDisplayListResponse(BaseModel):
+    items: list[PlazaDisplayOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class PlazaDisplaySetRequest(BaseModel):
+    object_id: int = Field(gt=0)
+
+
+class LoadoutMember(BaseModel):
+    character_id: int
+    equipment_ids: list[int] = Field(default_factory=list, max_length=2)
+
+
+class LoadoutSaveRequest(BaseModel):
+    members: list[LoadoutMember]
+
+
+class LoadoutOut(BaseModel):
+    mode: BattleMode
+    members: list[LoadoutMember]
+    updated_at: datetime | None = None
+
+
+class SyncPullResponse(BaseModel):
+    items: list[GameObjectOut]
+    page: int
+    page_size: int
+    total: int
+    sync_count_today: int
+
+
+class BattleStartRequest(BaseModel):
+    mode: BattleMode
+    battle_type: Literal["ranked", "casual"] = "casual"
+
+
+class FriendChallengeRequest(BaseModel):
+    friend_id: int
+    mode: BattleMode
+
+
+class BattleTrophyObjectOut(BaseModel):
+    id: int
+    name: str
+    emoji: str
+    type: ObjectType
+    description: str | None = None
+    character_summary: str | None = None
+    background: ObjectBackground | None = None
+    specialty: str | None = None
+    weakness: str | None = None
+    is_banned: bool = False
+    ban_reason: str | None = None
+    banned_at: datetime | None = None
+    banned_by_user_id: int | None = None
+
+
+class BattleTrophyOut(BaseModel):
+    status: TrophyStatus
+    object: BattleTrophyObjectOut | None = None
+    reason: str | None = None
+
+
+class BattleOut(BaseModel):
+    id: int
+    mode: BattleMode
+    battle_type: BattleType
+    background_pool: ObjectBackground | None = None
+    attacker_id: int
+    defender_id: int
+    winner_user_id: int
+    environment: str
+    weather: str
+    summary: str
+    attacker_elo_before: int | None
+    attacker_elo_after: int | None
+    defender_elo_before: int | None
+    defender_elo_after: int | None
+    llm_raw_response: str | None = None
+    llm_latency_ms: int | None = None
+    attacker_snapshot: dict | None = None
+    defender_snapshot: dict | None = None
+    trophy: BattleTrophyOut
+    created_at: datetime
+
+
+class LeaderboardEntry(BaseModel):
+    rank: int
+    user_id: int
+    nickname: str
+    elo: int
+    wins: int = 0
+    losses: int = 0
+
+
+class LeaderboardResponse(BaseModel):
+    mode: BattleMode
+    background: RankedBackground
+    season_month: str
+    generated_at: datetime
+    entries: list[LeaderboardEntry]
+    current_player: LeaderboardEntry | None = None
+
+
+class DailyContestThemeOut(BaseModel):
+    id: int
+    contest_date: str
+    title: str
+    description: str
+    judging_goal: str
+    constraints: list[str]
+    reward_status: str
+    created_at: datetime
+
+
+class DailyContestEntryObject(BaseModel):
+    id: int
+    name: str
+    emoji: str
+    type: ObjectType
+    description: str | None = None
+    background: ObjectBackground | None = None
+    is_banned: bool = False
+
+
+class DailyContestLeaderboardEntry(BaseModel):
+    rank: int
+    submission_id: int
+    user_id: int
+    nickname: str
+    object: DailyContestEntryObject
+    judge_comment: str
+    created_at: datetime
+
+
+class DailyContestSubmissionOut(BaseModel):
+    id: int
+    object: DailyContestEntryObject
+    eligible: bool
+    entered_leaderboard: bool
+    final_rank: int | None = None
+    judge_comment: str
+    comparison: list[str]
+    created_at: datetime
+
+
+class DailyContestTodayResponse(BaseModel):
+    contest: DailyContestThemeOut
+    leaderboard: list[DailyContestLeaderboardEntry]
+    my_remaining_submissions: int
+    my_submission_limit: int
+    my_submissions: list[DailyContestSubmissionOut]
+
+
+class DailyContestSubmitRequest(BaseModel):
+    object_id: int = Field(gt=0)
+
+
+class DailyContestSubmitResponse(DailyContestTodayResponse):
+    submission: DailyContestSubmissionOut
+
+
+class AdminDailyContestUpdateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+    description: str = Field(min_length=1, max_length=240)
+    judging_goal: str = Field(min_length=1, max_length=160)
+    constraints: list[str] = Field(min_length=2, max_length=4)
+
+
+class AdminDailyContestUpdateResponse(BaseModel):
+    contest: DailyContestThemeOut
+    cleared_submissions: int
+
+
+class SeasonOut(BaseModel):
+    id: int
+    month: str
+    starts_at: datetime
+    ends_at: datetime
+    status: str
+    archived_at: datetime | None = None
+
+
+class SeasonStandingOut(BaseModel):
+    season_month: str
+    mode: BattleMode
+    background: RankedBackground
+    rank: int
+    user_id: int
+    nickname: str
+    final_elo: int
+    archived_at: datetime
+
+
+class FriendSearchResult(BaseModel):
+    id: int
+    nickname: str
+
+
+class FriendRequestCreate(BaseModel):
+    to_user_id: int
+
+
+class FriendRequestAction(BaseModel):
+    request_id: int
+
+
+class FriendOut(BaseModel):
+    id: int
+    nickname: str
+    solo_elo: int
+    team_elo: int
+    elo_ratings: EloRatings
+
+
+class MessageOut(BaseModel):
+    id: int
+    kind: str
+    title: str
+    body: str
+    related_battle_id: int | None
+    read: bool
+    created_at: datetime
+
+
+class MessageReadResponse(BaseModel):
+    ok: bool
+
+
+class RedeemRequest(BaseModel):
+    code: str = Field(min_length=3, max_length=80)
+
+
+class RedeemResponse(BaseModel):
+    reward_diamonds: int
+    diamonds: int
+    stamina: int
+    battle_chances: int
+
+
+class AdminCodeBatchRequest(BaseModel):
+    batch: str = Field(min_length=2, max_length=80)
+    count: int = Field(ge=1, le=500)
+    reward_diamonds: int = Field(ge=1, le=1_000_000)
+    expires_at: datetime | None = None
+    note: str | None = Field(default=None, max_length=240)
+
+
+class AdminCodeBatchResponse(BaseModel):
+    batch: str
+    codes: list[str]
+
+
+class AdminCodeOut(BaseModel):
+    id: int
+    batch: str
+    code: str
+    reward_chances: int
+    reward_diamonds: int
+    redeemed_by_user_id: int | None = None
+    redeemed_at: datetime | None = None
+    expires_at: datetime | None = None
+    disabled: bool
+    created_at: datetime
+
+
+class AdminCodeListResponse(BaseModel):
+    items: list[AdminCodeOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class AdminCodeBatchOut(BaseModel):
+    id: int
+    batch: str
+    note: str | None = None
+    reward_chances: int
+    reward_diamonds: int
+    count: int
+    expires_at: datetime | None = None
+    disabled: bool
+    created_at: datetime
+
+
+class AdminDisableCodeRequest(BaseModel):
+    disabled: bool = True
+
+
+class AdminRecipeOut(BaseModel):
+    id: int
+    operation: CraftOperation = "add"
+    ingredient_a: GameObjectOut
+    ingredient_b: GameObjectOut
+    result: GameObjectOut | None = None
+    failed: bool
+    failure_reason: str | None = None
+    llm_raw_response: str | None = None
+    llm_latency_ms: int | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class AdminRecipeListResponse(BaseModel):
+    items: list[AdminRecipeOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class AdminObjectUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    emoji: str | None = Field(default=None, min_length=1, max_length=16)
+    type: ObjectType | None = None
+    description: str | None = None
+    character_summary: str | None = Field(default=None, max_length=50)
+    background: ObjectBackground | None = None
+    specialty: str | None = Field(default=None, max_length=120)
+    weakness: str | None = Field(default=None, max_length=120)
+    is_banned: bool | None = None
+    ban_reason: str | None = Field(default=None, max_length=500)
+
+
+class AdminRecipeUpdateRequest(BaseModel):
+    failed: bool | None = None
+    result_object_id: int | None = None
+    failure_reason: str | None = Field(default=None, max_length=240)
+
+
+class AdminRegenerateRecipeResponse(BaseModel):
+    recipe: AdminRecipeOut
+    first_discovery: bool
+
+
+class AdminPlayerOut(BaseModel):
+    id: int
+    login: str
+    nickname: str
+    is_admin: bool
+    is_banned: bool
+    solo_elo: int
+    team_elo: int
+    elo_ratings: EloRatings
+    battle_chances: int
+    stamina: int
+    stamina_max: int
+    stamina_next_recovery_at: datetime | None = None
+    diamonds: int
+    discovered_count: int
+    battle_count: int
+    friend_count: int
+    created_at: datetime
+    updated_at: datetime
+    last_login_at: datetime | None = None
+
+
+class AdminPlayerListResponse(BaseModel):
+    items: list[AdminPlayerOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class AdminAddDiamondsRequest(BaseModel):
+    amount: int = Field(ge=1, le=1_000_000)
+    note: str | None = Field(default=None, max_length=240)
+
+
+class AdminResetPasswordRequest(BaseModel):
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class AdminPlayerActionResponse(BaseModel):
+    player: AdminPlayerOut
+
+
+class WalletExchangeRequest(BaseModel):
+    target: Literal["stamina", "battle_chance"]
+    amount: int = Field(ge=1, le=1000)
+
+
+class WalletExchangeResponse(BaseModel):
+    target: Literal["stamina", "battle_chance"]
+    amount: int
+    cost_diamonds: int
+    diamonds: int
+    stamina: int
+    stamina_max: int
+    stamina_next_recovery_at: datetime | None = None
+    battle_chances: int
+
+
+class AdminAuditOut(BaseModel):
+    id: int
+    admin_user_id: int
+    admin_nickname: str | None = None
+    action: str
+    target: str
+    detail_json: str
+    created_at: datetime
+
+
+class AdminAuditListResponse(BaseModel):
+    items: list[AdminAuditOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class AdminMetricTimer(BaseModel):
+    count: int
+    total_ms: float
+    avg_ms: float
+    max_ms: float
+
+
+class AdminMetricsResponse(BaseModel):
+    started_at: datetime
+    uptime_seconds: int
+    counters: dict[str, int]
+    timers: dict[str, AdminMetricTimer]
