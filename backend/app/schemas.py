@@ -85,9 +85,12 @@ class GameObjectOut(BaseModel):
     ban_reason: str | None = None
     banned_at: datetime | None = None
     banned_by_user_id: int | None = None
+    first_discoverer_id: int | None = None
     first_discoverer_nickname: str | None = None
     created_at: datetime
     discovered_at: datetime | None = None
+    discovery_method: str | None = None
+    is_first_discoverer: bool = False
     category_ids: list[int] = Field(default_factory=list)
 
 
@@ -112,6 +115,30 @@ class ObjectCategoryWriteRequest(BaseModel):
         return normalized
 
 
+class AutoObjectCategoryRequest(ObjectCategoryWriteRequest):
+    requirement: str = Field(min_length=1, max_length=50)
+
+    @field_validator("requirement")
+    @classmethod
+    def normalize_requirement(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("category requirement must not be empty")
+        if len(normalized) > 50:
+            raise ValueError("category requirement is too long")
+        return normalized
+
+
+class AutoObjectCategoryResponse(BaseModel):
+    category: ObjectCategoryOut
+    cost_diamonds: int
+    diamonds: int
+    evaluated_count: int
+    matched_count: int
+    assigned_count: int
+    matched_object_ids: list[int] = Field(default_factory=list)
+
+
 class ObjectCategoryAssignmentRequest(BaseModel):
     category_ids: list[int] = Field(default_factory=list)
 
@@ -121,6 +148,41 @@ class ObjectCategoryAssignmentRequest(BaseModel):
         if any(item <= 0 for item in value):
             raise ValueError("category ids must be positive")
         return list(dict.fromkeys(value))
+
+
+class ObjectGroupPreference(BaseModel):
+    id: str = ""
+    object_ids: list[int] = Field(default_factory=list, max_length=200)
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def normalize_id(cls, value: object) -> str:
+        return value.strip()[:64] if isinstance(value, str) else ""
+
+    @field_validator("object_ids")
+    @classmethod
+    def object_ids_must_be_positive(cls, value: list[int]) -> list[int]:
+        return list(dict.fromkeys(item for item in value if item > 0))
+
+
+class ObjectPreferencePayload(BaseModel):
+    category_tab_order: list[str] = Field(default_factory=list, max_length=200)
+    object_order: list[int] = Field(default_factory=list, max_length=5000)
+    object_groups: list[ObjectGroupPreference] = Field(default_factory=list, max_length=500)
+
+    @field_validator("category_tab_order")
+    @classmethod
+    def tab_ids_must_be_short(cls, value: list[str]) -> list[str]:
+        return [item.strip() for item in value if item.strip() and len(item.strip()) <= 48]
+
+    @field_validator("object_order")
+    @classmethod
+    def object_ids_must_be_positive(cls, value: list[int]) -> list[int]:
+        return list(dict.fromkeys(item for item in value if item > 0))
+
+
+class ObjectPreferenceOut(ObjectPreferencePayload):
+    updated_at: datetime | None = None
 
 
 class CraftSourceOut(BaseModel):
@@ -226,6 +288,8 @@ class PlazaStatusResponse(BaseModel):
     daily_limit: int
     used_today: int
     remaining_today: int
+    purchased_today: int = 0
+    next_purchase_cost: int = 1000
     my_display: PlazaDisplayOut | None = None
 
 
@@ -404,6 +468,13 @@ class AdminDailyContestUpdateRequest(BaseModel):
 class AdminDailyContestUpdateResponse(BaseModel):
     contest: DailyContestThemeOut
     cleared_submissions: int
+
+
+class AdminPlazaDisplayRemoveResponse(BaseModel):
+    ok: bool
+    removed_display_id: int
+    user_id: int
+    object_id: int
 
 
 class SeasonOut(BaseModel):
@@ -586,6 +657,7 @@ class AdminPlayerOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     last_login_at: datetime | None = None
+    last_login_ip: str | None = None
 
 
 class AdminPlayerListResponse(BaseModel):
@@ -609,12 +681,12 @@ class AdminPlayerActionResponse(BaseModel):
 
 
 class WalletExchangeRequest(BaseModel):
-    target: Literal["stamina", "battle_chance"]
+    target: Literal["stamina", "battle_chance", "plaza_craft"]
     amount: int = Field(ge=1, le=1000)
 
 
 class WalletExchangeResponse(BaseModel):
-    target: Literal["stamina", "battle_chance"]
+    target: Literal["stamina", "battle_chance", "plaza_craft"]
     amount: int
     cost_diamonds: int
     diamonds: int
@@ -622,11 +694,16 @@ class WalletExchangeResponse(BaseModel):
     stamina_max: int
     stamina_next_recovery_at: datetime | None = None
     battle_chances: int
+    plaza_craft_daily_limit: int
+    plaza_craft_used_today: int
+    plaza_craft_remaining_today: int
+    plaza_craft_purchased_today: int
+    plaza_craft_next_cost: int
 
 
 class AdminAuditOut(BaseModel):
     id: int
-    admin_user_id: int
+    admin_user_id: int | None
     admin_nickname: str | None = None
     action: str
     target: str
@@ -648,8 +725,20 @@ class AdminMetricTimer(BaseModel):
     max_ms: float
 
 
+class AdminDbPoolMetrics(BaseModel):
+    status: str
+    size: int | None = None
+    checked_in: int | None = None
+    checked_out: int | None = None
+    overflow: int | None = None
+    checkout_wait_avg_ms: float = 0
+    checkout_wait_max_ms: float = 0
+    timeout_count: int = 0
+
+
 class AdminMetricsResponse(BaseModel):
     started_at: datetime
     uptime_seconds: int
     counters: dict[str, int]
     timers: dict[str, AdminMetricTimer]
+    db_pool: AdminDbPoolMetrics

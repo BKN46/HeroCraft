@@ -24,7 +24,7 @@ npm run dev
 
 默认前端地址是 `http://localhost:5173`，后端 API 是 `http://localhost:8000/api`。
 
-当前线上部署约定：`http://toogle.club:36024` 是 Nginx 托管的生产静态站，`http://toogle.club:36034` 是前端 Vite 测试服务，后端 API 运行在 `http://toogle.club:36025`。
+当前线上部署约定：`http://toogle.club:36024` 是 Nginx 托管的生产静态站，`http://herocraft.toogle.club` 可通过 CDN 访问同一站点，`http://toogle.club:36034` 是前端 Vite 测试服务；浏览器端 API 统一走当前来源的 `/api`。
 
 ## 验证
 

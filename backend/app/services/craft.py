@@ -4,6 +4,8 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
+from threading import RLock
+from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import HTTPException, status
@@ -11,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..db import release_connection
-from ..models import GameObject, PlazaCraftUse, Recipe, User
+from ..models import GameObject, ObjectCategoryAssignment, PlazaCraftUse, Recipe, User
 from .bitmap import has_object
 from .llm import LLMObjectResult, generate_craft_result
 from .language import to_simplified_text
@@ -27,7 +29,7 @@ from .plaza import (
     plaza_remaining_today,
 )
 from .rate_limit import check_player_rate_limit
-from .runtime_logging import log_event, log_exception_event
+from .runtime_logging import log_event
 
 CraftOperation = Literal["add", "subtract"]
 RecipeCacheKey = tuple[str, int, int]
@@ -48,6 +50,7 @@ class PlazaIngredientInput:
 
 
 recipe_cache: dict[RecipeCacheKey, RecipeCacheValue] = {}
+_recipe_cache_lock = RLock()
 recipe_locks: dict[RecipeCacheKey, asyncio.Lock] = {}
 locks_guard = asyncio.Lock()
 
@@ -64,15 +67,33 @@ def recipe_cache_key(operation: CraftOperation, a_id: int, b_id: int) -> RecipeC
 
 
 def load_recipe_cache(db: Session) -> None:
-    recipe_cache.clear()
+    loaded: dict[RecipeCacheKey, RecipeCacheValue] = {}
     for recipe in db.scalars(select(Recipe)).all():
         operation = recipe.operation if recipe.operation in {"add", "subtract"} else "add"
         key = recipe_cache_key(operation, recipe.ingredient_a_id, recipe.ingredient_b_id)  # type: ignore[arg-type]
-        recipe_cache[key] = RecipeCacheValue(
+        loaded[key] = RecipeCacheValue(
             failed=recipe.failed,
             result_object_id=recipe.result_object_id,
             failure_reason=to_simplified_text(recipe.failure_reason),
         )
+    with _recipe_cache_lock:
+        recipe_cache.clear()
+        recipe_cache.update(loaded)
+
+
+def get_recipe_cache_value(key: RecipeCacheKey) -> RecipeCacheValue | None:
+    with _recipe_cache_lock:
+        return recipe_cache.get(key)
+
+
+def set_recipe_cache_value(key: RecipeCacheKey, value: RecipeCacheValue) -> None:
+    with _recipe_cache_lock:
+        recipe_cache[key] = value
+
+
+def recipe_cache_snapshot() -> dict[RecipeCacheKey, RecipeCacheValue]:
+    with _recipe_cache_lock:
+        return dict(recipe_cache)
 
 
 async def _get_lock(key: RecipeCacheKey) -> asyncio.Lock:
@@ -97,6 +118,17 @@ def _safe_expunge(db: Session, *objects: GameObject) -> None:
     for obj in {id(item): item for item in objects}.values():
         if obj in db:
             db.expunge(obj)
+
+
+def _llm_object_snapshot(obj: GameObject) -> GameObject:
+    return SimpleNamespace(
+        id=obj.id,
+        name=obj.name,
+        emoji=obj.emoji,
+        type=obj.type,
+        description=obj.description,
+        background=obj.background,
+    )  # type: ignore[return-value]
 
 
 def _object_from_llm(db: Session, user: User, result: LLMObjectResult) -> tuple[GameObject, bool]:
@@ -139,6 +171,43 @@ def _response_from_cache(db: Session, user: User, cache_value: RecipeCacheValue)
         return None, False, _banned_result_failure_reason(obj)
     new_discovery = grant_discovery(db, user, obj, "recipe_cache")
     return obj, new_discovery, None
+
+
+def _shared_category_ids_for_ingredients(db: Session, user_id: int, left_id: int, right_id: int) -> list[int]:
+    rows = db.execute(
+        select(ObjectCategoryAssignment.object_id, ObjectCategoryAssignment.category_id).where(
+            ObjectCategoryAssignment.user_id == user_id,
+            ObjectCategoryAssignment.object_id.in_([left_id, right_id]),
+        )
+    ).all()
+    categories_by_object: dict[int, set[int]] = {left_id: set(), right_id: set()}
+    for object_id, category_id in rows:
+        categories_by_object.setdefault(object_id, set()).add(category_id)
+    shared = categories_by_object.get(left_id, set()) & categories_by_object.get(right_id, set())
+    return sorted(shared)
+
+
+def _inherit_shared_categories(db: Session, user_id: int, result_object_id: int, category_ids: list[int]) -> list[int]:
+    if not category_ids:
+        return []
+    existing_ids = set(
+        db.scalars(
+            select(ObjectCategoryAssignment.category_id).where(
+                ObjectCategoryAssignment.user_id == user_id,
+                ObjectCategoryAssignment.object_id == result_object_id,
+                ObjectCategoryAssignment.category_id.in_(category_ids),
+            )
+        ).all()
+    )
+    inherited: list[int] = []
+    for category_id in category_ids:
+        if category_id in existing_ids:
+            continue
+        db.add(ObjectCategoryAssignment(user_id=user_id, object_id=result_object_id, category_id=category_id))
+        inherited.append(category_id)
+    if inherited:
+        db.flush()
+    return inherited
 
 
 def _record_plaza_use(
@@ -239,13 +308,15 @@ async def craft_objects(
     a, b = _get_ingredients(db, user, key, plaza_input)
     ensure_object_not_banned(a, "合成")
     ensure_object_not_banned(b, "合成")
+    shared_category_ids = _shared_category_ids_for_ingredients(db, user.id, key[1], key[2])
 
-    cached = recipe_cache.get(key)
+    cached = get_recipe_cache_value(key)
     if cached:
         increment("craft.cache_hits")
         obj, new_discovery, failure_reason = _response_from_cache(db, user, cached)
         success = obj is not None
         if success:
+            _inherit_shared_categories(db, user.id, obj.id, shared_category_ids)
             spend_stamina_for_successful_craft(user)
         _finish_plaza_use(db, plaza_use, "success" if success else "failed", obj.id if obj else None)
         if plaza_use is not None and not success:
@@ -264,6 +335,8 @@ async def craft_objects(
         }
 
     ensure_can_add_discovery(db, user)
+    llm_a = _llm_object_snapshot(a)
+    llm_b = _llm_object_snapshot(b)
     _safe_expunge(db, a, b)
     release_connection(db)
     lock = await _get_lock(key)
@@ -274,15 +347,17 @@ async def craft_objects(
         observe("craft.lock_wait_ms", wait_ms)
         if was_locked or wait_ms > 0:
             log_event(logging.INFO, "craft.lock_wait", operation=operation, pair=key[1:], wait_ms=wait_ms)
-        cached = recipe_cache.get(key)
+        cached = get_recipe_cache_value(key)
         if cached:
             increment("craft.cache_hits")
             user = db.get(User, user_id)
             if user is None:
                 raise HTTPException(status_code=401, detail="登录状态已失效")
+            shared_category_ids = _shared_category_ids_for_ingredients(db, user.id, key[1], key[2])
             obj, new_discovery, failure_reason = _response_from_cache(db, user, cached)
             success = obj is not None
             if success:
+                _inherit_shared_categories(db, user.id, obj.id, shared_category_ids)
                 spend_stamina_for_successful_craft(user)
             plaza_use = _reload_plaza_use(db, plaza_use)
             _finish_plaza_use(db, plaza_use, "success" if success else "failed", obj.id if obj else None)
@@ -301,14 +376,16 @@ async def craft_objects(
 
         increment("craft.cache_misses")
         try:
-            timed = await generate_craft_result(a, b, operation)
+            timed = await generate_craft_result(llm_a, llm_b, operation)
         except RuntimeError as exc:
             increment("craft.errors")
-            log_exception_event(
+            log_event(
+                logging.ERROR,
                 "craft.generation_failed",
-                exc,
                 operation=operation,
                 pair=key[1:],
+                error_type=type(exc).__name__,
+                failure_reason=str(exc),
             )
             plaza_use = _reload_plaza_use(db, plaza_use)
             _finish_plaza_use(db, plaza_use, "error")
@@ -319,6 +396,7 @@ async def craft_objects(
         if user is None:
             raise HTTPException(status_code=401, detail="登录状态已失效")
         _validate_ingredients_after_generation(db, user, key, plaza_input)
+        shared_category_ids = _shared_category_ids_for_ingredients(db, user.id, key[1], key[2])
         a = db.get(GameObject, key[1])
         b = db.get(GameObject, key[2])
         if a is None or b is None:
@@ -351,7 +429,7 @@ async def craft_objects(
             plaza_use = _reload_plaza_use(db, plaza_use)
             _finish_plaza_use(db, plaza_use, "failed")
             db.commit()
-            recipe_cache[key] = RecipeCacheValue(True, None, result.failure_reason)
+            set_recipe_cache_value(key, RecipeCacheValue(True, None, result.failure_reason))
             return {
                 "success": False,
                 "operation": operation,
@@ -390,7 +468,7 @@ async def craft_objects(
             plaza_use = _reload_plaza_use(db, plaza_use)
             _finish_plaza_use(db, plaza_use, "failed")
             db.commit()
-            recipe_cache[key] = RecipeCacheValue(True, None, failure_reason)
+            set_recipe_cache_value(key, RecipeCacheValue(True, None, failure_reason))
             return {
                 "success": False,
                 "operation": operation,
@@ -404,6 +482,7 @@ async def craft_objects(
         obj, first_discovery = _object_from_llm(db, user, result)
         increment("craft.successes")
         new_discovery = grant_discovery(db, user, obj, "craft")
+        inherited_category_ids = _inherit_shared_categories(db, user.id, obj.id, shared_category_ids)
         spend_stamina_for_successful_craft(user)
         log_event(
             logging.INFO,
@@ -415,6 +494,7 @@ async def craft_objects(
             latency_ms=timed.latency_ms,
             first_discovery=first_discovery,
             new_discovery=new_discovery,
+            inherited_category_ids=inherited_category_ids,
         )
         recipe = Recipe(
             operation=operation,
@@ -430,7 +510,7 @@ async def craft_objects(
         plaza_use = _reload_plaza_use(db, plaza_use)
         _finish_plaza_use(db, plaza_use, "success", obj.id)
         db.commit()
-        recipe_cache[key] = RecipeCacheValue(False, obj.id, None)
+        set_recipe_cache_value(key, RecipeCacheValue(False, obj.id, None))
         return {
             "success": True,
             "operation": operation,

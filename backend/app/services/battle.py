@@ -12,20 +12,25 @@ from fastapi import HTTPException
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from ..models import Battle, GameObject, Loadout, Message, User
+from ..db import release_connection
+from ..models import AdminAudit, Battle, GameObject, Loadout, Message, User
 from ..schemas import BattleMode
 from .bitmap import bitmap_difference_ids, ensure_bitmap, has_object
-from .llm import LLMBattleResult, judge_battle
+from .equipment_enrichment import (
+    apply_equipment_enrichment_result,
+    load_equipment_for_enrichment,
+    loadout_equipment_for_enrichment,
+)
+from .llm import LLMBattleResult, LLMEquipmentEnrichmentResult, generate_equipment_enrichment, judge_battle
 from .metrics import increment
 from .object_bans import ensure_object_not_banned
 from .player_objects import grant_discovery
 from .runtime_logging import log_event, log_exception_event
 
-ENVIRONMENTS = ["古代竞技场", "雨后森林", "浮空遗迹", "熔岩峡谷", "海边废城", "水晶矿洞"]
-WEATHERS = ["晴朗", "暴雨", "强风", "薄雾", "雷云", "干燥热浪"]
 BACKGROUND_LEVELS = {"现实": 0, "历史": 1, "幻想": 2, "神话": 3}
 BACKGROUND_BY_LEVEL = {level: background for background, level in BACKGROUND_LEVELS.items()}
 RANKED_BACKGROUNDS = ("现实", "历史", "幻想")
+BATTLE_BACKGROUND_CORRECTION_ACTION = "battle_background_correction"
 TROPHY_NOT_APPLICABLE = "not_applicable"
 TROPHY_GRANTED = "granted"
 TROPHY_NO_CANDIDATE = "no_candidate"
@@ -42,21 +47,56 @@ MYTHIC_EQUIPMENT_KEYWORDS = (
     "女娲",
     "哪吒",
     "孙悟空",
+    "元始",
+    "天尊",
+    "玉皇",
+    "如来",
+    "阎罗",
+    "妈祖",
+    "祝融",
+    "共工",
+    "玄冥",
+    "金乌",
     "定海神针",
     "金箍棒",
     "风火轮",
     "神器",
+    "神力",
+    "神威",
     "神兵",
     "神针",
     "神斧",
     "神轮",
+    "神焰",
     "龙宫",
     "天庭",
     "开天辟地",
+    "创世",
+    "灭世",
     "镇海",
     "龙王",
 )
 FANTASY_EQUIPMENT_KEYWORDS = (
+    "反物质",
+    "真空衰变",
+    "黑洞",
+    "奇点",
+    "恒星",
+    "歼星",
+    "黑暗森林",
+    "核脉冲",
+    "超空间",
+    "曲速",
+    "星际",
+    "高达",
+    "飞船",
+    "虚空",
+    "混沌",
+    "因果",
+    "终焉",
+    "寂灭",
+    "多元宇宙",
+    "概念湮灭",
     "魔法",
     "法杖",
     "灵镜",
@@ -70,6 +110,34 @@ FANTASY_EQUIPMENT_KEYWORDS = (
     "亡灵",
     "灵",
     "圣",
+)
+ULTIMATE_EQUIPMENT_KEYWORDS = (
+    "反物质",
+    "真空衰变",
+    "黑洞",
+    "奇点",
+    "恒星",
+    "歼星",
+    "黑暗森林",
+    "超空间",
+    "多元宇宙",
+    "虚空",
+    "混沌",
+    "因果",
+    "终焉",
+    "寂灭",
+    "概念湮灭",
+    "盘古",
+    "开天辟地",
+    "神斧",
+    "神针",
+    "金箍棒",
+    "定海神针",
+    "创世",
+    "灭世",
+    "神力",
+    "神威",
+    "神器",
 )
 HISTORICAL_EQUIPMENT_KEYWORDS = (
     "古代",
@@ -92,6 +160,17 @@ LARGE_SYSTEM_EQUIPMENT_KEYWORDS = (
     "战列舰",
     "潜艇",
     "空间站",
+    "飞船",
+    "战舰",
+    "轰炸机",
+    "高达",
+    "列车",
+    "鱼雷",
+    "导弹",
+    "火炮",
+    "炮台",
+    "反应堆",
+    "引擎",
     "电站",
     "核电站",
     "发电站",
@@ -113,6 +192,81 @@ EQUIPMENT_PREREQUISITE_KEYWORDS = (
     "补给",
     "供电",
     "维护",
+)
+MYTHIC_CREATURE_KEYWORDS = (
+    "盘古",
+    "女娲",
+    "哪吒",
+    "孙悟空",
+    "齐天大圣",
+    "元始天尊",
+    "太上老君",
+    "玉皇",
+    "如来",
+    "阎罗",
+    "妈祖",
+    "祝融",
+    "共工",
+    "玄冥",
+    "金乌",
+    "龙王",
+    "神话",
+    "神明",
+    "神灵",
+    "神祇",
+    "天尊",
+    "创世",
+    "开天辟地",
+    "上古水神",
+    "太阳神",
+    "火神",
+    "水神",
+)
+FANTASY_CREATURE_KEYWORDS = (
+    "奥特曼",
+    "超人",
+    "蜘蛛侠",
+    "蝙蝠侠",
+    "赛亚人",
+    "高达",
+    "机甲",
+    "三体人",
+    "虚空",
+    "混沌",
+    "终焉",
+    "深渊",
+    "恶魔",
+    "魔王",
+    "魔神",
+    "妖",
+    "鬼",
+    "幽灵",
+    "亡灵",
+    "精灵",
+    "龙",
+    "凤凰",
+    "怪兽",
+    "幻想",
+    "梦魇",
+    "火种",
+    "赛博",
+)
+HISTORICAL_CREATURE_KEYWORDS = (
+    "历史",
+    "古代",
+    "皇帝",
+    "国王",
+    "法老",
+    "将军",
+    "骑士",
+    "武士",
+    "维京",
+    "罗马",
+    "秦始皇",
+    "凯撒",
+    "拿破仑",
+    "成吉思汗",
+    "山本五十六",
 )
 battle_locks: dict[int, asyncio.Lock] = {}
 battle_locks_guard = asyncio.Lock()
@@ -214,10 +368,94 @@ def loadout_to_snapshot(db: Session, loadout: Loadout, battle_pool: str | None =
     return {"mode": loadout.mode, "battle_pool": battle_pool, "members": members}
 
 
+def _object_text(obj: GameObject) -> str:
+    return " ".join(
+        str(value or "")
+        for value in (
+            obj.name,
+            obj.description,
+            obj.character_summary,
+            obj.specialty,
+            obj.weakness,
+        )
+    )
+
+
+def infer_creature_background(obj: GameObject) -> str | None:
+    if obj.type != "creature":
+        return None
+    text = _object_text(obj)
+    if any(keyword in text for keyword in MYTHIC_CREATURE_KEYWORDS):
+        return "神话"
+    if any(keyword in text for keyword in FANTASY_CREATURE_KEYWORDS):
+        return "幻想"
+    if any(keyword in text for keyword in HISTORICAL_CREATURE_KEYWORDS):
+        return "历史"
+    return None
+
+
+def correct_creature_background_for_battle(db: Session, obj: GameObject) -> str | None:
+    inferred = infer_creature_background(obj)
+    if inferred is None or inferred == obj.background:
+        return None
+    old_background = obj.background
+    old_level = BACKGROUND_LEVELS.get(str(old_background), -1)
+    new_level = BACKGROUND_LEVELS[inferred]
+    if new_level <= old_level:
+        return None
+    obj.background = inferred
+    db.add(
+        AdminAudit(
+            admin_user_id=None,
+            action=BATTLE_BACKGROUND_CORRECTION_ACTION,
+            target=f"object:{obj.id}",
+            detail_json=json.dumps(
+                {
+                    "object_id": obj.id,
+                    "name": obj.name,
+                    "type": obj.type,
+                    "old_background": old_background,
+                    "new_background": inferred,
+                    "reason": "战斗前审查发现生物背景明显低估，自动提升到更符合画风的背景池。",
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ),
+        )
+    )
+    log_event(
+        logging.INFO,
+        "battle.background_corrected",
+        object_id=obj.id,
+        name=obj.name,
+        old_background=old_background,
+        new_background=inferred,
+    )
+    return inferred
+
+
+def prepare_battle_objects(db: Session, loadout: Loadout) -> bool:
+    changed = False
+    data = json.loads(loadout.data_json)
+    for member in data.get("members", []):
+        character = db.get(GameObject, int(member["character_id"]))
+        if character is None:
+            raise HTTPException(status_code=400, detail="阵容成员不存在，请重新保存阵容")
+        ensure_object_not_banned(character, "出战")
+        if correct_creature_background_for_battle(db, character):
+            changed = True
+        for equipment_id in member.get("equipment_ids", []):
+            equipment = db.get(GameObject, int(equipment_id))
+            if equipment is None:
+                raise HTTPException(status_code=400, detail="装备不存在，请重新保存阵容")
+            ensure_object_not_banned(equipment, "出战")
+    return changed
+
+
 def infer_equipment_background(equipment: GameObject) -> str:
     if equipment.background in BACKGROUND_LEVELS:
         return equipment.background
-    text = f"{equipment.name} {equipment.description or ''}"
+    text = _object_text(equipment)
     if any(keyword in text for keyword in MYTHIC_EQUIPMENT_KEYWORDS):
         return "神话"
     if any(keyword in text for keyword in FANTASY_EQUIPMENT_KEYWORDS):
@@ -227,30 +465,61 @@ def infer_equipment_background(equipment: GameObject) -> str:
     return "现实"
 
 
+def equipment_effectiveness_hint(
+    inferred_background: str,
+    battle_pool: str,
+    limited_by_background: bool,
+    complex_equipment: bool,
+    text: str,
+) -> str:
+    battle_level = BACKGROUND_LEVELS.get(battle_pool, 0)
+    equipment_level = BACKGROUND_LEVELS.get(inferred_background, 0)
+    high_concept = any(keyword in text for keyword in ULTIMATE_EQUIPMENT_KEYWORDS)
+    if battle_level <= BACKGROUND_LEVELS["历史"] and high_concept:
+        return "invalid"
+    if limited_by_background or equipment_level > battle_level:
+        return "limited"
+    if complex_equipment:
+        return "conditional"
+    return "full"
+
+
 def equipment_effect_context(equipment: GameObject, character: GameObject | None, battle_pool: str) -> dict[str, Any]:
     inferred_background = infer_equipment_background(equipment)
     character_background = character.background if character and character.background in BACKGROUND_LEVELS else battle_pool
     character_level = BACKGROUND_LEVELS.get(character_background, BACKGROUND_LEVELS.get(battle_pool, 0))
     equipment_level = BACKGROUND_LEVELS.get(inferred_background, 0)
-    limited_by_background = equipment_level - character_level >= 2
+    limited_by_background = equipment_level > character_level
     equipment_name = equipment.name
     character_name = character.name if character else "未知生物"
+    text = _object_text(equipment)
     if limited_by_background:
         effect_note = (
             f"{equipment_name}被判定为{inferred_background}装备，明显高于{character_name}的{character_background}背景；"
-            "只有这种画风差距明显的情况才需要提示效果折损。"
+            "画风差距明显，必须提示效果折损，不能按完整设定威力直接生效。"
         )
     else:
         effect_note = f"{equipment_name}与{character_name}未发现明显画风断层，默认按可发挥合理效用处理。"
-    text = f"{equipment.name} {equipment.description or ''}"
     description_text = equipment.description or ""
     complex_equipment = any(keyword in text for keyword in LARGE_SYSTEM_EQUIPMENT_KEYWORDS) or any(
         keyword in description_text for keyword in EQUIPMENT_PREREQUISITE_KEYWORDS
     )
-    if limited_by_background:
+    effectiveness_hint = equipment_effectiveness_hint(
+        inferred_background,
+        battle_pool,
+        limited_by_background,
+        complex_equipment,
+        text,
+    )
+    if effectiveness_hint == "invalid":
+        usability_note = (
+            f"{character_name}使用{equipment_name}存在明显画风或战场条件断层；"
+            f"在{battle_pool}池中应判为 invalid 或仅作无效载荷，不能凭原设定威力、星际火力、魔法、神力或因果律取胜。"
+        )
+    elif limited_by_background:
         usability_note = (
             f"{character_name}使用{equipment_name}存在明显画风不匹配；"
-            "仅在这种差距清楚可见时提示效果折损。"
+            "应判为 limited，只能作为普通器物、象征物、笨重材料或有限效果发挥。"
         )
     elif complex_equipment:
         usability_note = (
@@ -265,6 +534,7 @@ def equipment_effect_context(equipment: GameObject, character: GameObject | None
         "inferred_background": inferred_background,
         "battle_pool": battle_pool,
         "effect_limited_by_background": limited_by_background,
+        "effectiveness_hint": effectiveness_hint,
         "effect_note": effect_note,
         "requires_operator_judgment": limited_by_background or complex_equipment,
         "complex_equipment": complex_equipment,
@@ -424,77 +694,131 @@ def find_match(db: Session, user: User, mode: BattleMode, attacker_loadout: Load
     )
 
 
-async def run_battle(
+def _load_battle_participants(
     db: Session,
-    attacker: User,
+    attacker_id: int,
     mode: BattleMode,
     battle_type: str,
-    defender: User | None = None,
-) -> Battle:
+    defender_id: int | None,
+    *,
+    review_objects: bool = True,
+) -> tuple[User, User, Loadout, Loadout, str]:
+    attacker = db.get(User, attacker_id)
+    if attacker is None:
+        raise HTTPException(status_code=401, detail="登录状态已失效")
     reset_daily_counters(attacker)
     if attacker.battle_chances <= 0:
         raise HTTPException(status_code=400, detail="今日对战次数已用完")
     attacker_loadout = db.scalar(select(Loadout).where(Loadout.user_id == attacker.id, Loadout.mode == mode))
     if not attacker_loadout:
         raise HTTPException(status_code=400, detail="请先设置出战阵容")
+    if review_objects:
+        prepare_battle_objects(db, attacker_loadout)
     attacker_pool = loadout_background_pool(db, attacker_loadout)
-    if defender is None:
-        defender, defender_loadout = find_match(db, attacker, mode, attacker_loadout)
+    if defender_id is None:
+        for _attempt in range(10):
+            defender, defender_loadout = find_match(db, attacker, mode, attacker_loadout)
+            if review_objects:
+                prepare_battle_objects(db, defender_loadout)
+            defender_pool = loadout_background_pool(db, defender_loadout)
+            if defender_pool == attacker_pool:
+                break
+        else:
+            raise HTTPException(status_code=404, detail=f"暂时没有{attacker_pool}池的防守阵容")
     else:
+        defender = db.get(User, defender_id)
+        if defender is None:
+            detail = "好友不存在" if battle_type == "friend" else "对手不存在"
+            raise HTTPException(status_code=404, detail=detail)
         defender_loadout = db.scalar(select(Loadout).where(Loadout.user_id == defender.id, Loadout.mode == mode))
         if not defender_loadout:
             detail = "好友尚未设置该模式阵容" if battle_type == "friend" else "对手尚未设置该模式阵容"
             raise HTTPException(status_code=400, detail=detail)
+        if review_objects:
+            prepare_battle_objects(db, defender_loadout)
         defender_pool = loadout_background_pool(db, defender_loadout)
         if defender_pool != attacker_pool:
             detail = f"双方阵容背景池不一致：{attacker_pool} vs {defender_pool}"
             raise HTTPException(status_code=400, detail=detail)
+    return attacker, defender, attacker_loadout, defender_loadout, attacker_pool
 
-    attacker.battle_chances -= 1
+
+def _prepare_battle_judgment(
+    db: Session,
+    attacker_id: int,
+    mode: BattleMode,
+    battle_type: str,
+    defender_id: int | None,
+) -> tuple[User, User, str, dict[str, Any], dict[str, Any]]:
+    attacker, defender, attacker_loadout, defender_loadout, attacker_pool = _load_battle_participants(
+        db,
+        attacker_id,
+        mode,
+        battle_type,
+        defender_id,
+    )
     attacker_snapshot = loadout_to_snapshot(db, attacker_loadout, attacker_pool)
     defender_snapshot = loadout_to_snapshot(db, defender_loadout, attacker_pool)
-    environment = random.choice(ENVIRONMENTS)
-    weather = random.choice(WEATHERS)
-    log_event(
-        logging.INFO,
-        "battle.judgment_started",
-        attacker_id=attacker.id,
-        defender_id=defender.id,
-        mode=mode,
-        battle_type=battle_type,
-        environment=environment,
-        weather=weather,
-    )
+    return attacker, defender, attacker_pool, attacker_snapshot, defender_snapshot
+
+
+async def _enrich_battle_equipment_preflight(
+    db: Session,
+    attacker_loadout: Loadout,
+    defender_loadout: Loadout,
+) -> None:
+    equipment = loadout_equipment_for_enrichment(db, [attacker_loadout, defender_loadout])
+    if not equipment:
+        return
+    equipment_ids = [int(item.id) for item in equipment]
+    release_connection(db, commit=True)
     try:
-        timed = await judge_battle(attacker_snapshot, defender_snapshot, environment, weather)
+        timed = await generate_equipment_enrichment(equipment)
     except RuntimeError as exc:
         increment("battle.failures")
         log_exception_event(
-            "battle.judgment_failed",
+            "battle.equipment_enrichment_failed",
             exc,
-            attacker_id=attacker.id,
-            defender_id=defender.id,
-            mode=mode,
-            battle_type=battle_type,
-            environment=environment,
-            weather=weather,
+            equipment_ids=equipment_ids,
         )
-        raise HTTPException(status_code=502, detail="战斗判定暂时失败，请稍后重试") from exc
+        raise HTTPException(status_code=502, detail="装备词条补齐暂时失败，请稍后重试") from exc
+    assert isinstance(timed.data, LLMEquipmentEnrichmentResult)
+    try:
+        fresh_equipment = load_equipment_for_enrichment(db, object_ids=equipment_ids, only_missing=False)
+        apply_equipment_enrichment_result(
+            db,
+            fresh_equipment,
+            timed.data,
+            source="battle_preflight",
+            raw_response=timed.raw,
+        )
+    except ValueError as exc:
+        increment("battle.failures")
+        log_exception_event(
+            "battle.equipment_enrichment_failed",
+            exc,
+            equipment_ids=equipment_ids,
+        )
+        raise HTTPException(status_code=502, detail="装备词条补齐暂时失败，请稍后重试") from exc
+
+
+def _record_battle_result(
+    db: Session,
+    attacker: User,
+    defender: User,
+    mode: BattleMode,
+    battle_type: str,
+    attacker_pool: str,
+    attacker_snapshot: dict[str, Any],
+    defender_snapshot: dict[str, Any],
+    timed,
+) -> Battle:
     result = timed.data
     assert isinstance(result, LLMBattleResult)
+    environment = result.environment
+    weather = result.weather
+    attacker.battle_chances -= 1
     winner = attacker if result.winner == "attacker" else defender
-    log_event(
-        logging.INFO,
-        "battle.judgment_finished",
-        attacker_id=attacker.id,
-        defender_id=defender.id,
-        mode=mode,
-        battle_type=battle_type,
-        winner_user_id=winner.id,
-        winner_side=result.winner,
-        latency_ms=timed.latency_ms,
-    )
-
     ranked_elo_enabled = battle_type == "ranked" and get_ranked_elo(attacker, mode, attacker_pool) is not None
     attacker_elo_before = get_ranked_elo(attacker, mode, attacker_pool) if ranked_elo_enabled else None
     defender_elo_before = get_ranked_elo(defender, mode, attacker_pool) if ranked_elo_enabled else None
@@ -514,7 +838,6 @@ async def run_battle(
 
     trophy_status, trophy_object = grant_ranked_trophy(db, attacker, defender, battle_type, winner.id == attacker.id)
     trophy_snapshot = json.dumps(object_snapshot(trophy_object), ensure_ascii=False) if trophy_object else None
-
     battle = Battle(
         attacker_id=attacker.id,
         defender_id=defender.id,
@@ -575,6 +898,17 @@ async def run_battle(
                 related_battle_id=battle.id,
             )
         )
+    log_event(
+        logging.INFO,
+        "battle.judgment_finished",
+        attacker_id=attacker.id,
+        defender_id=defender.id,
+        mode=mode,
+        battle_type=battle_type,
+        winner_user_id=winner.id,
+        winner_side=result.winner,
+        latency_ms=timed.latency_ms,
+    )
     return battle
 
 
@@ -585,21 +919,85 @@ async def run_battle_transaction(
     battle_type: str,
     defender: User | None = None,
 ) -> Battle:
+    attacker_id = attacker.id
+    selected_defender_id = defender.id if defender is not None else None
     try:
-        reset_daily_counters(attacker)
-        if attacker.battle_chances <= 0:
-            raise HTTPException(status_code=400, detail="今日对战次数已用完")
-        attacker_loadout = db.scalar(select(Loadout).where(Loadout.user_id == attacker.id, Loadout.mode == mode))
-        if not attacker_loadout:
-            raise HTTPException(status_code=400, detail="请先设置出战阵容")
-        selected_defender = defender
-        if selected_defender is None:
-            selected_defender, _ = find_match(db, attacker, mode, attacker_loadout)
+        if selected_defender_id is None:
+            _attacker, selected_defender, _attacker_loadout, _defender_loadout, _pool = _load_battle_participants(
+                db,
+                attacker_id,
+                mode,
+                battle_type,
+                None,
+            )
+            selected_defender_id = selected_defender.id
+        release_connection(db, commit=True)
 
-        async with _locked_battle_users([attacker.id, selected_defender.id]):
-            db.refresh(attacker)
-            db.refresh(selected_defender)
-            battle = await run_battle(db, attacker, mode, battle_type, defender=selected_defender)
+        async with _locked_battle_users([attacker_id, selected_defender_id]):
+            (
+                prepared_attacker,
+                prepared_defender,
+                prepared_attacker_loadout,
+                prepared_defender_loadout,
+                prepared_pool,
+            ) = _load_battle_participants(db, attacker_id, mode, battle_type, selected_defender_id)
+            await _enrich_battle_equipment_preflight(db, prepared_attacker_loadout, prepared_defender_loadout)
+            release_connection(db, commit=True)
+            (
+                prepared_attacker,
+                prepared_defender,
+                attacker_pool,
+                attacker_snapshot,
+                defender_snapshot,
+            ) = _prepare_battle_judgment(db, attacker_id, mode, battle_type, selected_defender_id)
+            if attacker_pool != prepared_pool:
+                raise HTTPException(status_code=409, detail="阵容背景池已变化，请重试战斗")
+            log_event(
+                logging.INFO,
+                "battle.judgment_started",
+                attacker_id=prepared_attacker.id,
+                defender_id=prepared_defender.id,
+                mode=mode,
+                battle_type=battle_type,
+                background_pool=attacker_pool,
+            )
+            release_connection(db, commit=True)
+            try:
+                timed = await judge_battle(attacker_snapshot, defender_snapshot)
+            except RuntimeError as exc:
+                increment("battle.failures")
+                log_exception_event(
+                    "battle.judgment_failed",
+                    exc,
+                    attacker_id=attacker_id,
+                    defender_id=selected_defender_id,
+                    mode=mode,
+                    battle_type=battle_type,
+                    background_pool=attacker_pool,
+                )
+                raise HTTPException(status_code=502, detail="战斗判定暂时失败，请稍后重试") from exc
+
+            attacker, defender, _attacker_loadout, _defender_loadout, current_pool = _load_battle_participants(
+                db,
+                attacker_id,
+                mode,
+                battle_type,
+                selected_defender_id,
+                review_objects=False,
+            )
+            if current_pool != attacker_pool:
+                raise HTTPException(status_code=409, detail="阵容背景池已变化，请重试战斗")
+            battle = _record_battle_result(
+                db,
+                attacker,
+                defender,
+                mode,
+                battle_type,
+                attacker_pool,
+                attacker_snapshot,
+                defender_snapshot,
+                timed,
+            )
             db.commit()
             db.refresh(battle)
             return battle

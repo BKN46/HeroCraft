@@ -1,14 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
+  categoryFilterToTabId,
+  createObjectGroup,
   expectedLoadoutMembers,
   filterObjectsForDailyContest,
   filterObjects,
   inferDailyContestPrefilter,
   isLoadoutValid,
   loadoutValidationMessage,
+  normalizeCategoryTabOrder,
   normalizeGameObject,
+  normalizeObjectGroups,
+  normalizeObjectOrder,
+  objectDisplayItems,
+  reorderVisibleObjectOrder,
   sortObjects,
-  sortObjectsByEmoji
+  sortObjectsByEmoji,
+  toggleVisibleSelection,
+  ungroupObjects
 } from "./gameRules";
 import type { GameObject, LoadoutMember } from "./types";
 
@@ -93,6 +102,30 @@ describe("filterObjects", () => {
     expect(filterObjects(objects, "storm", "equipment", 10).map((item) => item.id)).toEqual([2]);
     expect(filterObjects(objects, "storm", "equipment", "none")).toEqual([]);
   });
+
+  it("filters first craft objects by discovery method", () => {
+    const firstCraftObjects = objects.map((object) =>
+      object.id === 2
+        ? { ...object, is_first_discoverer: true }
+        : object.id === 5
+          ? { ...object, is_first_discoverer: true }
+          : object
+    );
+
+    expect(filterObjects(firstCraftObjects, "", "all", "first_craft").map((item) => item.id)).toEqual([2, 5]);
+  });
+
+  it("filters first craft objects by first discoverer id fallback", () => {
+    const firstCraftObjects = objects.map((object) =>
+      object.id === 2 ? { ...object, first_discoverer_id: 42, is_first_discoverer: false } : object
+    );
+
+    expect(
+      filterObjects(firstCraftObjects, "", "all", "first_craft", {
+        currentUserId: 42
+      }).map((item) => item.id)
+    ).toEqual([2]);
+  });
 });
 
 describe("daily contest object prefilter", () => {
@@ -174,6 +207,134 @@ describe("object normalization and sorting", () => {
     const favoriteIds = new Set([2]);
 
     expect(sortObjects(objects, "obtained_asc", favoriteIds).map((item) => item.id)).toEqual([2, 4, 1, 3, 5]);
+  });
+
+  it("sorts by category tab order with uncategorized objects last", () => {
+    expect(
+      sortObjects(objects, "category", undefined, {
+        categoryTabOrder: ["all", "category:20", "category:10", "first_craft", "none"],
+        customObjectOrder: [3, 2, 5, 1, 4]
+      }).map((item) => item.id)
+    ).toEqual([3, 2, 5, 1, 4]);
+  });
+
+  it("keeps favorites first when sorting by category", () => {
+    expect(
+      sortObjects(objects, "category", new Set([1]), {
+        categoryTabOrder: ["all", "category:20", "category:10", "first_craft", "none"]
+      }).map((item) => item.id)
+    ).toEqual([1, 3, 2, 5, 4]);
+  });
+
+  it("sorts by custom object order with obtained fallback", () => {
+    expect(sortObjects(objects, "custom", undefined, { customObjectOrder: [5, 2] }).map((item) => item.id)).toEqual([
+      5,
+      2,
+      4,
+      1,
+      3
+    ]);
+  });
+});
+
+describe("category tab and custom object ordering", () => {
+  const categories = [
+    { id: 10, name: "素材", created_at: "2026-06-30T00:00:00Z", updated_at: "2026-06-30T00:00:00Z" },
+    { id: 20, name: "战斗", created_at: "2026-06-30T00:00:00Z", updated_at: "2026-06-30T00:00:00Z" }
+  ];
+
+  it("normalizes category tab order by preserving known tabs and appending missing defaults", () => {
+    expect(normalizeCategoryTabOrder(["category:20", "unknown", "all", "category:20"], categories)).toEqual([
+      "category:20",
+      "all",
+      "category:10",
+      "first_craft",
+      "none"
+    ]);
+  });
+
+  it("maps category filters to tab ids", () => {
+    expect(categoryFilterToTabId("all")).toBe("all");
+    expect(categoryFilterToTabId("first_craft")).toBe("first_craft");
+    expect(categoryFilterToTabId(20)).toBe("category:20");
+  });
+
+  it("normalizes object order by removing stale ids and appending new objects", () => {
+    expect(normalizeObjectOrder([5, 999, 2, 2], objects)).toEqual([5, 2, 1, 3, 4]);
+  });
+
+  it("reorders only visible objects inside global custom order", () => {
+    expect(reorderVisibleObjectOrder([1, 2, 3, 4, 5], [2, 4, 5], 5, 2)).toEqual([1, 5, 3, 2, 4]);
+  });
+});
+
+describe("object grouping", () => {
+  it("normalizes groups by removing stale, duplicate, conflicting, and undersized members", () => {
+    expect(
+      normalizeObjectGroups(
+        [
+          { id: " alpha ", object_ids: [2, 2, 999, 3] },
+          { id: "beta", object_ids: [3, 5] },
+          { id: "single", object_ids: [1] },
+          { id: "alpha", object_ids: [4, 5] }
+        ],
+        objects
+      )
+    ).toEqual([{ id: "alpha", object_ids: [2, 3] }]);
+  });
+
+  it("does not let a dropped undersized group reserve object membership", () => {
+    expect(
+      normalizeObjectGroups(
+        [
+          { id: "single", object_ids: [2] },
+          { id: "valid", object_ids: [2, 3] }
+        ],
+        objects
+      )
+    ).toEqual([{ id: "valid", object_ids: [2, 3] }]);
+  });
+
+  it("creates a replacement group ordered by the current visible list", () => {
+    expect(
+      createObjectGroup(
+        [
+          { id: "old-a", object_ids: [1, 2] },
+          { id: "old-b", object_ids: [3, 4] }
+        ],
+        [5, 2, 4],
+        [1, 2, 3, 4, 5],
+        objects,
+        "new"
+      )
+    ).toEqual([{ id: "new", object_ids: [2, 4, 5] }]);
+  });
+
+  it("ungroups selected objects and drops groups with fewer than two members", () => {
+    expect(ungroupObjects([{ id: "old", object_ids: [2, 3, 5] }], [3, 5], objects)).toEqual([]);
+    expect(ungroupObjects([{ id: "old", object_ids: [2, 3, 5] }], [5], objects)).toEqual([
+      { id: "old", object_ids: [2, 3] }
+    ]);
+  });
+
+  it("toggles only the current filtered selection", () => {
+    expect([...toggleVisibleSelection(new Set([1]), [1, 2])].sort((left, right) => left - right)).toEqual([1, 2]);
+    expect([...toggleVisibleSelection(new Set([1, 2, 5]), [1, 2])].sort((left, right) => left - right)).toEqual([5]);
+  });
+
+  it("projects grouped display items using only currently visible members", () => {
+    const groups = [{ id: "group-a", object_ids: [2, 3, 5] }];
+    const collapsed = objectDisplayItems([objects[2], objects[1], objects[4]], groups, new Set());
+    expect(collapsed).toHaveLength(1);
+    expect(collapsed[0]).toMatchObject({ kind: "group", representative: { id: 3 } });
+
+    const expanded = objectDisplayItems([objects[2], objects[1], objects[4]], groups, new Set(["group-a"]));
+    expect(expanded.map((item) => (item.kind === "group" ? `group:${item.representative.id}` : item.object.id))).toEqual([
+      "group:3",
+      3,
+      2,
+      5
+    ]);
   });
 });
 

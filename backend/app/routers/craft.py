@@ -10,7 +10,7 @@ from ..models import GameObject, PlayerDiscovery, Recipe, User
 from ..schemas import CraftFailureListResponse, CraftFailureOut, CraftRequest, CraftResponse
 from ..security import get_current_user
 from ..services.craft import PlazaIngredientInput, craft_objects
-from .objects import object_out
+from .objects import object_category_ids, object_out
 
 router = APIRouter(prefix="/craft", tags=["craft"])
 
@@ -97,16 +97,28 @@ async def craft(
         raise
     result_object = result["result"]
     discovered_at = None
+    discovery_method = None
+    category_ids: list[int] = []
     if result_object:
-        discovered_at = db.scalar(
-            select(PlayerDiscovery.discovered_at).where(
+        discovery = db.execute(
+            select(PlayerDiscovery.discovered_at, PlayerDiscovery.method).where(
                 PlayerDiscovery.user_id == user.id,
                 PlayerDiscovery.object_id == result_object.id,
             )
-        )
+        ).one_or_none()
+        if discovery:
+            discovered_at = discovery[0]
+            discovery_method = discovery[1]
+        category_ids = object_category_ids(db, user.id, result_object.id)
     return CraftResponse(
         success=result["success"],
-        result=object_out(result_object, discovered_at=discovered_at) if result_object else None,
+        result=object_out(
+            result_object,
+            discovered_at=discovered_at,
+            discovery_method=discovery_method,
+            viewer_user_id=user.id,
+            category_ids=category_ids,
+        ) if result_object else None,
         failure_reason=result["failure_reason"],
         cached=result["cached"],
         new_discovery=result["new_discovery"],

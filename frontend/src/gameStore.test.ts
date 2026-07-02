@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fetchAllObjects, patchUser } from "./gameStore";
+import { TOAST_AUTO_DISMISS_MS, fetchAllObjects, patchUser, shouldDismissNotification } from "./gameStore";
 import type { GameObject, ObjectListResponse, User } from "./types";
 
 function makeObject(id: number): GameObject {
@@ -115,5 +115,17 @@ describe("patchUser", () => {
 
   it("does nothing when no user is logged in", () => {
     expect(patchUser(null, { diamonds: 900 })).toBeNull();
+  });
+});
+
+describe("toast notification helpers", () => {
+  it("keeps toast auto-dismiss at five seconds", () => {
+    expect(TOAST_AUTO_DISMISS_MS).toBe(5000);
+  });
+
+  it("only dismisses the notification that created the timeout", () => {
+    expect(shouldDismissNotification({ id: 1, message: "旧提示" }, 1)).toBe(true);
+    expect(shouldDismissNotification({ id: 2, message: "新提示" }, 1)).toBe(false);
+    expect(shouldDismissNotification(null, 1)).toBe(false);
   });
 });

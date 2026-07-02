@@ -47,6 +47,8 @@ DEEPSEEK_API_KEY=...
 HEROCRAFT_LLM_MOCK=false
 ```
 
+真实客户端 IP 依赖反向代理传入 `eo-ip`、`X-Forwarded-For` 或 `X-Real-IP`。后端只信任来自 `HEROCRAFT_TRUSTED_PROXY_CIDRS` 的代理请求，默认包含 localhost 与内网段；如果后续接入 CDN/边缘代理，需要把代理出口 CIDR 加入该变量。
+
 ### 3. 数据库迁移
 
 ```bash
@@ -96,8 +98,9 @@ http://localhost:5173
 当前线上约定：
 
 - `http://toogle.club:36024`：Nginx 托管的生产静态资源，不随源码热更新变化。
+- `http://herocraft.toogle.club`：CDN 入口，回源到本机 `36024`。
 - `http://toogle.club:36034`：Vite dev 测试服务，用于前端开发验收。
-- `http://toogle.club:36025`：后端 API 与健康检查端口。
+- `http://toogle.club:36025`：后端 API 与健康检查端口，仅作为服务端/Nginx 回源端口；浏览器端 API 统一走当前来源的 `/api`。
 
 ## 生产部署
 
@@ -115,12 +118,27 @@ HEROCRAFT_LLM_MODEL=deepseek-v4-pro
 HEROCRAFT_ADMIN_LOGIN=admin
 HEROCRAFT_ADMIN_PASSWORD=<bootstrap-password>
 HEROCRAFT_ADMIN_NICKNAME=管理员
-VITE_API_BASE_URL=https://game.example.com/api
+HEROCRAFT_DB_POOL_SIZE=40
+HEROCRAFT_DB_MAX_OVERFLOW=40
+HEROCRAFT_DB_POOL_TIMEOUT=20
+HEROCRAFT_DB_POOL_RECYCLE=1800
+HEROCRAFT_DB_IDLE_TX_TIMEOUT_MS=60000
+HEROCRAFT_DB_STATEMENT_TIMEOUT_MS=30000
+VITE_API_BASE_URL=/api
 ```
 
-不要把生产 `.env` 提交到仓库。`HEROCRAFT_SECRET_KEY` 更换会让旧登录 cookie 失效。
+不要把生产 `.env` 提交到仓库。`HEROCRAFT_SECRET_KEY` 更换会让旧登录 cookie 失效。`HEROCRAFT_DB_*` 连接池和 Postgres 超时参数只影响 PostgreSQL 部署；SQLite 保持原有连接行为。
 
 ### 静态资源构建
+
+常规发布可直接使用仓库脚本：
+
+```bash
+cd /ssd/herocraft
+./update_service.sh -f   # 只构建并发布前端静态资源
+./update_service.sh -b   # 只迁移并重启后端
+./update_service.sh      # 前后端都更新
+```
 
 ```bash
 cd /ssd/herocraft
@@ -131,15 +149,16 @@ VITE_API_BASE_URL=/api npm run build
 restorecon -Rv /ssd/herocraft/frontend/dist
 ```
 
-构建产物位于 `frontend/dist/`，由 Nginx 静态托管。生产站使用 `/api` 同源反代到后端，因此生产 build 必须使用 `VITE_API_BASE_URL=/api`。在启用 SELinux 的主机上，`frontend/dist` 需要 `httpd_sys_content_t` 上下文；已配置持久规则后每次构建运行 `restorecon -Rv /ssd/herocraft/frontend/dist` 即可恢复。
+构建产物位于 `frontend/dist/`，由 Nginx 静态托管。前端默认使用 `/api`，生产站和 CDN 入口都通过同源 `/api` 反代到后端；显式构建时仍建议使用 `VITE_API_BASE_URL=/api`，避免环境变量中的旧绝对地址污染产物。在启用 SELinux 的主机上，`frontend/dist` 需要 `httpd_sys_content_t` 上下文；已配置持久规则后每次构建运行 `restorecon -Rv /ssd/herocraft/frontend/dist` 即可恢复。
 
 测试前端继续使用 Vite dev 服务：
 
 ```bash
 cd /ssd/herocraft/frontend
-VITE_API_BASE_URL=http://toogle.club:36025/api \
 npm run dev -- --host 0.0.0.0 --port 36034 --strictPort
 ```
+
+Vite dev server 已将 `/api` 代理到 `http://127.0.0.1:36025`，因此测试前端也保持浏览器同源请求。
 
 ### 后端进程
 
@@ -154,6 +173,7 @@ python -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 生产建议用 systemd、supervisor 或同等进程管理器托管，并把环境变量注入到服务环境中。单机 SQLite 部署只运行一个后端写进程最简单；多进程部署前需要重新评估内存缓存、进程内锁和指标聚合策略。
+`update_service.sh` 默认使用当前线上 `screen` 会话 `hcback` 重启 36025 后端；如果设置 `HEROCRAFT_BACKEND_SERVICE`，则改用 `systemctl restart`。
 
 ### SQLite 文件与备份
 
@@ -214,7 +234,8 @@ server {
 }
 ```
 
-线上生产入口为 `toogle.club:36024`，测试前端入口为 `toogle.club:36034`。`HEROCRAFT_CORS_ORIGINS` 需要包含测试前端来源；生产静态站走同源 `/api`，不依赖 CORS。
+线上生产入口为 `toogle.club:36024` 与 `herocraft.toogle.club`，测试前端入口为 `toogle.club:36034`。`HEROCRAFT_CORS_ORIGINS` 需要包含测试前端来源；生产静态站和 CDN 入口走同源 `/api`，不依赖 CORS。
+上述 Nginx 配置中的 `X-Real-IP` 与 `X-Forwarded-For` 会被后端用于刷新 `users.last_login_ip`；若前面还有 CDN，可额外透传 `eo-ip` 并更新可信代理 CIDR。
 
 ## 发布前检查
 

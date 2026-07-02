@@ -1,8 +1,8 @@
-import { FlaskConical, Gamepad2, Gift, RefreshCcw } from "lucide-react";
+import { FlaskConical, Gamepad2, Gem, Gift, RefreshCcw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api";
 import { EmptyState, LoadingState, errorText } from "../../shared/common";
-import type { AdminCodeBatch, User } from "../../types";
+import type { AdminCodeBatch, PlazaStatus, User, WalletExchangeTarget } from "../../types";
 
 export function RedeemPanel({
   isAdmin,
@@ -30,6 +30,8 @@ export function RedeemPanel({
   const [creating, setCreating] = useState(false);
   const [exchanging, setExchanging] = useState("");
   const [adminLoading, setAdminLoading] = useState(false);
+  const [plazaStatus, setPlazaStatus] = useState<PlazaStatus | null>(null);
+  const [plazaLoading, setPlazaLoading] = useState(false);
 
   async function redeem() {
     setRedeeming(true);
@@ -58,7 +60,7 @@ export function RedeemPanel({
     }
   }
 
-  async function exchange(target: "stamina" | "battle_chance", amount: number) {
+  async function exchange(target: WalletExchangeTarget, amount: number) {
     setExchanging(target);
     try {
       const result = await api.exchangeWallet(target, amount);
@@ -69,8 +71,22 @@ export function RedeemPanel({
         stamina_next_recovery_at: result.stamina_next_recovery_at,
         battle_chances: result.battle_chances
       });
+      if (target === "plaza_craft") {
+        setPlazaStatus((current) => ({
+          unlocked: current?.unlocked ?? true,
+          discovered_count: current?.discovered_count ?? 0,
+          required_discoveries: current?.required_discoveries ?? 300,
+          my_display: current?.my_display ?? null,
+          daily_limit: result.plaza_craft_daily_limit,
+          used_today: result.plaza_craft_used_today,
+          remaining_today: result.plaza_craft_remaining_today,
+          purchased_today: result.plaza_craft_purchased_today,
+          next_purchase_cost: result.plaza_craft_next_cost
+        }));
+      }
       void onUserChanged().catch(() => undefined);
-      onToast(target === "stamina" ? "体力兑换完成" : "挑战次数兑换完成");
+      const toast = target === "stamina" ? "体力兑换完成" : target === "battle_chance" ? "挑战次数兑换完成" : "广场合成次数兑换完成";
+      onToast(toast);
     } catch (err) {
       onToast(errorText(err));
     } finally {
@@ -91,15 +107,38 @@ export function RedeemPanel({
     }
   }
 
+  async function loadPlazaStatus() {
+    setPlazaLoading(true);
+    try {
+      const status = await api.plazaStatus({ suppressRecoverableError: true });
+      setPlazaStatus(status);
+    } catch {
+      setPlazaStatus(null);
+    } finally {
+      setPlazaLoading(false);
+    }
+  }
+
   useEffect(() => {
     loadAdminBatches();
   }, [isAdmin]);
 
+  useEffect(() => {
+    void loadPlazaStatus();
+  }, [currentUser.id]);
+
   const staminaCost = staminaAmount * 100;
   const chanceCost = chanceAmount * 1000;
+  const plazaCost = plazaStatus?.next_purchase_cost ?? 1000;
   const staminaWouldExceed = currentUser.stamina + staminaAmount > currentUser.stamina_max;
   const staminaExchangeDisabled = !!exchanging || staminaAmount <= 0 || staminaWouldExceed || currentUser.diamonds < staminaCost;
   const chanceExchangeDisabled = !!exchanging || chanceAmount <= 0 || currentUser.diamonds < chanceCost;
+  const plazaExchangeDisabled = !!exchanging || plazaLoading || !plazaStatus?.unlocked || currentUser.diamonds < plazaCost;
+  const plazaProgressText = plazaStatus
+    ? plazaStatus.unlocked
+      ? `今日剩余 ${plazaStatus.remaining_today}/${plazaStatus.daily_limit} · 已购买 ${plazaStatus.purchased_today} 次`
+      : `发现 ${plazaStatus.discovered_count}/${plazaStatus.required_discoveries} 个对象后解锁`
+    : "广场状态暂不可用";
 
   return (
     <section className="panel-column">
@@ -128,6 +167,7 @@ export function RedeemPanel({
           <span><strong>{currentUser.diamonds}</strong> 钻石</span>
           <span><strong>{currentUser.stamina}/{currentUser.stamina_max}</strong> 体力</span>
           <span><strong>{currentUser.battle_chances}</strong> 挑战次数</span>
+          <span><strong>{plazaStatus ? plazaStatus.remaining_today : "--"}</strong> 广场合成</span>
         </div>
         <div className="wallet-exchange-grid">
           <article className="wallet-exchange-card">
@@ -167,6 +207,25 @@ export function RedeemPanel({
                 disabled={chanceExchangeDisabled}
               >
                 {exchanging === "battle_chance" ? "兑换中" : "兑换挑战次数"}
+              </button>
+            </div>
+          </article>
+          <article className="wallet-exchange-card">
+            <div>
+              <h4><Gem size={17} /> 购买广场合成</h4>
+              <p>每日购买价格逐次翻倍：第 1 次 1000 钻石，第 2 次 2000，第 3 次 4000。</p>
+            </div>
+            <div className="wallet-exchange-status">
+              <span>{plazaLoading ? "读取广场状态中" : plazaProgressText}</span>
+            </div>
+            <div className="wallet-exchange-footer">
+              <span>本次消耗 {plazaCost} 钻石</span>
+              <button
+                className="icon-text-button"
+                onClick={() => exchange("plaza_craft", 1)}
+                disabled={plazaExchangeDisabled}
+              >
+                {exchanging === "plaza_craft" ? "兑换中" : plazaStatus && !plazaStatus.unlocked ? "未解锁" : "兑换 1 次"}
               </button>
             </div>
           </article>
@@ -215,4 +274,3 @@ export function RedeemPanel({
     </section>
   );
 }
-

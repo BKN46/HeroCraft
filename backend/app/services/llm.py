@@ -12,7 +12,13 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 
 from ..config import settings
 from ..models import GameObject
-from .language import normalize_llm_object_result, validate_failure_reason_language, validate_simplified_chinese_text
+from .language import (
+    normalize_llm_object_result,
+    validate_failure_reason_language,
+    validate_no_china_sensitive_political_content,
+    validate_no_disallowed_adult_content,
+    validate_simplified_chinese_text,
+)
 from .metrics import increment, observe
 from .runtime_logging import log_event, log_exception_event
 
@@ -37,12 +43,14 @@ BackgroundKind = Literal["现实", "历史", "幻想", "神话"]
 BasisCategory = Literal["现实机制", "历史记录", "幻想作品", "神话传统", "抽象概念"]
 
 CHINA_MODERN_POLITICAL_HISTORY_BAN = (
-    "Do not generate any content involving Chinese modern or contemporary political history. "
-    "This includes events, figures, parties, campaigns, movements, slogans, symbols, conflicts, "
-    "state narratives, revolutionary history, civil-war history, and PRC-era political history. "
-    "For object generation, return success=false if the natural result would mainly involve this area."
+    "不要生成任何涉及中国近现代政治史的内容，包括相关事件、人物、政党、运动、口号、符号、冲突、"
+    "国家叙事、革命史、内战史和中华人民共和国时期政治史。对象生成时，如果自然结果主要落在该领域，"
+    "请返回 success=false。"
 )
-STRICT_JSON_SYSTEM_PROMPT = f"Return strict JSON only. {CHINA_MODERN_POLITICAL_HISTORY_BAN}"
+STRICT_JSON_SYSTEM_PROMPT = (
+    "只返回严格 JSON，不要输出 Markdown、解释或额外文本。除必须保持的 JSON 字段名、枚举值、布尔值"
+    f"和全大写缩写外，所有自然语言都必须使用简体中文。{CHINA_MODERN_POLITICAL_HISTORY_BAN}"
+)
 
 
 class LLMObjectResult(BaseModel):
@@ -77,6 +85,8 @@ class LLMObjectResult(BaseModel):
             raise ValueError("successful combination requires name, emoji and type")
         if not _is_chinese_name_or_acronym(self.name):
             raise ValueError("object name must be Simplified Chinese unless it is an uppercase English acronym")
+        validate_no_disallowed_adult_content(self.name, "name")
+        validate_no_china_sensitive_political_content(self.name, "name")
         if self.type in {"equipment", "creature"} and not self.description:
             raise ValueError("equipment and creature require description")
         for field in ("description", "character_summary", "specialty", "weakness", "basis_note"):
@@ -91,6 +101,16 @@ class LLMObjectResult(BaseModel):
                         allow_source_titles=field in {"description", "basis_note"},
                     ),
                 )
+                validate_no_disallowed_adult_content(getattr(self, field), field)
+                validate_no_china_sensitive_political_content(getattr(self, field), field)
+        if self.type == "equipment":
+            missing = [
+                key
+                for key in ("background", "specialty", "weakness")
+                if getattr(self, key) in (None, "")
+            ]
+            if missing:
+                raise ValueError(f"equipment missing fields: {', '.join(missing)}")
         if self.type == "creature":
             missing = [
                 key
@@ -104,8 +124,15 @@ class LLMObjectResult(BaseModel):
 
 
 class LLMBattleResult(BaseModel):
+    environment: str = Field(min_length=1, max_length=40)
+    weather: str = Field(min_length=1, max_length=24)
     winner: Literal["attacker", "defender"]
     battle_summary: str = Field(min_length=1, max_length=500)
+
+    @field_validator("environment", "weather")
+    @classmethod
+    def context_language(cls, value: str) -> str:
+        return validate_simplified_chinese_text(value, "battle_context", required=True) or ""
 
 
 class LLMDailyContestTheme(BaseModel):
@@ -168,9 +195,57 @@ class LLMDailyContestJudgment(BaseModel):
         ]
 
 
+class LLMObjectCategoryResult(BaseModel):
+    matched_indexes: list[int] = Field(default_factory=list, max_length=500)
+
+    @field_validator("matched_indexes")
+    @classmethod
+    def indexes_must_be_unique_non_negative(cls, value: list[int]) -> list[int]:
+        if any(item < 0 for item in value):
+            raise ValueError("matched indexes must be non-negative")
+        if len(set(value)) != len(value):
+            raise ValueError("matched indexes must be unique")
+        return value
+
+    def validate_for_batch(self, batch_size: int) -> None:
+        if any(item >= batch_size for item in self.matched_indexes):
+            raise ValueError("matched indexes contains unknown index")
+
+
+class EquipmentEnrichmentItem(BaseModel):
+    id: int
+    background: BackgroundKind
+    specialty: str = Field(min_length=1, max_length=120)
+    weakness: str = Field(min_length=1, max_length=120)
+
+
+class LLMEquipmentEnrichmentResult(BaseModel):
+    items: list[EquipmentEnrichmentItem] = Field(default_factory=list, max_length=100)
+
+    def validate_for_objects(self, objects: list[GameObject]) -> None:
+        expected_ids = {int(obj.id) for obj in objects}
+        seen_ids = [item.id for item in self.items]
+        if set(seen_ids) != expected_ids or len(seen_ids) != len(set(seen_ids)):
+            raise ValueError("equipment enrichment response ids do not match requested objects")
+        for item in self.items:
+            item.specialty = validate_simplified_chinese_text(item.specialty, "specialty", required=True) or ""
+            item.weakness = validate_simplified_chinese_text(item.weakness, "weakness", required=True) or ""
+            validate_no_disallowed_adult_content(item.specialty, "specialty")
+            validate_no_disallowed_adult_content(item.weakness, "weakness")
+            validate_no_china_sensitive_political_content(item.specialty, "specialty")
+            validate_no_china_sensitive_political_content(item.weakness, "weakness")
+
+
 @dataclass
 class TimedResult:
-    data: LLMObjectResult | LLMBattleResult | LLMDailyContestTheme | LLMDailyContestJudgment
+    data: (
+        LLMObjectResult
+        | LLMBattleResult
+        | LLMDailyContestTheme
+        | LLMDailyContestJudgment
+        | LLMObjectCategoryResult
+        | LLMEquipmentEnrichmentResult
+    )
     raw: str
     latency_ms: int
 
@@ -178,6 +253,295 @@ class TimedResult:
 def _stable_index(parts: list[str], modulo: int) -> int:
     digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
     return int(digest[:8], 16) % modulo
+
+
+def _mock_object_category_result(category_name: str, requirement: str, object_names: list[str]) -> LLMObjectCategoryResult:
+    criteria = f"{category_name} {requirement}".lower()
+    aliases = {
+        "水": ["水", "水系", "液体"],
+        "火": ["火", "火系", "燃烧", "火焰"],
+        "土": ["土", "土地", "土系", "大地"],
+        "风": ["风", "风系", "空气", "气流"],
+        "植物": ["植物", "草木", "树", "花"],
+        "生命": ["生命", "生物"],
+        "人": ["人", "人类", "人物", "职业"],
+        "金属": ["金属", "钢铁"],
+        "剑": ["剑", "武器", "兵器"],
+        "蒸汽": ["蒸汽", "水汽", "水"],
+        "熔岩": ["熔岩", "岩浆"],
+        "石头": ["石头", "岩石"],
+    }
+    matched: list[int] = []
+    for index, name in enumerate(object_names):
+        normalized = name.lower()
+        if normalized and (normalized in criteria or criteria.strip() in normalized):
+            matched.append(index)
+            continue
+        terms = aliases.get(name, [])
+        if any(term.lower() in criteria for term in terms):
+            matched.append(index)
+    return LLMObjectCategoryResult(matched_indexes=matched)
+
+
+def build_object_category_prompt(category_name: str, requirement: str, object_names: list[str]) -> str:
+    return json.dumps(
+        {
+            "task": "HeroCraft 玩家对象分类",
+            "category": {"name": category_name, "requirement": requirement},
+            "requirements": [
+                "只返回严格 JSON。",
+                "你只能依据对象 name 判断是否符合分类要求，不要假设对象拥有未给出的类型、描述、背景或能力。",
+                "返回符合分类的对象 index；不要返回对象名称、解释、数据库 ID 或额外字段。",
+                "如果没有对象符合要求，返回空数组。",
+            ],
+            "objects": [{"index": index, "name": name} for index, name in enumerate(object_names)],
+            "schema": {"matched_indexes": "数组，元素为符合分类要求的对象 index"},
+        },
+        ensure_ascii=False,
+    )
+
+
+async def generate_object_category_matches(category_name: str, requirement: str, object_names: list[str]) -> TimedResult:
+    increment("llm.object_category.calls")
+    start = time.perf_counter()
+    if settings.llm_mock:
+        result = _mock_object_category_result(category_name, requirement, object_names)
+        result.validate_for_batch(len(object_names))
+        raw = result.model_dump_json()
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        observe("llm.object_category_ms", latency_ms)
+        log_event(
+            logging.INFO,
+            "llm.object_category_success",
+            mock=True,
+            batch_size=len(object_names),
+            matched_count=len(result.matched_indexes),
+            latency_ms=latency_ms,
+        )
+        return TimedResult(data=result, raw=raw, latency_ms=latency_ms)
+
+    prompt = build_object_category_prompt(category_name, requirement, object_names)
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            async with httpx.AsyncClient(timeout=45) as client:
+                response = await client.post(
+                    f"{settings.deepseek_base_url.rstrip('/')}/chat/completions",
+                    headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
+                    json={
+                        "model": settings.llm_model,
+                        "messages": [
+                            {"role": "system", "content": f"你是严格的 JSON 分类引擎。{STRICT_JSON_SYSTEM_PROMPT}"},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+                response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+            result = LLMObjectCategoryResult.model_validate_json(content)
+            result.validate_for_batch(len(object_names))
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            observe("llm.object_category_ms", latency_ms)
+            log_event(
+                logging.INFO,
+                "llm.object_category_success",
+                mock=False,
+                attempt=attempt,
+                batch_size=len(object_names),
+                matched_count=len(result.matched_indexes),
+                latency_ms=latency_ms,
+            )
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms)
+        except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
+            last_error = exc
+            log_event(
+                logging.WARNING,
+                "llm.object_category_attempt_failed",
+                attempt=attempt,
+                batch_size=len(object_names),
+                error_type=type(exc).__name__,
+                failure_reason=_error_message(exc),
+            )
+    increment("llm.object_category.failures")
+    latency_ms = int((time.perf_counter() - start) * 1000)
+    observe("llm.object_category_ms", latency_ms)
+    log_event(
+        logging.ERROR,
+        "llm.object_category_failed",
+        batch_size=len(object_names),
+        latency_ms=latency_ms,
+        error_type=type(last_error).__name__ if last_error is not None else None,
+        failure_reason=_error_message(last_error),
+    )
+    raise RuntimeError(f"LLM object category classification failed after retries: {_error_message(last_error)}")
+
+
+def _mock_equipment_enrichment(objects: list[GameObject]) -> LLMEquipmentEnrichmentResult:
+    items: list[EquipmentEnrichmentItem] = []
+    mythic_terms = ("神", "仙", "神器", "神力", "盘古", "开天", "创世", "天道")
+    fantasy_terms = (
+        "魔",
+        "龙",
+        "虚空",
+        "黑洞",
+        "恒星",
+        "反物质",
+        "因果",
+        "终焉",
+        "湮灭",
+        "绝对",
+        "宇宙",
+        "维度",
+        "歼星",
+    )
+    history_terms = ("剑", "刀", "矛", "弓", "甲", "盾", "战船", "长矛", "鱼雷")
+    for obj in objects:
+        text = f"{obj.name} {obj.description or ''}"
+        if any(term in text for term in mythic_terms):
+            background: BackgroundKind = "神话"
+            specialty = f"{obj.name}能承载神话叙事中的超凡效用"
+            weakness = "依赖神话条件，脱离传说语境会明显折损"
+        elif any(term in text for term in fantasy_terms):
+            background = "幻想"
+            specialty = f"{obj.name}能发挥幻想设定中的特殊效果"
+            weakness = "需要对应能源、设定或操作者适配，否则效果受限"
+        elif any(term in text for term in history_terms):
+            background = "历史"
+            specialty = f"{obj.name}适合传统战斗中的攻防运用"
+            weakness = "依赖训练、距离和维护条件"
+        else:
+            background = "现实"
+            specialty = f"{obj.name}能发挥现实器具的实用功能"
+            weakness = "受材料、能源、环境和操作条件限制"
+        items.append(
+            EquipmentEnrichmentItem(
+                id=int(obj.id),
+                background=background,
+                specialty=specialty[:120],
+                weakness=weakness[:120],
+            )
+        )
+    return LLMEquipmentEnrichmentResult(items=items)
+
+
+def build_equipment_enrichment_prompt(objects: list[GameObject]) -> str:
+    return json.dumps(
+        {
+            "task": "HeroCraft 既有装备词条补齐",
+            "requirements": [
+                "只返回严格 JSON。",
+                CHINA_MODERN_POLITICAL_HISTORY_BAN,
+                "你会收到一批已经存在的 equipment 对象，只能为它们补充 background、specialty 和 weakness，不要改名、改类型或发明新对象。",
+                "background 只能填写 现实、历史、幻想、神话。",
+                "现实表示现实工程、现代器具、科学可解释装备或普通工具；历史表示历史武器、甲胄、船械、传统器具或古代军械；幻想表示科幻、魔法、超科技、作品设定或稳定幻想母题装备；神话表示神器、神力、神话/宗教传统或创世级传说装备。",
+                "specialty 和 weakness 都必须是简体中文短文本，分别不超过 120 个中文字符。",
+                "specialty 写这个装备在合理条件下最突出的实际用途或战斗、防护、工具特长。",
+                "weakness 必须写可克制限制、使用条件、代价、维护需求、能源条件、操作者适配、环境限制或设定边界，不能写成无弱点。",
+                "高科技、魔法、神力、因果律、终焉、黑洞、恒星、反物质、歼星、多元宇宙等装备必须给出明确可克制弱点或使用前提，不得让它绝对无敌。",
+                "返回 items 数组，必须一一包含所有输入对象的 id；不要遗漏、重复或新增 id。",
+            ],
+            "objects": [
+                {
+                    "id": obj.id,
+                    "name": obj.name,
+                    "emoji": obj.emoji,
+                    "description": obj.description,
+                    "current_background": obj.background,
+                    "current_specialty": obj.specialty,
+                    "current_weakness": obj.weakness,
+                }
+                for obj in objects
+            ],
+            "schema": {
+                "items": [
+                    {
+                        "id": "输入对象 id",
+                        "background": "现实|历史|幻想|神话",
+                        "specialty": "简体中文短文本，不超过 120 字",
+                        "weakness": "简体中文短文本，不超过 120 字",
+                    }
+                ]
+            },
+        },
+        ensure_ascii=False,
+    )
+
+
+async def generate_equipment_enrichment(objects: list[GameObject]) -> TimedResult:
+    increment("llm.equipment_enrichment.calls")
+    start = time.perf_counter()
+    if not objects:
+        result = LLMEquipmentEnrichmentResult(items=[])
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=0)
+    if settings.llm_mock:
+        result = _mock_equipment_enrichment(objects)
+        result.validate_for_objects(objects)
+        raw = result.model_dump_json()
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        observe("llm.equipment_enrichment_ms", latency_ms)
+        log_event(
+            logging.INFO,
+            "llm.equipment_enrichment_success",
+            mock=True,
+            batch_size=len(objects),
+            latency_ms=latency_ms,
+        )
+        return TimedResult(data=result, raw=raw, latency_ms=latency_ms)
+
+    prompt = build_equipment_enrichment_prompt(objects)
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            async with httpx.AsyncClient(timeout=90) as client:
+                response = await client.post(
+                    f"{settings.deepseek_base_url.rstrip('/')}/chat/completions",
+                    headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
+                    json={
+                        "model": settings.llm_model,
+                        "messages": [
+                            {"role": "system", "content": f"你是严格的 JSON 装备词条编辑器。{STRICT_JSON_SYSTEM_PROMPT}"},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+                response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+            result = LLMEquipmentEnrichmentResult.model_validate_json(content)
+            result.validate_for_objects(objects)
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            observe("llm.equipment_enrichment_ms", latency_ms)
+            log_event(
+                logging.INFO,
+                "llm.equipment_enrichment_success",
+                mock=False,
+                attempt=attempt,
+                batch_size=len(objects),
+                latency_ms=latency_ms,
+            )
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms)
+        except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
+            last_error = exc
+            log_event(
+                logging.WARNING,
+                "llm.equipment_enrichment_attempt_failed",
+                attempt=attempt,
+                batch_size=len(objects),
+                error_type=type(exc).__name__,
+                failure_reason=_error_message(exc),
+            )
+    increment("llm.equipment_enrichment.failures")
+    latency_ms = int((time.perf_counter() - start) * 1000)
+    observe("llm.equipment_enrichment_ms", latency_ms)
+    if last_error is not None:
+        log_exception_event(
+            "llm.equipment_enrichment_failed",
+            last_error,
+            batch_size=len(objects),
+            latency_ms=latency_ms,
+        )
+    raise RuntimeError(f"LLM equipment enrichment failed after retries: {_error_message(last_error)}")
 
 
 def _trivial_failure(a: GameObject, b: GameObject) -> LLMObjectResult:
@@ -303,6 +667,9 @@ def _mock_craft_result(a: GameObject, b: GameObject) -> LLMObjectResult:
             "emoji": "🗡️",
             "type": "equipment",
             "description": "人把金属加工成可使用的剑。",
+            "background": "历史",
+            "specialty": "近身劈刺与格挡",
+            "weakness": "依赖持握训练且射程有限",
             "basis_category": "历史记录",
             "basis_note": "剑是人类历史中由金属打造的武器。",
         },
@@ -385,55 +752,62 @@ def _mock_subtract_result(a: GameObject, b: GameObject) -> LLMObjectResult:
 
 def _craft_prompt(a: GameObject, b: GameObject, operation: Literal["add", "subtract"] = "add") -> str:
     shared_grounding_rules = [
-        "The result does not have to be game-like. Professional and domain-specific results are welcome when grounded: scientific terms, engineering systems, medical concepts, legal concepts, economic mechanisms, historical records, social institutions, materials, tools, and abstract concepts are all valid.",
-        "Avoid sensitive political content. Do not actively generate real contemporary political figures, political parties, active political movements, territorial or war propaganda, or real-world controversy slogans. If the natural result would mainly be sensitive political content and cannot be reframed neutrally, return success=false.",
+        "结果不必像游戏道具。只要依据清楚，科学术语、工程系统、医学概念、法律概念、经济机制、历史记录、社会制度、材料、工具和抽象概念都可以作为结果。",
+        "允许合理泛化的概念对象。两个输入共同指向宽泛概念、类别、关系、属性、社会模式、倾向、策略、方法、状态、过程或主题时，可以生成这类结果；此类结果优先使用 type=concept 且 basis_category=抽象概念。",
+        "不要因为结果不是实体物品就拒绝有用的泛化概念。普通玩家能理解两个输入到结果之间的联想桥梁，且结果简洁、可复用、不是简单拼名即可。",
+        "不要生成性化、色情、恋物、裸露、露骨性内容、性暴力、性交易、乱伦、兽交或未成年人相关性内容。如果自然联想主要是性或色情方向，请返回 success=false，并给出中性的简体中文 failure_reason。",
+        "避免敏感政治内容。不要主动生成真实当代政治人物、政党、活跃政治运动、领土或战争宣传、现实争议口号。如果自然结果主要是敏感政治内容且无法中性改写，请返回 success=false。",
         CHINA_MODERN_POLITICAL_HISTORY_BAN,
     ]
     if operation == "subtract":
-        task = "Infinite Craft style object subtraction"
+        task = "Infinite Craft 风格对象减法"
         requirements = [
-            "Return strict JSON only.",
-            "Treat the operation as A minus B, where the first input is the object being reduced and the second input is removed, stripped, counteracted, or abstracted away.",
-            "First reason about what naturally remains from A when B is removed, whether by real mechanism, cultural association, human associative reaction, or meaningful abstraction.",
-            "Return the single most natural concise result only when it has a concrete basis.",
-            "When the association clearly points to a named game, song, film, TV work, book, or other published work, you may use content from that work as a basis.",
-            "For any result based on a published work, set basis_category to 幻想作品 when appropriate and explicitly include the source title in description and basis_note, using wording like 出处：《作品名》.",
-            "All user-facing text must be Simplified Chinese: name, description, character_summary, specialty, weakness, basis_note, and failure_reason.",
-            "The result name must be Simplified Chinese. Only use English when the name is an uppercase proper-noun acronym or abbreviation such as AI, DNA, or UFO.",
-            "Never use Traditional Chinese characters.",
-            "Do not use ordinary English names such as Storm Blade, Fire Sword, or Magic Cat.",
-            "Do not output a result that is only the input names concatenated, reordered, repeated, or prefixed with words like 无/去除 unless that is a stable real concept.",
-            "If removing B from A has no grounded remainder in a real mechanism, historical record, explicit fantasy work/stable fantasy trope, mythological tradition, or meaningful abstraction, return success=false.",
-            "Avoid over-synthesizing super objects, especially mythological escalation. Do not create all-powerful, infinite, ultimate, multiverse, god-above-gods, or omnipotent objects unless they are directly established by a named work or stable mythological/religious tradition, and cite that source.",
-            "After the result is chosen, classify it as creature, equipment, element, item, or concept.",
-            "Use creature for people, roles, professions, named figures, animals, monsters, mythical creatures, or clearly sentient living beings.",
-            "Use equipment only for wearable or usable gear. Use element for natural substances or forces. Use concept for abstract states, life, energy, institutions, relationships, meanings, or themes. Use item for other concrete objects.",
-            "For creatures, classify background carefully: 现实 means reality-centered logic and real-world capabilities; 历史 means historical records with possible romanticized elements; 幻想 means fantasy-game/film/book/song or stable fantasy trope beings with relatively controllable combat power; 神话 means mythological/religious beings or super existences from mythology/religion/fantasy works.",
-            "Boundary examples: 鬼/幽灵 should usually be 幻想, not 神话; 始龙/祖龙 or creator/progenitor dragon should be 神话, not 历史.",
-            "Return failure when there is no natural remainder, when the result would duplicate an input without a valid subtraction rationale, or when the result would only be a textual accumulation of previous objects.",
+            "只返回严格 JSON。",
+            "把操作理解为 A 减 B：第一个输入是被削减的对象，第二个输入是被移除、剥离、抵消或抽象掉的部分。",
+            "先思考从 A 中去掉 B 后自然剩下什么；依据可以来自现实机制、文化联想、人类直觉反应或有意义的抽象。",
+            "当结果有具体依据或清晰的泛化概念依据时，返回一个最自然、最简洁的结果。",
+            "当联想明确指向某个已命名的游戏、歌曲、电影、电视剧、书籍或其他公开作品时，可以以该作品内容为依据。",
+            "任何基于公开作品的结果，适用时把 basis_category 设为 幻想作品，并在 description 和 basis_note 中明确写出来源标题，例如 出处：《作品名》。",
+            "所有面向玩家的文本必须使用简体中文：name、description、character_summary、specialty、weakness、basis_note 和 failure_reason。",
+            "结果名称必须使用简体中文。只有 AI、DNA、UFO 这类全大写专名缩写或缩略语可以保留英文。",
+            "绝对不要使用繁体中文。",
+            "不要使用普通英文名称；如果要表达风暴之刃、火焰剑、魔法猫等概念，也必须使用自然的中文名。",
+            "不要输出仅由输入名称拼接、重排、重复得到的结果，也不要随意加上“无”“去除”等前缀，除非它本身是稳定真实概念。",
+            "如果从 A 中移除 B 后，没有现实机制、历史记录、明确幻想作品、稳定幻想母题、神话传统或有意义的抽象/泛化概念作为依据，请返回 success=false。",
+            "避免过度合成超级对象，尤其避免神话升级。不要生成全能、无限、终极、多元宇宙、众神之上或无所不能的对象，除非它们由已命名作品或稳定神话/宗教传统直接确立，并且要写明来源。",
+            "确定结果后，必须把 type 分类为 creature、equipment、element、item 或 concept。",
+            "人物、身份角色、职业、具名人物、动物、怪物、神怪或明显有智能的生命体使用 creature。",
+            "只有可穿戴或可使用的装备器具使用 equipment。自然物质或自然力量使用 element。抽象状态、生命、能量、制度、关系、意义或主题使用 concept。其他具体物品使用 item。",
+            "对于 creature，要谨慎判断 background：现实表示以现实逻辑和现实能力为核心；历史表示有历史记载，可带一定浪漫化；幻想表示幻想游戏/电影/书籍/歌曲或稳定幻想母题中的生物，战斗力相对可控；神话表示神话/宗教存在，或神话/宗教/幻想作品中的超级存在。",
+            "对于 equipment，也必须填写 background、specialty 和 weakness：现实表示现实工程、现代器具或科学可解释装备；历史表示历史武器、甲胄、船械、传统器具或古代军械；幻想表示科幻、魔法、超科技、作品设定或稳定幻想母题装备；神话表示神器、神力、神话/宗教传统或创世级传说装备。",
+            "高科技、魔法、神力、因果律、终焉、黑洞、恒星、反物质、歼星、多元宇宙等装备必须写出可克制弱点、使用条件或代价，不得写成绝对无敌。",
+            "边界示例：鬼/幽灵通常应归为 幻想，而不是 神话；始龙/祖龙或创世/始祖龙通常应归为 神话，而不是 历史。",
+            "当没有自然剩余物、结果只是无合理减法依据地重复输入，或结果只是旧对象文字堆叠时，请返回失败。",
         ]
     else:
-        task = "Infinite Craft style object synthesis"
+        task = "Infinite Craft 风格对象合成"
         requirements = [
-            "Return strict JSON only.",
-            "First reason about the real interaction, cultural association, or human associative reaction between the two inputs.",
-            "Return the single most natural concise result only when it has a concrete basis.",
-            "When the association clearly points to a named game, song, film, TV work, book, or other published work, you may use content from that work as a basis.",
-            "For any result based on a published work, set basis_category to 幻想作品 when appropriate and explicitly include the source title in description and basis_note, using wording like 出处：《作品名》.",
-            "All user-facing text must be Simplified Chinese: name, description, character_summary, specialty, weakness, basis_note, and failure_reason.",
-            "The result name must be Simplified Chinese. Only use English when the name is an uppercase proper-noun acronym or abbreviation such as AI, DNA, or UFO.",
-            "Never use Traditional Chinese characters.",
-            "Do not use ordinary English names such as Storm Blade, Fire Sword, or Magic Cat.",
-            "Do not output a result that is only the two input names concatenated, reordered, or repeated.",
-            "If the best candidate is a loop such as 土+尘埃 -> 土尘埃, 土土尘埃, or any growing repetition of existing names, return success=false.",
-            "If the candidate has no basis in a real mechanism, historical record, explicit fantasy work/stable fantasy trope, mythological tradition, or meaningful abstraction, return success=false.",
-            "Avoid over-synthesizing super objects, especially mythological escalation. Do not create all-powerful, infinite, ultimate, multiverse, god-above-gods, or omnipotent objects unless they are directly established by a named work or stable mythological/religious tradition, and cite that source.",
-            "After the result is chosen, classify it as creature, equipment, element, item, or concept.",
-            "Use creature for people, roles, professions, named figures, animals, monsters, mythical creatures, or clearly sentient living beings.",
-            "Use equipment only for wearable or usable gear. Use element for natural substances or forces. Use concept for abstract states, life, energy, institutions, relationships, meanings, or themes. Use item for other concrete objects.",
-            "For creatures, classify background carefully: 现实 means reality-centered logic and real-world capabilities; 历史 means historical records with possible romanticized elements; 幻想 means fantasy-game/film/book/song or stable fantasy trope beings with relatively controllable combat power; 神话 means mythological/religious beings or super existences from mythology/religion/fantasy works.",
-            "Boundary examples: 鬼/幽灵 should usually be 幻想, not 神话; 始龙/祖龙 or creator/progenitor dragon should be 神话, not 历史.",
-            "Return failure when there is no natural new concept, when the result would duplicate an input, or when the result would only be a textual accumulation of previous objects.",
+            "只返回严格 JSON。",
+            "先思考两个输入之间的现实互动、文化联想或人类直觉反应。",
+            "当结果有具体依据或清晰的泛化概念依据时，返回一个最自然、最简洁的结果。",
+            "当联想明确指向某个已命名的游戏、歌曲、电影、电视剧、书籍或其他公开作品时，可以以该作品内容为依据。",
+            "任何基于公开作品的结果，适用时把 basis_category 设为 幻想作品，并在 description 和 basis_note 中明确写出来源标题，例如 出处：《作品名》。",
+            "所有面向玩家的文本必须使用简体中文：name、description、character_summary、specialty、weakness、basis_note 和 failure_reason。",
+            "结果名称必须使用简体中文。只有 AI、DNA、UFO 这类全大写专名缩写或缩略语可以保留英文。",
+            "绝对不要使用繁体中文。",
+            "不要使用普通英文名称；如果要表达风暴之刃、火焰剑、魔法猫等概念，也必须使用自然的中文名。",
+            "不要输出仅由两个输入名称拼接、重排或重复得到的结果。",
+            "如果最佳候选会形成循环，例如 土+尘埃 -> 土尘埃、土土尘埃，或任何不断重复既有名称的增长形式，请返回 success=false。",
+            "如果候选结果没有现实机制、历史记录、明确幻想作品、稳定幻想母题、神话传统或有意义的抽象/泛化概念作为依据，请返回 success=false。",
+            "避免过度合成超级对象，尤其避免神话升级。不要生成全能、无限、终极、多元宇宙、众神之上或无所不能的对象，除非它们由已命名作品或稳定神话/宗教传统直接确立，并且要写明来源。",
+            "确定结果后，必须把 type 分类为 creature、equipment、element、item 或 concept。",
+            "人物、身份角色、职业、具名人物、动物、怪物、神怪或明显有智能的生命体使用 creature。",
+            "只有可穿戴或可使用的装备器具使用 equipment。自然物质或自然力量使用 element。抽象状态、生命、能量、制度、关系、意义或主题使用 concept。其他具体物品使用 item。",
+            "对于 creature，要谨慎判断 background：现实表示以现实逻辑和现实能力为核心；历史表示有历史记载，可带一定浪漫化；幻想表示幻想游戏/电影/书籍/歌曲或稳定幻想母题中的生物，战斗力相对可控；神话表示神话/宗教存在，或神话/宗教/幻想作品中的超级存在。",
+            "对于 equipment，也必须填写 background、specialty 和 weakness：现实表示现实工程、现代器具或科学可解释装备；历史表示历史武器、甲胄、船械、传统器具或古代军械；幻想表示科幻、魔法、超科技、作品设定或稳定幻想母题装备；神话表示神器、神力、神话/宗教传统或创世级传说装备。",
+            "高科技、魔法、神力、因果律、终焉、黑洞、恒星、反物质、歼星、多元宇宙等装备必须写出可克制弱点、使用条件或代价，不得写成绝对无敌。",
+            "边界示例：鬼/幽灵通常应归为 幻想，而不是 神话；始龙/祖龙或创世/始祖龙通常应归为 神话，而不是 历史。",
+            "当没有自然新概念、结果会重复某个输入，或结果只是旧对象文字堆叠时，请返回失败。",
         ]
     requirements = [*requirements[:3], *shared_grounding_rules, *requirements[3:]]
     return json.dumps(
@@ -446,18 +820,18 @@ def _craft_prompt(a: GameObject, b: GameObject, operation: Literal["add", "subtr
                 {"name": b.name, "type": b.type, "description": b.description, "background": b.background},
             ],
             "schema": {
-                "success": "boolean",
-                "name": "Simplified Chinese string when success, except uppercase English acronym/proper abbreviation",
-                "emoji": "string when success",
-                "type": "element|item|equipment|creature|concept when success",
-                "description": "Simplified Chinese, required for equipment and creature",
-                "character_summary": "required for creature, <=50 Simplified Chinese chars",
-                "background": "现实|历史|幻想|神话 for creature, using the careful background definitions above",
-                "specialty": "Simplified Chinese, required for creature",
-                "weakness": "Simplified Chinese, required for creature",
-                "basis_category": "现实机制|历史记录|幻想作品|神话传统|抽象概念 when success",
-                "basis_note": "short Simplified Chinese explanation of the non-hallucinated basis when success; include source title for published works",
-                "failure_reason": "Simplified Chinese string when failed",
+                "success": "布尔值",
+                "name": "成功时填写简体中文字符串；只有全大写专名缩写或缩略语可以保留英文",
+                "emoji": "成功时填写一个合适的表情符号字符串",
+                "type": "成功时填写 element|item|equipment|creature|concept 之一",
+                "description": "简体中文；equipment 和 creature 必填",
+                "character_summary": "creature 必填，不超过 50 个中文字符",
+                "background": "equipment 和 creature 必填，按上文定义填写 现实|历史|幻想|神话",
+                "specialty": "简体中文；equipment 和 creature 必填",
+                "weakness": "简体中文；equipment 和 creature 必填",
+                "basis_category": "成功时填写 现实机制|历史记录|幻想作品|神话传统|抽象概念 之一",
+                "basis_note": "成功时填写简短的简体中文依据说明；如果基于公开作品，必须包含来源标题",
+                "failure_reason": "失败时填写简体中文原因",
             },
         },
         ensure_ascii=False,
@@ -496,7 +870,7 @@ async def generate_craft_result(a: GameObject, b: GameObject, operation: Literal
                     json={
                         "model": settings.llm_model,
                         "messages": [
-                            {"role": "system", "content": f"You are a strict JSON game design engine. {STRICT_JSON_SYSTEM_PROMPT}"},
+                            {"role": "system", "content": f"你是严格的 JSON 游戏设计引擎。{STRICT_JSON_SYSTEM_PROMPT}"},
                             {"role": "user", "content": prompt},
                         ],
                         "response_format": {"type": "json_object"},
@@ -535,12 +909,14 @@ async def generate_craft_result(a: GameObject, b: GameObject, operation: Literal
     latency_ms = int((time.perf_counter() - start) * 1000)
     observe("llm.craft_ms", latency_ms)
     if last_error is not None:
-        log_exception_event(
+        log_event(
+            logging.ERROR,
             "llm.craft_failed",
-            last_error,
             operation=operation,
             ingredient_ids=[a.id, b.id],
             latency_ms=latency_ms,
+            error_type=type(last_error).__name__,
+            failure_reason=_error_message(last_error),
         )
     else:
         log_event(
@@ -554,9 +930,36 @@ async def generate_craft_result(a: GameObject, b: GameObject, operation: Literal
     raise RuntimeError(f"LLM craft generation failed after retries: {_error_message(last_error)}")
 
 
-def _mock_battle_result(attacker: dict[str, Any], defender: dict[str, Any], environment: str, weather: str) -> LLMBattleResult:
+MOCK_BATTLE_ENVIRONMENTS_BY_POOL = {
+    "现实": ["废弃工厂", "城市天台", "海岸码头", "地下车库", "山地公路", "训练靶场"],
+    "历史": ["古城门外", "旧战船甲板", "山谷营地", "石砌堡垒", "河岸渡口", "王城校场"],
+    "幻想": ["魔力裂谷", "浮岛森林", "水晶迷宫", "熔火神殿", "镜像荒原", "星尘废墟"],
+    "神话": ["云海天阶", "上古祭坛", "归墟海眼", "九霄雷台", "昆仑雪岭", "幽冥河畔"],
+}
+MOCK_BATTLE_WEATHERS_BY_POOL = {
+    "现实": ["阴天微雨", "强侧风", "低温薄雾", "干燥尘风", "夜间探照", "闷热雷雨"],
+    "历史": ["寒风急雨", "战尘弥漫", "暮色沉云", "河雾潮湿", "烈日高照", "雪后泥泞"],
+    "幻想": ["魔雾翻涌", "星火雨", "元素乱流", "幻光强风", "炽热蒸汽", "冰晶微尘"],
+    "神话": ["天雷滚动", "神霞映空", "业风回旋", "玄冰寒潮", "灵雨倾落", "金光云暴"],
+}
+
+
+def _snapshot_pool(attacker: dict[str, Any], defender: dict[str, Any]) -> str:
+    for snapshot in (attacker, defender):
+        pool = snapshot.get("battle_pool")
+        if pool in MOCK_BATTLE_ENVIRONMENTS_BY_POOL:
+            return str(pool)
+    return "现实"
+
+
+def _mock_battle_result(attacker: dict[str, Any], defender: dict[str, Any]) -> LLMBattleResult:
     left = json.dumps(attacker, ensure_ascii=False, sort_keys=True)
     right = json.dumps(defender, ensure_ascii=False, sort_keys=True)
+    pool = _snapshot_pool(attacker, defender)
+    environments = MOCK_BATTLE_ENVIRONMENTS_BY_POOL[pool]
+    weathers = MOCK_BATTLE_WEATHERS_BY_POOL[pool]
+    environment = environments[_stable_index([left, right, pool, "environment"], len(environments))]
+    weather = weathers[_stable_index([left, right, pool, "weather"], len(weathers))]
     score = _stable_index([left, right, environment, weather], 100)
     winner = "attacker" if score >= 45 else "defender"
     notes = _battle_equipment_notes(attacker, "挑战方") + _battle_equipment_notes(defender, "防守方")
@@ -571,7 +974,7 @@ def _mock_battle_result(attacker: dict[str, Any], defender: dict[str, Any], envi
             f"在{environment}与{weather}中，防守方也按默认可用原则发挥装备：{equipment_text}。"
             "他们稳住阵型，拖过对手最强一轮攻势，再借环境与配合完成反击，最终取得胜利。"
         )
-    return LLMBattleResult(winner=winner, battle_summary=summary[:500])
+    return LLMBattleResult(environment=environment, weather=weather, winner=winner, battle_summary=summary[:500])
 
 
 def _battle_equipment_notes(snapshot: dict[str, Any], side_label: str) -> list[str]:
@@ -593,26 +996,29 @@ def _battle_equipment_notes(snapshot: dict[str, Any], side_label: str) -> list[s
 def build_battle_prompt(
     attacker: dict[str, Any],
     defender: dict[str, Any],
-    environment: str,
-    weather: str,
 ) -> str:
     return json.dumps(
         {
-            "task": "HeroCraft battle judgment",
+            "task": "HeroCraft 战斗判定",
             "attacker": attacker,
             "defender": defender,
-            "environment": environment,
-            "weather": weather,
             "rules": [
                 CHINA_MODERN_POLITICAL_HISTORY_BAN,
+                "先根据双方 battle_pool、角色画风、装备画风和可用性，生成一个具体战场 environment 与天气/态势 weather；不要从固定列表抽取，必须贴合双方画风但不能偏袒任一方。",
                 "装备必须按使用者的形态、体型、知识、训练、感知方式、可操作器官、能源、弹药、维护、授权、载具条件、战斗背景、环境与天气判断可用性。",
+                "必须先逐件判断关键装备可用性：full 表示完整发挥，limited 表示只能作为普通器物、象征物、笨重材料或有限效果，invalid 表示无法启动/无法操作/场景不成立。",
                 "如果使用者或场景不能满足装备的明确前置条件，装备应无效或大幅折损；不要让不合适装备按完整设定生效。",
-                "背景等级为 现实 < 历史 < 幻想 < 神话。跨越背景时必须降权：现实或历史池中，幻想/神话装备只能作为有限象征、材料或普通器物发挥，不能凭魔法、神力、因果律或传说设定直接获胜。",
-                "幻想池中也不得让神话级装备无条件碾压；只有使用者、背景与场景能合理承载时才可部分发挥，否则必须折损。",
+                "背景等级为 现实 < 历史 < 幻想 < 神话。跨越背景时必须降权：现实或历史池中，幻想、神话、超科幻、因果律、星际火力和终极概念装备只能作为有限象征、材料、普通器物或失效物发挥，不能凭魔法、神力、因果律、传说设定、反物质、恒星、黑洞、奇点、歼星、黑暗森林、多元宇宙等设定直接获胜。",
+                "幻想池中也不得让神话级、全能级、终焉级装备或生物无条件碾压；只有使用者、背景与场景能合理承载时才可部分发挥，否则必须折损。",
                 "普通现实或历史装备如果形态和条件匹配，可以发挥合理效用；限制重点是使用条件和背景压制，不是随意否定所有装备。",
-                "战报应具体描述装备是否有效、失效或折损的原因、环境影响与胜负转折，但不得超过 500 个中文字符。",
+                "战报应具体描述关键装备是 full、limited 还是 invalid，对应原因、环境影响与胜负转折；避免秒杀、绝对、无视、必然碾压等不受约束的表述；不得超过 500 个中文字符。",
             ],
-            "schema": {"winner": "attacker|defender", "battle_summary": "string <= 500 Chinese chars"},
+            "schema": {
+                "environment": "不超过 40 个中文字符的具体战场",
+                "weather": "不超过 24 个中文字符的天气或环境态势",
+                "winner": "填写 attacker 或 defender",
+                "battle_summary": "不超过 500 个中文字符的战报字符串",
+            },
         },
         ensure_ascii=False,
     )
@@ -630,19 +1036,19 @@ def _mock_daily_contest_theme() -> LLMDailyContestTheme:
 def build_daily_contest_theme_prompt(contest_date: str) -> str:
     return json.dumps(
         {
-            "task": "HeroCraft daily contest theme generation",
+            "task": "HeroCraft 每日赛主题生成",
             "date": contest_date,
             "requirements": [
-                "Return strict JSON only.",
+                "只返回严格 JSON。",
                 CHINA_MODERN_POLITICAL_HISTORY_BAN,
-                "Create one fun, competitive, and constrained daily contest theme for a game where players submit discovered objects.",
-                "The theme must be understandable, amusing, and difficult enough that many objects can compete but not every object qualifies.",
-                "Prefer measurable or strongly comparable criteria: speed, capacity, absurdity, survivability, usefulness, confusion, charm, danger, elegance, or other rankable dimensions.",
-                "Include 2 to 4 concrete constraints, such as excluding mythological objects, requiring an Earth context, requiring non-creatures, requiring crafted tangible items, or requiring concepts.",
-                "If a theme asks for 物品, 用品, 器物, 道具, 工具, 装备, 人造物, or 日常用品, its constraints must explicitly require a concrete object intentionally made by people or by intelligent beings in a fantasy setting, and explicitly exclude natural phenomena, weather, elements, concepts, locations, and creatures.",
-                "Do not mix crafted item wording with broad allowances such as 自然形成的非生物物体 unless the theme is specifically about natural objects instead of items or supplies.",
-                "Avoid themes that are purely random, impossible to judge, or decided only by personal taste.",
-                "All user-facing text must be Simplified Chinese and must not contain Traditional Chinese or ordinary English.",
+                "为玩家提交已发现对象的游戏，创建一个有趣、有竞争性、并且带明确限制的每日赛主题。",
+                "主题必须容易理解、带一点趣味，并且有足够难度：许多对象可以竞争，但不是所有对象都符合资格。",
+                "优先选择可衡量或强可比较的标准，例如速度、容量、荒诞程度、生存能力、实用性、迷惑性、魅力、危险性、优雅程度，或其他可排序维度。",
+                "包含 2 到 4 条具体限制，例如排除神话对象、要求地球语境、要求非生物、要求人工制作的有形物品，或要求概念类对象。",
+                "如果主题要求 物品、用品、器物、道具、工具、装备、人造物 或 日常用品，限制条件必须明确要求候选是由人类或幻想设定中的智慧生物有意制造的具体对象，并明确排除自然现象、天气、元素、概念、地点和生物。",
+                "除非主题专门讨论自然物体，否则不要把人工物品措辞与“自然形成的非生物物体”等宽泛允许条件混在一起。",
+                "避免纯随机、无法评判或只能靠个人口味决定的主题。",
+                "所有面向玩家的文本必须使用简体中文，不得包含繁体中文或普通英文。",
             ],
             "examples": [
                 "吃得最多的非神话生物",
@@ -650,10 +1056,10 @@ def build_daily_contest_theme_prompt(contest_date: str) -> str:
                 "最让人摸不着头脑的概念",
             ],
             "schema": {
-                "title": "short Simplified Chinese title",
-                "description": "Simplified Chinese description",
-                "judging_goal": "what the judge compares",
-                "constraints": "2-4 Simplified Chinese strings",
+                "title": "简短的简体中文标题",
+                "description": "简体中文说明",
+                "judging_goal": "评审需要比较的维度",
+                "constraints": "2 到 4 条简体中文限制",
             },
         },
         ensure_ascii=False,
@@ -681,7 +1087,7 @@ async def generate_daily_contest_theme(contest_date: str) -> TimedResult:
                     json={
                         "model": settings.llm_model,
                         "messages": [
-                            {"role": "system", "content": f"You design strict JSON daily contest themes. {STRICT_JSON_SYSTEM_PROMPT}"},
+                            {"role": "system", "content": f"你负责设计每日赛主题，并且只输出严格 JSON。{STRICT_JSON_SYSTEM_PROMPT}"},
                             {"role": "user", "content": prompt},
                         ],
                         "response_format": {"type": "json_object"},
@@ -725,34 +1131,34 @@ def build_daily_contest_judgment_prompt(
 ) -> str:
     return json.dumps(
         {
-            "task": "HeroCraft daily contest submission judgment",
+            "task": "HeroCraft 每日赛投稿评审",
             "contest": contest,
             "candidate_submission": candidate,
             "current_top_five": leaderboard,
             "requirements": [
-                "Return strict JSON only.",
+                "只返回严格 JSON。",
                 CHINA_MODERN_POLITICAL_HISTORY_BAN,
-                "Judge eligibility before ranking. Eligibility is a hard gate, not a scoring preference.",
-                "Treat the title, description, judging_goal, and every constraint as cumulative hard requirements. A candidate must satisfy all of them; a broad phrase must not relax a narrower theme word.",
-                "If the theme asks for 物品, 用品, 器物, 道具, 工具, 装备, 人造物, 人类制造, 智慧生物制造, or 日常用品, the candidate must be a concrete object intentionally made by people or by intelligent beings in a fantasy setting, and normally usable or handleable by a person, creature, or character. Eligible object types are item or equipment only.",
-                "For such crafted item themes, natural phenomena, weather, elements, abstract concepts, places, biological beings, and pure materials are ineligible even if they score well on safety, speed, usefulness, or another judging dimension. Examples of ineligible candidates include 雾, 云, 彩虹, 空气, 水, 火, 速度, 安全, 森林, 山.",
-                "If the contest says 非生物, that only excludes creatures; it does not make elements, weather, concepts, or places eligible when the theme also asks for a crafted item.",
-                "Judge whether the candidate object satisfies the contest constraints.",
-                "Compare the candidate against the current top five using the contest judging goal.",
-                "Consider all likely ranking possibilities, including candidate first, middle, fifth, outside top five, or ineligible.",
-                "If eligible, output ranked_submission_ids as the full strongest-to-weakest ordering of all compared eligible submissions that should remain considered.",
-                "comparison must be a JSON array of strings, for example [\"候选对象速度更快。\", \"当前第一名更稳定。\"]. Never return comparison as one plain string.",
-                "Use the provided submission_id values exactly. Do not invent ids.",
-                "If the candidate is ineligible, ranked_submission_ids may keep the current order and candidate_rank must be null.",
-                "Do not favor mythological or super objects unless the theme allows them and they satisfy the exact constraints.",
-                "All user-facing text must be Simplified Chinese and must not contain Traditional Chinese or ordinary English.",
+                "先判断资格，再进行排序。资格是硬门槛，不是评分偏好。",
+                "把 title、description、judging_goal 和每一条 constraint 都视为累积硬要求。候选对象必须全部满足；宽泛措辞不能放松更具体的主题词。",
+                "如果主题要求 物品、用品、器物、道具、工具、装备、人造物、人类制造、智慧生物制造 或 日常用品，候选必须是由人类或幻想设定中的智慧生物有意制造的具体对象，并且通常能被人、生物或角色使用或拿取。符合资格的对象 type 只能是 item 或 equipment。",
+                "对于这类人工物品主题，自然现象、天气、元素、抽象概念、地点、生物和纯材料都不符合资格，即使它们在安全性、速度、实用性或其他评审维度上表现很好也不行。不符合资格的例子包括 雾、云、彩虹、空气、水、火、速度、安全、森林、山。",
+                "如果比赛写了 非生物，它只排除 creature；当主题同时要求人工物品时，它不会让元素、天气、概念或地点变得符合资格。",
+                "判断候选对象是否满足比赛限制。",
+                "根据比赛 judging_goal，将候选对象与当前前五名比较。",
+                "考虑所有可能排序，包括候选第一、中间、第五、前五之外或不符合资格。",
+                "如果符合资格，ranked_submission_ids 必须输出所有被比较且仍应保留的合格投稿，从强到弱的完整顺序。",
+                "comparison 必须是 JSON 字符串数组，例如 [\"候选对象速度更快。\", \"当前第一名更稳定。\"]，绝对不要把 comparison 返回成单个普通字符串。",
+                "必须严格使用提供的 submission_id 值，不要编造 id。",
+                "如果候选不符合资格，ranked_submission_ids 可以保持当前顺序，candidate_rank 必须为 null。",
+                "不要偏袒神话或超级对象，除非主题允许它们且它们满足精确限制。",
+                "所有面向玩家的文本必须使用简体中文，不得包含繁体中文或普通英文。",
             ],
             "schema": {
-                "eligible": "boolean",
-                "ranked_submission_ids": "array of known submission_id integers in strongest-to-weakest order",
-                "candidate_rank": "candidate position in ranked_submission_ids, or null if ineligible/outside meaningful ranking",
-                "judge_comment": "short Simplified Chinese explanation",
-                "comparison": "0-6 concise Simplified Chinese comparison notes",
+                "eligible": "布尔值",
+                "ranked_submission_ids": "已知 submission_id 整数数组，按从强到弱排序",
+                "candidate_rank": "候选在 ranked_submission_ids 中的位置；不符合资格或无需进入有效排名时为 null",
+                "judge_comment": "简短的简体中文解释",
+                "comparison": "0 到 6 条简洁的简体中文比较说明",
             },
         },
         ensure_ascii=False,
@@ -812,7 +1218,7 @@ async def judge_daily_contest_submission(
                     json={
                         "model": settings.llm_model,
                         "messages": [
-                            {"role": "system", "content": f"You judge daily contest submissions. {STRICT_JSON_SYSTEM_PROMPT}"},
+                            {"role": "system", "content": f"你负责评审每日赛投稿，并且只输出严格 JSON。{STRICT_JSON_SYSTEM_PROMPT}"},
                             {"role": "user", "content": prompt},
                         ],
                         "response_format": {"type": "json_object"},
@@ -852,21 +1258,19 @@ async def judge_daily_contest_submission(
 async def judge_battle(
     attacker: dict[str, Any],
     defender: dict[str, Any],
-    environment: str,
-    weather: str,
 ) -> TimedResult:
     increment("llm.battle.calls")
     start = time.perf_counter()
     if settings.llm_mock:
-        result = _mock_battle_result(attacker, defender, environment, weather)
+        result = _mock_battle_result(attacker, defender)
         latency_ms = int((time.perf_counter() - start) * 1000)
         observe("llm.battle_ms", latency_ms)
         log_event(
             logging.INFO,
             "llm.battle_success",
             mock=True,
-            environment=environment,
-            weather=weather,
+            environment=result.environment,
+            weather=result.weather,
             winner=result.winner,
             latency_ms=latency_ms,
         )
@@ -875,7 +1279,7 @@ async def judge_battle(
             raw=result.model_dump_json(),
             latency_ms=latency_ms,
         )
-    prompt = build_battle_prompt(attacker, defender, environment, weather)
+    prompt = build_battle_prompt(attacker, defender)
     last_error: Exception | None = None
     for attempt in range(1, 4):
         try:
@@ -886,7 +1290,7 @@ async def judge_battle(
                     json={
                         "model": settings.llm_model,
                         "messages": [
-                            {"role": "system", "content": f"You judge game battles. {STRICT_JSON_SYSTEM_PROMPT}"},
+                            {"role": "system", "content": f"你负责判定游戏战斗，并且只输出严格 JSON。{STRICT_JSON_SYSTEM_PROMPT}"},
                             {"role": "user", "content": prompt},
                         ],
                         "response_format": {"type": "json_object"},
@@ -902,8 +1306,8 @@ async def judge_battle(
                 "llm.battle_success",
                 mock=False,
                 attempt=attempt,
-                environment=environment,
-                weather=weather,
+                environment=result.environment,
+                weather=result.weather,
                 winner=result.winner,
                 latency_ms=latency_ms,
             )
@@ -914,8 +1318,6 @@ async def judge_battle(
                 logging.WARNING,
                 "llm.battle_attempt_failed",
                 attempt=attempt,
-                environment=environment,
-                weather=weather,
                 error_type=type(exc).__name__,
                 failure_reason=_error_message(exc),
             )
@@ -926,16 +1328,12 @@ async def judge_battle(
         log_exception_event(
             "llm.battle_failed",
             last_error,
-            environment=environment,
-            weather=weather,
             latency_ms=latency_ms,
         )
     else:
         log_event(
             logging.ERROR,
             "llm.battle_failed",
-            environment=environment,
-            weather=weather,
             latency_ms=latency_ms,
             failure_reason="unknown",
         )

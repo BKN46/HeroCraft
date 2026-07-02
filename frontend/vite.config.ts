@@ -7,6 +7,12 @@ export default defineConfig({
     host: "0.0.0.0",
     port: 36024,
     strictPort: true,
-    allowedHosts: ["toogle.club", ".toogle.club", "localhost", "127.0.0.1"]
+    allowedHosts: ["toogle.club", ".toogle.club", "localhost", "127.0.0.1"],
+    proxy: {
+      "/api": {
+        target: "http://127.0.0.1:36025",
+        changeOrigin: true
+      }
+    }
   }
 });

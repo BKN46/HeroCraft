@@ -1,12 +1,13 @@
 import { ChevronRight, Star, Trash2 } from "lucide-react";
 import { type CSSProperties, type DragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, isAbortError, type ApiRequestOptions } from "../../api";
-import { objectBanLabel, type ObjectSortMode } from "../../gameRules";
+import { objectBanLabel, type ObjectDisplayItem, type ObjectSortMode } from "../../gameRules";
 import { COMPACT_OBJECT_CARD_HEIGHT, COMPACT_OBJECT_GRID_MIN_WIDTH, EmptyState, LONG_PRESS_DETAIL_MS, LONG_PRESS_MOVE_TOLERANCE, LoadingState, OBJECT_GRID_GAP, PROTECTED_INITIAL_OBJECT_NAMES, STANDARD_OBJECT_CARD_HEIGHT, STANDARD_OBJECT_GRID_MIN_WIDTH, VIRTUAL_LIST_THRESHOLD, cacheCraftSourcesForObject, craftOperationSymbol, errorText, hasCraftSources, objectDictionaryGroup, objectTitle, setsEqual, type ObjectViewMode, typeLabels } from "../../shared/common";
 import type { GameObject, ObjectCategory, ObjectDetail as ObjectDetailData } from "../../types";
 
 export function ObjectGrid({
   objects,
+  items: displayItems,
   favoriteIds,
   onPick,
   onDetail,
@@ -21,9 +22,14 @@ export function ObjectGrid({
   onLongPressDetail,
   selectionMode,
   selectedIds,
-  onToggleSelection
+  onToggleSelection,
+  reorderMode = false,
+  onReorderObject,
+  onToggleGroup,
+  onToggleGroupSelection
 }: {
   objects: GameObject[];
+  items?: ObjectDisplayItem[];
   favoriteIds: Set<number>;
   onPick: (object: GameObject) => void;
   onDetail: (object: GameObject) => void;
@@ -39,8 +45,15 @@ export function ObjectGrid({
   selectionMode: boolean;
   selectedIds: Set<number>;
   onToggleSelection: (object: GameObject) => void;
+  reorderMode?: boolean;
+  onReorderObject?: (draggedId: number, targetId: number) => void;
+  onToggleGroup?: (groupId: string) => void;
+  onToggleGroupSelection?: (group: ObjectDisplayItem & { kind: "group" }) => void;
 }) {
-  type ObjectGridItem = { kind: "group"; id: string; label: string } | { kind: "object"; object: GameObject };
+  type ObjectGridItem =
+    | { kind: "group"; id: string; label: string }
+    | { kind: "object"; object: GameObject; grouped: boolean }
+    | { kind: "group-card"; item: ObjectDisplayItem & { kind: "group" } };
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewport, setViewport] = useState({ width: 0, height: 520 });
@@ -55,7 +68,14 @@ export function ObjectGrid({
   } as CSSProperties;
   const showDictionaryGroups = sortMode === "dictionary";
   const items = useMemo<ObjectGridItem[]>(() => {
-    if (!showDictionaryGroups) return objects.map((object) => ({ kind: "object", object }));
+    if (displayItems) {
+      return displayItems.map((item) =>
+        item.kind === "group"
+          ? { kind: "group-card", item }
+          : { kind: "object", object: item.object, grouped: item.grouped }
+      );
+    }
+    if (!showDictionaryGroups) return objects.map((object) => ({ kind: "object", object, grouped: false }));
     let currentGroup = "";
     const nextItems: ObjectGridItem[] = [];
     for (const object of objects) {
@@ -64,11 +84,11 @@ export function ObjectGrid({
         currentGroup = group;
         nextItems.push({ kind: "group", id: `${group}-${object.id}`, label: group });
       }
-      nextItems.push({ kind: "object", object });
+      nextItems.push({ kind: "object", object, grouped: false });
     }
     return nextItems;
-  }, [objects, showDictionaryGroups]);
-  const virtualized = objects.length >= VIRTUAL_LIST_THRESHOLD;
+  }, [displayItems, objects, showDictionaryGroups]);
+  const virtualized = objects.length >= VIRTUAL_LIST_THRESHOLD && !reorderMode;
 
   useEffect(() => {
     if (!virtualized) return;
@@ -138,6 +158,16 @@ export function ObjectGrid({
             {visibleItems.map((item) =>
               item.kind === "group" ? (
                 <ObjectGroupMarker key={item.id} label={item.label} />
+              ) : item.kind === "group-card" ? (
+                <ObjectGroupCard
+                  key={item.item.group.id}
+                  item={item.item}
+                  selectedIds={selectedIds}
+                  selectionMode={selectionMode}
+                  viewMode={viewMode}
+                  onToggleGroup={onToggleGroup}
+                  onToggleGroupSelection={onToggleGroupSelection}
+                />
               ) : (
                 <ObjectCard
                   key={item.object.id}
@@ -149,11 +179,14 @@ export function ObjectGrid({
                   favorite={favoriteIds.has(item.object.id)}
                   highlighted={highlightId === item.object.id}
                   viewMode={viewMode}
+                  className={item.grouped ? "group-member-card" : ""}
                   selectionMode={selectionMode}
                   selected={selectedIds.has(item.object.id)}
                   onToggleSelection={onToggleSelection}
                   longPressEnabled={mobileLongPressEnabled}
                   onLongPressDetail={onLongPressDetail}
+                  reorderMode={reorderMode}
+                  onReorderObject={onReorderObject}
                 />
               )
             )}
@@ -168,6 +201,16 @@ export function ObjectGrid({
       {items.map((item) =>
         item.kind === "group" ? (
           <ObjectGroupMarker key={item.id} label={item.label} />
+        ) : item.kind === "group-card" ? (
+          <ObjectGroupCard
+            key={item.item.group.id}
+            item={item.item}
+            selectedIds={selectedIds}
+            selectionMode={selectionMode}
+            viewMode={viewMode}
+            onToggleGroup={onToggleGroup}
+            onToggleGroupSelection={onToggleGroupSelection}
+          />
         ) : (
           <ObjectCard
             key={item.object.id}
@@ -179,11 +222,14 @@ export function ObjectGrid({
             favorite={favoriteIds.has(item.object.id)}
             highlighted={highlightId === item.object.id}
             viewMode={viewMode}
+            className={item.grouped ? "group-member-card" : ""}
             selectionMode={selectionMode}
             selected={selectedIds.has(item.object.id)}
             onToggleSelection={onToggleSelection}
             longPressEnabled={mobileLongPressEnabled}
             onLongPressDetail={onLongPressDetail}
+            reorderMode={reorderMode}
+            onReorderObject={onReorderObject}
           />
         )
       )}
@@ -193,6 +239,78 @@ export function ObjectGrid({
 
 function ObjectGroupMarker({ label }: { label: string }) {
   return <div className="object-group-marker">{label}</div>;
+}
+
+function ObjectGroupCard({
+  item,
+  selectedIds,
+  selectionMode,
+  viewMode,
+  onToggleGroup,
+  onToggleGroupSelection
+}: {
+  item: ObjectDisplayItem & { kind: "group" };
+  selectedIds: Set<number>;
+  selectionMode: boolean;
+  viewMode: ObjectViewMode;
+  onToggleGroup?: (groupId: string) => void;
+  onToggleGroupSelection?: (group: ObjectDisplayItem & { kind: "group" }) => void;
+}) {
+  const selected = item.objects.every((object) => selectedIds.has(object.id));
+  const partial = !selected && item.objects.some((object) => selectedIds.has(object.id));
+  const compact = viewMode === "compact";
+
+  function activate() {
+    if (selectionMode) {
+      onToggleGroupSelection?.(item);
+      return;
+    }
+    onToggleGroup?.(item.group.id);
+  }
+
+  return (
+    <article
+      className={[
+        "object-card object-group-card",
+        compact ? "compact" : "",
+        item.expanded ? "expanded" : "",
+        selectionMode ? "selectable" : "",
+        selected ? "selected" : "",
+        partial ? "partial-selected" : ""
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
+      {selectionMode && (
+        <span
+          className={[
+            "object-select-indicator",
+            selected ? "active" : "",
+            partial ? "partial" : ""
+          ]
+            .filter(Boolean)
+            .join(" ")}
+          aria-hidden="true"
+        >
+          {selected ? "✓" : partial ? "−" : ""}
+        </span>
+      )}
+      <button
+        className="object-main object-group-main"
+        onClick={activate}
+        title={selectionMode ? `${selected ? "取消选择" : "选择"}收纳组：${item.representative.name}` : `${item.expanded ? "收起" : "展开"}收纳组：${item.representative.name}`}
+        aria-label={selectionMode ? `${selected ? "取消选择" : "选择"}收纳组：${item.representative.name}` : `${item.expanded ? "收起" : "展开"}收纳组：${item.representative.name}`}
+        aria-expanded={selectionMode ? undefined : item.expanded}
+      >
+        <span>{item.representative.emoji}</span>
+        <strong>{item.representative.name}</strong>
+        {!compact && <small>{item.objects.length} 个同类项</small>}
+      </button>
+      <button className="object-group-fold" onClick={activate} title={item.expanded ? "收起同类项" : "展开同类项"} aria-label={item.expanded ? "收起同类项" : "展开同类项"}>
+        <span>{item.objects.length}</span>
+      </button>
+    </article>
+  );
 }
 
 
@@ -213,7 +331,9 @@ export function ObjectCard({
   favoriteEnabled = true,
   draggable = true,
   className = "",
-  metaText
+  metaText,
+  reorderMode = false,
+  onReorderObject
 }: {
   object: GameObject;
   onPick: (object: GameObject) => void;
@@ -232,6 +352,8 @@ export function ObjectCard({
   draggable?: boolean;
   className?: string;
   metaText?: string;
+  reorderMode?: boolean;
+  onReorderObject?: (draggedId: number, targetId: number) => void;
 }) {
   const compact = viewMode === "compact";
   const longPressTimerRef = useRef<number | null>(null);
@@ -301,14 +423,40 @@ export function ObjectCard({
       ]
         .filter(Boolean)
         .join(" ")}
-      draggable={draggable && !selectionMode && !object.is_banned}
+      draggable={draggable && !selectionMode && (reorderMode || !object.is_banned)}
       onDragStart={(event) => {
         if (!draggable) {
           event.preventDefault();
           return;
         }
+        if (reorderMode) {
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("text/herocraft-reorder-object", String(object.id));
+          return;
+        }
         onDragStart(event, object);
       }}
+      onDragOver={
+        reorderMode
+          ? (event) => {
+              if (event.dataTransfer.types.includes("text/herocraft-reorder-object")) {
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "move";
+              }
+            }
+          : undefined
+      }
+      onDrop={
+        reorderMode
+          ? (event) => {
+              const draggedId = Number(event.dataTransfer.getData("text/herocraft-reorder-object"));
+              if (draggedId > 0) {
+                event.preventDefault();
+                onReorderObject?.(draggedId, object.id);
+              }
+            }
+          : undefined
+      }
     >
       {selectionMode ? (
         <span className={selected ? "object-select-indicator active" : "object-select-indicator"} aria-hidden="true">
@@ -528,11 +676,14 @@ function ObjectCategoryEditor({
 }) {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set(object.category_ids));
   const [newName, setNewName] = useState("");
-  const [renamingId, setRenamingId] = useState<number | null>(null);
+  const [categoryToAdd, setCategoryToAdd] = useState<number | "">("");
+  const [manageCategoryId, setManageCategoryId] = useState<number | "">("");
   const [renameName, setRenameName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const selectedCategories = categories.filter((category) => object.category_ids.includes(category.id));
+  const selectedCategories = categories.filter((category) => selectedIds.has(category.id));
+  const availableCategories = categories.filter((category) => !selectedIds.has(category.id));
+  const managedCategory = manageCategoryId === "" ? null : (categories.find((category) => category.id === manageCategoryId) ?? null);
   const dirty = categories.length > 0 && !setsEqual(selectedIds, new Set(object.category_ids));
 
   useEffect(() => {
@@ -540,14 +691,33 @@ function ObjectCategoryEditor({
     setError("");
   }, [object.id, object.category_ids]);
 
-  function toggleCategory(categoryId: number) {
+  useEffect(() => {
+    if (categoryToAdd !== "" && !availableCategories.some((category) => category.id === categoryToAdd)) {
+      setCategoryToAdd("");
+    }
+  }, [availableCategories, categoryToAdd]);
+
+  useEffect(() => {
+    if (manageCategoryId !== "" && !categories.some((category) => category.id === manageCategoryId)) {
+      setManageCategoryId("");
+      setRenameName("");
+    }
+  }, [categories, manageCategoryId]);
+
+  function addSelectedCategory() {
+    if (categoryToAdd === "") return;
     setSelectedIds((current) => {
       const next = new Set(current);
-      if (next.has(categoryId)) {
-        next.delete(categoryId);
-      } else {
-        next.add(categoryId);
-      }
+      next.add(categoryToAdd);
+      return next;
+    });
+    setCategoryToAdd("");
+  }
+
+  function removeSelectedCategory(categoryId: number) {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      next.delete(categoryId);
       return next;
     });
   }
@@ -578,6 +748,7 @@ function ObjectCategoryEditor({
       const nextIds = [...selectedIds, category.id];
       setSelectedIds(new Set(nextIds));
       setNewName("");
+      setCategoryToAdd("");
       const updatedObject = await api.updateObjectCategories(object.id, nextIds);
       onObjectChanged(updatedObject);
       onToast("分类已创建");
@@ -600,8 +771,8 @@ function ObjectCategoryEditor({
           .map((item) => (item.id === category.id ? category : item))
           .sort((left, right) => left.name.localeCompare(right.name, "zh-Hans-CN") || left.id - right.id)
       );
-      setRenamingId(null);
-      setRenameName("");
+      setManageCategoryId(category.id);
+      setRenameName(category.name);
       onToast("分类已重命名");
     } catch (err) {
       setError(errorText(err));
@@ -620,6 +791,8 @@ function ObjectCategoryEditor({
       onCategoryDeleted(categoryId);
       const nextIds = [...selectedIds].filter((id) => id !== categoryId);
       setSelectedIds(new Set(nextIds));
+      setManageCategoryId("");
+      setRenameName("");
       if (object.category_ids.includes(categoryId)) {
         const updatedObject = await api.updateObjectCategories(object.id, nextIds);
         onObjectChanged(updatedObject);
@@ -645,10 +818,43 @@ function ObjectCategoryEditor({
       </div>
       <div className="category-chip-list">
         {selectedCategories.length ? (
-          selectedCategories.map((category) => <span key={category.id}>{category.name}</span>)
+          selectedCategories.map((category) => (
+            <span key={category.id} className="category-chip">
+              {category.name}
+              <button
+                type="button"
+                onClick={() => removeSelectedCategory(category.id)}
+                disabled={busy}
+                title={`移除分类：${category.name}`}
+                aria-label={`移除分类：${category.name}`}
+              >
+                ×
+              </button>
+            </span>
+          ))
         ) : (
           <span className="muted-chip">未分类</span>
         )}
+      </div>
+      <div className="category-selector-row">
+        <label>
+          <span>选择分类</span>
+          <select
+            value={categoryToAdd === "" ? "" : String(categoryToAdd)}
+            onChange={(event) => setCategoryToAdd(event.target.value ? Number(event.target.value) : "")}
+            disabled={busy || !availableCategories.length}
+          >
+            <option value="">{availableCategories.length ? "选择分类" : "暂无可添加分类"}</option>
+            {availableCategories.map((category) => (
+              <option key={category.id} value={category.id}>
+                {category.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button className="icon-text-button" onClick={addSelectedCategory} disabled={busy || categoryToAdd === ""}>
+          添加
+        </button>
       </div>
       <div className="category-create-row">
         <input
@@ -664,56 +870,48 @@ function ObjectCategoryEditor({
         </button>
       </div>
       {categories.length ? (
-        <div className="category-option-list">
-          {categories.map((category) => {
-            const renaming = renamingId === category.id;
-            return (
-              <div className="category-option-row" key={category.id}>
-                <label className="category-toggle">
-                  <input
-                    type="checkbox"
-                    checked={selectedIds.has(category.id)}
-                    onChange={() => toggleCategory(category.id)}
-                    disabled={busy}
-                  />
-                  <span>{category.name}</span>
-                </label>
-                {renaming ? (
-                  <div className="category-rename-row">
-                    <input
-                      value={renameName}
-                      onChange={(event) => setRenameName(event.target.value)}
-                      maxLength={32}
-                      aria-label={`重命名 ${category.name}`}
-                      disabled={busy}
-                    />
-                    <button className="icon-text-button" onClick={() => void renameCategory(category.id)} disabled={busy || !renameName.trim()}>
-                      保存
-                    </button>
-                    <button className="text-button compact-action" onClick={() => setRenamingId(null)} disabled={busy}>
-                      取消
-                    </button>
-                  </div>
-                ) : (
-                  <div className="category-row-actions">
-                    <button
-                      className="text-button compact-action"
-                      onClick={() => {
-                        setRenamingId(category.id);
-                        setRenameName(category.name);
-                      }}
-                      disabled={busy}
-                    >
-                      改名
-                    </button>
-                    <button className="danger-button subtle" onClick={() => void deleteCategory(category.id)} disabled={busy}>
-                      删除
-                    </button>
-                  </div>
-                )}
-              </div>
-            );
-          })}
+        <div className="category-manage-panel">
+          <label className="category-manage-select">
+            <span>管理分类</span>
+            <select
+              value={manageCategoryId === "" ? "" : String(manageCategoryId)}
+              onChange={(event) => {
+                const nextId = event.target.value ? Number(event.target.value) : "";
+                const nextCategory = nextId === "" ? null : categories.find((category) => category.id === nextId);
+                setManageCategoryId(nextId);
+                setRenameName(nextCategory?.name ?? "");
+              }}
+              disabled={busy}
+            >
+              <option value="">选择一个已有分类</option>
+              {categories.map((category) => (
+                <option key={category.id} value={category.id}>
+                  {category.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          {managedCategory && (
+            <div className="category-manage-actions">
+              <input
+                value={renameName}
+                onChange={(event) => setRenameName(event.target.value)}
+                maxLength={32}
+                aria-label={`重命名 ${managedCategory.name}`}
+                disabled={busy}
+              />
+              <button
+                className="icon-text-button"
+                onClick={() => void renameCategory(managedCategory.id)}
+                disabled={busy || !renameName.trim() || renameName.trim() === managedCategory.name}
+              >
+                保存改名
+              </button>
+              <button className="danger-button subtle" onClick={() => void deleteCategory(managedCategory.id)} disabled={busy}>
+                删除分类
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <p className="muted">还没有自定义分类</p>

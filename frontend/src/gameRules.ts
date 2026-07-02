@@ -1,16 +1,30 @@
-import type { BattleMode, GameObject, LoadoutMember, ObjectType } from "./types";
+import type { BattleMode, GameObject, LoadoutMember, ObjectCategory, ObjectGroupPreference, ObjectType } from "./types";
 
+export type CategoryTabId = "all" | "first_craft" | "none" | `category:${number}`;
+export type ObjectCategoryFilter = number | "all" | "none" | "first_craft";
 export type LegacyObjectType = ObjectType | "character";
-export type LegacyGameObject = Omit<GameObject, "type" | "category_ids" | "is_banned" | "ban_reason" | "banned_at" | "banned_by_user_id"> & {
+export type LegacyGameObject = Omit<
+  GameObject,
+  "type" | "category_ids" | "is_banned" | "ban_reason" | "banned_at" | "banned_by_user_id" | "discovery_method" | "is_first_discoverer"
+> & {
   type: LegacyObjectType;
   category_ids?: number[];
   is_banned?: boolean;
   ban_reason?: string | null;
   banned_at?: string | null;
   banned_by_user_id?: number | null;
+  discovery_method?: string | null;
+  is_first_discoverer?: boolean;
 };
-export type ObjectSortMode = "emoji" | "obtained_asc" | "obtained_desc" | "dictionary";
+export type ObjectSortMode = "emoji" | "obtained_asc" | "obtained_desc" | "dictionary" | "category" | "custom";
 export type ObjectBackgroundFilter = "all" | "none" | "现实" | "历史" | "幻想" | "神话";
+export type ObjectFilterOptions = {
+  currentUserId?: number | null;
+};
+export type ObjectDisplayItem =
+  | { kind: "object"; object: GameObject; grouped: false }
+  | { kind: "object"; object: GameObject; grouped: true; groupId: string }
+  | { kind: "group"; group: ObjectGroupPreference; objects: GameObject[]; representative: GameObject; expanded: boolean };
 
 export interface DailyContestPrefilter {
   type: ObjectType | "all";
@@ -40,6 +54,8 @@ export function normalizeGameObject(object: LegacyGameObject): GameObject {
     ban_reason: object.ban_reason ?? null,
     banned_at: object.banned_at ?? null,
     banned_by_user_id: object.banned_by_user_id ?? null,
+    discovery_method: object.discovery_method ?? null,
+    is_first_discoverer: Boolean(object.is_first_discoverer),
     category_ids: Array.isArray(object.category_ids)
       ? Array.from(new Set(object.category_ids.filter((id) => Number.isInteger(id) && id > 0)))
       : []
@@ -72,6 +88,218 @@ function compareObjectsByObtained(left: GameObject, right: GameObject, direction
   return direction === "asc" ? ordered : -ordered;
 }
 
+export function isFirstCraftObject(object: GameObject, currentUserId?: number | null): boolean {
+  return Boolean(object.is_first_discoverer) || (currentUserId != null && object.first_discoverer_id === currentUserId);
+}
+
+export function categoryTabIdForCategory(categoryId: number): CategoryTabId {
+  return `category:${categoryId}`;
+}
+
+export function categoryFilterToTabId(filter: ObjectCategoryFilter): CategoryTabId {
+  if (filter === "all" || filter === "none" || filter === "first_craft") return filter;
+  return categoryTabIdForCategory(filter);
+}
+
+export function categoryTabIdToFilter(tabId: CategoryTabId): ObjectCategoryFilter {
+  if (tabId === "all" || tabId === "none" || tabId === "first_craft") return tabId;
+  return Number(tabId.slice("category:".length));
+}
+
+export function defaultCategoryTabOrder(categories: ObjectCategory[]): CategoryTabId[] {
+  return ["all", ...categories.map((category) => categoryTabIdForCategory(category.id)), "first_craft", "none"];
+}
+
+export function normalizeCategoryTabOrder(storedOrder: string[], categories: ObjectCategory[]): CategoryTabId[] {
+  const defaults = defaultCategoryTabOrder(categories);
+  const defaultSet = new Set<string>(defaults);
+  const seen = new Set<string>();
+  const result: CategoryTabId[] = [];
+  for (const tabId of storedOrder) {
+    if (!defaultSet.has(tabId) || seen.has(tabId)) continue;
+    seen.add(tabId);
+    result.push(tabId as CategoryTabId);
+  }
+  for (const tabId of defaults) {
+    if (!seen.has(tabId)) {
+      seen.add(tabId);
+      result.push(tabId);
+    }
+  }
+  return result;
+}
+
+export function normalizeObjectOrder(storedOrder: number[], objects: GameObject[]): number[] {
+  const objectIds = new Set(objects.map((object) => object.id));
+  const seen = new Set<number>();
+  const result: number[] = [];
+  for (const objectId of storedOrder) {
+    if (!objectIds.has(objectId) || seen.has(objectId)) continue;
+    seen.add(objectId);
+    result.push(objectId);
+  }
+  for (const object of objects) {
+    if (!seen.has(object.id)) {
+      seen.add(object.id);
+      result.push(object.id);
+    }
+  }
+  return result;
+}
+
+export function reorderVisibleObjectOrder(globalOrder: number[], visibleIds: number[], draggedId: number, targetId: number): number[] {
+  const completeOrder = [...globalOrder];
+  const knownIds = new Set(completeOrder);
+  for (const id of visibleIds) {
+    if (!knownIds.has(id)) {
+      knownIds.add(id);
+      completeOrder.push(id);
+    }
+  }
+  if (draggedId === targetId) return completeOrder;
+  const visibleSet = new Set(visibleIds);
+  const orderedVisible = normalizeVisibleOrder(completeOrder, visibleIds).filter((id) => id !== draggedId);
+  const targetIndex = orderedVisible.indexOf(targetId);
+  if (targetIndex < 0 || !visibleSet.has(draggedId)) return completeOrder;
+  orderedVisible.splice(targetIndex, 0, draggedId);
+  let cursor = 0;
+  const remainingVisible = new Set(visibleIds);
+  return completeOrder.map((id) => {
+    if (!remainingVisible.has(id)) return id;
+    const replacement = orderedVisible[cursor] ?? id;
+    cursor += 1;
+    return replacement;
+  });
+}
+
+export function normalizeObjectGroups(groups: ObjectGroupPreference[], objects: GameObject[]): ObjectGroupPreference[] {
+  const objectIds = new Set(objects.map((object) => object.id));
+  const assignedIds = new Set<number>();
+  const seenGroupIds = new Set<string>();
+  const result: ObjectGroupPreference[] = [];
+  for (const group of groups) {
+    const groupId = String(group.id || "").trim();
+    if (!groupId || seenGroupIds.has(groupId)) continue;
+    const nextIds: number[] = [];
+    for (const objectId of group.object_ids) {
+      if (!objectIds.has(objectId) || assignedIds.has(objectId) || nextIds.includes(objectId)) continue;
+      nextIds.push(objectId);
+    }
+    if (nextIds.length < 2) continue;
+    nextIds.forEach((objectId) => assignedIds.add(objectId));
+    seenGroupIds.add(groupId);
+    result.push({ id: groupId, object_ids: nextIds });
+  }
+  return result;
+}
+
+export function createObjectGroup(
+  groups: ObjectGroupPreference[],
+  selectedIds: number[],
+  visibleOrder: number[],
+  objects: GameObject[],
+  groupId: string
+): ObjectGroupPreference[] {
+  const selectedSet = new Set(selectedIds);
+  const orderedIds = [
+    ...visibleOrder.filter((id) => selectedSet.has(id)),
+    ...selectedIds.filter((id) => !visibleOrder.includes(id))
+  ];
+  const replacement = { id: groupId, object_ids: orderedIds };
+  return normalizeObjectGroups(
+    [...groups.map((group) => ({ ...group, object_ids: group.object_ids.filter((id) => !selectedSet.has(id)) })), replacement],
+    objects
+  );
+}
+
+export function ungroupObjects(
+  groups: ObjectGroupPreference[],
+  selectedIds: number[],
+  objects: GameObject[]
+): ObjectGroupPreference[] {
+  const selectedSet = new Set(selectedIds);
+  return normalizeObjectGroups(
+    groups.map((group) => ({ ...group, object_ids: group.object_ids.filter((id) => !selectedSet.has(id)) })),
+    objects
+  );
+}
+
+export function toggleVisibleSelection(current: ReadonlySet<number>, visibleIds: number[]): Set<number> {
+  const next = new Set(current);
+  const allSelected = visibleIds.length > 0 && visibleIds.every((id) => next.has(id));
+  for (const id of visibleIds) {
+    if (allSelected) {
+      next.delete(id);
+    } else {
+      next.add(id);
+    }
+  }
+  return next;
+}
+
+export function objectDisplayItems(
+  objects: GameObject[],
+  groups: ObjectGroupPreference[],
+  expandedGroupIds: ReadonlySet<string>
+): ObjectDisplayItem[] {
+  const groupByObjectId = new Map<number, ObjectGroupPreference>();
+  for (const group of groups) {
+    for (const objectId of group.object_ids) {
+      groupByObjectId.set(objectId, group);
+    }
+  }
+  const visibleObjectsByGroupId = new Map<string, GameObject[]>();
+  for (const object of objects) {
+    const group = groupByObjectId.get(object.id);
+    if (!group) continue;
+    const visibleObjects = visibleObjectsByGroupId.get(group.id) ?? [];
+    visibleObjects.push(object);
+    visibleObjectsByGroupId.set(group.id, visibleObjects);
+  }
+  const emittedGroups = new Set<string>();
+  const items: ObjectDisplayItem[] = [];
+  for (const object of objects) {
+    const group = groupByObjectId.get(object.id);
+    if (!group) {
+      items.push({ kind: "object", object, grouped: false });
+      continue;
+    }
+    if (emittedGroups.has(group.id)) continue;
+    const visibleObjects = visibleObjectsByGroupId.get(group.id) ?? [];
+    if (visibleObjects.length < 2) {
+      items.push({ kind: "object", object, grouped: false });
+      continue;
+    }
+    emittedGroups.add(group.id);
+    const expanded = expandedGroupIds.has(group.id);
+    items.push({ kind: "group", group, objects: visibleObjects, representative: visibleObjects[0], expanded });
+    if (expanded) {
+      for (const member of visibleObjects) {
+        items.push({ kind: "object", object: member, grouped: true, groupId: group.id });
+      }
+    }
+  }
+  return items;
+}
+
+function normalizeVisibleOrder(globalOrder: number[], visibleIds: number[]): number[] {
+  const visibleSet = new Set(visibleIds);
+  const seen = new Set<number>();
+  const result: number[] = [];
+  for (const id of globalOrder) {
+    if (!visibleSet.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
+  }
+  for (const id of visibleIds) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      result.push(id);
+    }
+  }
+  return result;
+}
+
 export function compareObjectsBySortMode(left: GameObject, right: GameObject, mode: ObjectSortMode): number {
   if (mode === "obtained_asc") return compareObjectsByObtained(left, right, "asc");
   if (mode === "obtained_desc") return compareObjectsByObtained(left, right, "desc");
@@ -82,12 +310,37 @@ export function compareObjectsBySortMode(left: GameObject, right: GameObject, mo
 export function sortObjects<T extends GameObject>(
   objects: T[],
   mode: ObjectSortMode = "emoji",
-  favoriteIds?: ReadonlySet<number>
+  favoriteIds?: ReadonlySet<number>,
+  options: {
+    categoryTabOrder?: CategoryTabId[];
+    customObjectOrder?: number[];
+  } = {}
 ): T[] {
+  const customRank = new Map((options.customObjectOrder ?? []).map((id, index) => [id, index]));
+  const categoryRank = new Map(
+    (options.categoryTabOrder ?? [])
+      .filter((tabId): tabId is `category:${number}` => tabId.startsWith("category:"))
+      .map((tabId, index) => [Number(tabId.slice("category:".length)), index])
+  );
+
+  function customCompare(left: GameObject, right: GameObject): number {
+    return (customRank.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (customRank.get(right.id) ?? Number.MAX_SAFE_INTEGER);
+  }
+
+  function categoryCompare(left: GameObject, right: GameObject): number {
+    const uncategorizedRank = Number.MAX_SAFE_INTEGER - 1;
+    const leftRank = Math.min(...left.category_ids.map((id) => categoryRank.get(id) ?? Number.MAX_SAFE_INTEGER), uncategorizedRank);
+    const rightRank = Math.min(...right.category_ids.map((id) => categoryRank.get(id) ?? Number.MAX_SAFE_INTEGER), uncategorizedRank);
+    if (leftRank !== rightRank) return leftRank - rightRank;
+    return customCompare(left, right) || compareObjectsByObtained(left, right, "asc");
+  }
+
   return [...objects].sort((left, right) => {
     const leftFavorite = favoriteIds?.has(left.id) ? 1 : 0;
     const rightFavorite = favoriteIds?.has(right.id) ? 1 : 0;
     if (leftFavorite !== rightFavorite) return rightFavorite - leftFavorite;
+    if (mode === "custom") return customCompare(left, right) || compareObjectsByObtained(left, right, "asc");
+    if (mode === "category") return categoryCompare(left, right);
     return compareObjectsBySortMode(left, right, mode);
   });
 }
@@ -100,14 +353,19 @@ export function filterObjects(
   objects: GameObject[],
   query: string,
   typeFilter: ObjectType | "all",
-  categoryFilter: number | "all" | "none" = "all"
+  categoryFilter: ObjectCategoryFilter = "all",
+  options: ObjectFilterOptions = {}
 ): GameObject[] {
   const term = query.trim().toLocaleLowerCase();
   return objects.filter((object) => {
     const matchesType = typeFilter === "all" || object.type === typeFilter;
     const matchesCategory =
       categoryFilter === "all" ||
-      (categoryFilter === "none" ? object.category_ids.length === 0 : object.category_ids.includes(categoryFilter));
+      (categoryFilter === "none"
+        ? object.category_ids.length === 0
+        : categoryFilter === "first_craft"
+          ? isFirstCraftObject(object, options.currentUserId)
+          : object.category_ids.includes(categoryFilter));
     const matchesQuery = !term || object.name.toLocaleLowerCase().includes(term);
     return matchesType && matchesCategory && matchesQuery;
   });

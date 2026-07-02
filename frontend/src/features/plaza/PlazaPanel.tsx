@@ -31,6 +31,7 @@ export function PlazaPanel({
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [loadingList, setLoadingList] = useState(false);
   const [savingDisplay, setSavingDisplay] = useState(false);
+  const [removingDisplayId, setRemovingDisplayId] = useState<number | null>(null);
   const [error, setError] = useState("");
   const debouncedQuery = useDebouncedValue(query, SEARCH_DEBOUNCE_MS);
   const displayOptions = useMemo(() => objects.filter(isObjectUsable), [objects]);
@@ -136,6 +137,24 @@ export function PlazaPanel({
       object: display.object,
       source: { kind: "plaza", displayId: display.id, ownerNickname: display.nickname }
     });
+  }
+
+  async function removePlazaDisplay(display: PlazaDisplay) {
+    if (!window.confirm(`确认撤下 ${display.nickname} 的广场展示「${objectTitle(display.object)}」？`)) return;
+    setRemovingDisplayId(display.id);
+    setError("");
+    try {
+      await api.adminRemovePlazaDisplay(display.id);
+      setItems((current) => current.filter((item) => item.id !== display.id));
+      setTotal((current) => Math.max(0, current - 1));
+      onToast("已撤下广场展示");
+      await loadStatus({ suppressRecoverableError: true });
+      await loadDisplays(offset, { suppressRecoverableError: true });
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setRemovingDisplayId(null);
+    }
   }
 
   const remainingText = status ? `${status.remaining_today}/${status.daily_limit}` : "--";
@@ -281,7 +300,16 @@ export function PlazaPanel({
           ) : items.length ? (
             <div className="plaza-grid">
               {items.map((display) => (
-                <PlazaObjectCard key={display.id} display={display} currentUserId={user.id} onPick={pickPlazaDisplay} onToast={onToast} />
+                <PlazaObjectCard
+                  key={display.id}
+                  display={display}
+                  currentUserId={user.id}
+                  isAdmin={user.is_admin}
+                  removing={removingDisplayId === display.id}
+                  onPick={pickPlazaDisplay}
+                  onRemove={removePlazaDisplay}
+                  onToast={onToast}
+                />
               ))}
             </div>
           ) : (
@@ -307,12 +335,18 @@ export function PlazaPanel({
 function PlazaObjectCard({
   display,
   currentUserId,
+  isAdmin,
+  removing,
   onPick,
+  onRemove,
   onToast
 }: {
   display: PlazaDisplay;
   currentUserId: number;
+  isAdmin: boolean;
+  removing: boolean;
   onPick: (display: PlazaDisplay) => void;
+  onRemove: (display: PlazaDisplay) => void;
   onToast: (message: string) => void;
 }) {
   const isOwnDisplay = display.user_id === currentUserId;
@@ -327,24 +361,31 @@ function PlazaObjectCard({
   }
 
   return (
-    <ObjectCard
-      object={display.object}
-      onPick={handlePick}
-      onDetail={handlePick}
-      onDragStart={(event) => event.preventDefault()}
-      onToggleFavorite={() => undefined}
-      favorite={false}
-      highlighted={false}
-      viewMode="standard"
-      selectionMode={false}
-      selected={isOwnDisplay}
-      onToggleSelection={handlePick}
-      longPressEnabled={false}
-      onLongPressDetail={() => undefined}
-      favoriteEnabled={false}
-      draggable={false}
-      className="plaza-object-card"
-      metaText={`${typeLabels[display.object.type]} · ${nickname} · 热度 ${display.hotness}`}
-    />
+    <article className="plaza-display-card">
+      <ObjectCard
+        object={display.object}
+        onPick={handlePick}
+        onDetail={handlePick}
+        onDragStart={(event) => event.preventDefault()}
+        onToggleFavorite={() => undefined}
+        favorite={false}
+        highlighted={false}
+        viewMode="standard"
+        selectionMode={false}
+        selected={isOwnDisplay}
+        onToggleSelection={handlePick}
+        longPressEnabled={false}
+        onLongPressDetail={() => undefined}
+        favoriteEnabled={false}
+        draggable={false}
+        className="plaza-object-card"
+        metaText={`${typeLabels[display.object.type]} · ${nickname} · 热度 ${display.hotness}`}
+      />
+      {isAdmin && (
+        <button className="danger-button subtle plaza-remove-button" onClick={() => onRemove(display)} disabled={removing}>
+          {removing ? "撤下中" : "撤下"}
+        </button>
+      )}
+    </article>
   );
 }

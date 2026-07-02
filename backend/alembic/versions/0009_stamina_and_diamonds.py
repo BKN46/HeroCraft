@@ -30,8 +30,7 @@ def upgrade() -> None:
             sa.Column(
                 "stamina_updated_at",
                 sa.DateTime(timezone=True),
-                nullable=False,
-                server_default=sa.text("CURRENT_TIMESTAMP"),
+                nullable=True,
             ),
         )
     if not _has_column("users", "diamonds"):
@@ -46,6 +45,13 @@ def upgrade() -> None:
     op.execute("UPDATE users SET stamina = 30, diamonds = 0, stamina_updated_at = CURRENT_TIMESTAMP")
     op.execute("UPDATE redemption_codes SET reward_diamonds = reward_chances * 1000")
     op.execute("UPDATE redemption_code_batches SET reward_diamonds = reward_chances * 1000")
+    if _has_column("users", "stamina_updated_at"):
+        with op.batch_alter_table("users") as batch_op:
+            batch_op.alter_column(
+                "stamina_updated_at",
+                existing_type=sa.DateTime(timezone=True),
+                nullable=False,
+            )
 
 
 def downgrade() -> None:

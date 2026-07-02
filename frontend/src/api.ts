@@ -15,6 +15,7 @@ import type {
   AdminAuditListResponse,
   AdminMetrics,
   AdminPlayerListResponse,
+  AutoObjectCategoryResponse,
   GameObject,
   LeaderboardEntry,
   LeaderboardResponse,
@@ -23,17 +24,19 @@ import type {
   Message,
   ObjectDetail,
   ObjectCategory,
+  ObjectPreferences,
   ObjectDestroyResponse,
   ObjectListResponse,
   PlazaDisplayListResponse,
   PlazaStatus,
   RankedBackground,
-  User
+  User,
+  WalletExchangeResponse,
+  WalletExchangeTarget
 } from "./types";
 
-const DEFAULT_API_BASE =
-  typeof window === "undefined" ? "http://localhost:36025/api" : `${window.location.protocol}//${window.location.hostname}:36025/api`;
-const API_BASE = import.meta.env.VITE_API_BASE_URL ?? DEFAULT_API_BASE;
+const DEFAULT_API_BASE = "/api";
+const API_BASE = import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE;
 let unauthorizedHandler: (() => void) | null = null;
 let recoverableErrorHandler: ((message: string, error: ApiError) => void) | null = null;
 
@@ -144,6 +147,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ name })
     }, options),
+  autoClassifyObjectCategory: (name: string, requirement: string, options?: ApiRequestOptions) =>
+    request<AutoObjectCategoryResponse>("/object-categories/auto-classify", {
+      method: "POST",
+      body: JSON.stringify({ name, requirement })
+    }, options),
   renameObjectCategory: (categoryId: number, name: string, options?: ApiRequestOptions) =>
     request<ObjectCategory>(`/object-categories/${categoryId}`, {
       method: "PATCH",
@@ -155,6 +163,12 @@ export const api = {
     request<GameObject>(`/objects/${objectId}/categories`, {
       method: "PUT",
       body: JSON.stringify({ category_ids: categoryIds })
+    }, options),
+  objectPreferences: (options?: ApiRequestOptions) => request<ObjectPreferences>("/object-preferences", {}, options),
+  updateObjectPreferences: (preferences: Pick<ObjectPreferences, "category_tab_order" | "object_order" | "object_groups">, options?: ApiRequestOptions) =>
+    request<ObjectPreferences>("/object-preferences", {
+      method: "PUT",
+      body: JSON.stringify(preferences)
     }, options),
   destroyObject: (objectId: number, options?: ApiRequestOptions) =>
     request<ObjectDestroyResponse>(`/objects/${objectId}`, { method: "DELETE" }, options),
@@ -179,6 +193,10 @@ export const api = {
     }, options),
   clearPlazaDisplay: (options?: ApiRequestOptions) =>
     request<PlazaStatus>("/plaza/display", { method: "DELETE" }, options),
+  adminRemovePlazaDisplay: (displayId: number, options?: ApiRequestOptions) =>
+    request<{ ok: boolean; removed_display_id: number; user_id: number; object_id: number }>(`/admin/plaza/displays/${displayId}`, {
+      method: "DELETE"
+    }, options),
   loadouts: (options?: ApiRequestOptions) => request<Loadout[]>("/loadouts", {}, options),
   saveLoadout: (mode: BattleMode, members: LoadoutMember[], options?: ApiRequestOptions) =>
     request<Loadout>(`/loadouts/${mode}`, {
@@ -233,8 +251,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ code })
     }, options),
-  exchangeWallet: (target: "stamina" | "battle_chance", amount: number, options?: ApiRequestOptions) =>
-    request<{ target: "stamina" | "battle_chance"; amount: number; cost_diamonds: number; diamonds: number; stamina: number; stamina_max: number; stamina_next_recovery_at?: string | null; battle_chances: number }>("/wallet/exchange", {
+  exchangeWallet: (target: WalletExchangeTarget, amount: number, options?: ApiRequestOptions) =>
+    request<WalletExchangeResponse>("/wallet/exchange", {
       method: "POST",
       body: JSON.stringify({ target, amount })
     }, options),

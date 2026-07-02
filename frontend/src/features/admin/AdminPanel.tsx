@@ -370,7 +370,9 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
               </div>
               <small>钻石 {player.diamonds} · 体力 {player.stamina}/{player.stamina_max} · 挑战 {player.battle_chances}</small>
               <small>{player.discovered_count} 发现 · {player.battle_count} 战斗</small>
-              <small>最后登录 {player.last_login_at ? new Date(player.last_login_at).toLocaleString() : "未记录"}</small>
+              <small>
+                最后登录 {player.last_login_at ? new Date(player.last_login_at).toLocaleString() : "未记录"} · IP {player.last_login_ip || "未记录"}
+              </small>
               <div className="admin-player-actions">
                 <label>
                   加钻石
@@ -462,7 +464,7 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
             <article className="audit-row" key={audit.id}>
               <strong>{audit.action}</strong>
               <span>{audit.target}</span>
-              <small>{audit.admin_nickname ?? `#${audit.admin_user_id}`} · {new Date(audit.created_at).toLocaleString()}</small>
+              <small>{audit.admin_nickname ?? (audit.admin_user_id ? `#${audit.admin_user_id}` : "系统")} · {new Date(audit.created_at).toLocaleString()}</small>
               <details>
                 <summary>详情</summary>
                 <pre>{audit.detail_json}</pre>
@@ -474,4 +476,3 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
     </section>
   );
 }
-

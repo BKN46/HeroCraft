@@ -34,6 +34,11 @@ type GameStore = {
 
 const GameStoreContext = createContext<GameStore | null>(null);
 const OBJECT_PAGE_SIZE = 500;
+export const TOAST_AUTO_DISMISS_MS = 5000;
+
+export function shouldDismissNotification(current: GameNotification | null, timeoutNotificationId: number): boolean {
+  return current?.id === timeoutNotificationId;
+}
 
 export async function fetchAllObjects(
   fetchPage: (params: string, options?: ApiRequestOptions) => Promise<ObjectListResponse>,
@@ -73,6 +78,14 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
   const clearNotification = useCallback(() => {
     setNotification(null);
   }, []);
+
+  useEffect(() => {
+    if (!notification) return;
+    const timeout = window.setTimeout(() => {
+      setNotification((current) => (shouldDismissNotification(current, notification.id) ? null : current));
+    }, TOAST_AUTO_DISMISS_MS);
+    return () => window.clearTimeout(timeout);
+  }, [notification]);
 
   const clearSession = useCallback(() => {
     setUser(null);

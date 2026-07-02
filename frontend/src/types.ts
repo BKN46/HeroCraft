@@ -43,9 +43,12 @@ export interface GameObject {
   ban_reason?: string | null;
   banned_at?: string | null;
   banned_by_user_id?: number | null;
+  first_discoverer_id?: number | null;
   first_discoverer_nickname?: string | null;
   created_at: string;
   discovered_at?: string | null;
+  discovery_method?: string | null;
+  is_first_discoverer?: boolean;
   category_ids: number[];
 }
 
@@ -54,6 +57,16 @@ export interface ObjectCategory {
   name: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface AutoObjectCategoryResponse {
+  category: ObjectCategory;
+  cost_diamonds: number;
+  diamonds: number;
+  evaluated_count: number;
+  matched_count: number;
+  assigned_count: number;
+  matched_object_ids: number[];
 }
 
 export interface ObjectListResponse {
@@ -68,6 +81,18 @@ export interface ObjectDestroyResponse {
   destroyed_object_id: number;
   object_storage_count: number;
   object_storage_limit: number;
+}
+
+export interface ObjectPreferences {
+  category_tab_order: string[];
+  object_order: number[];
+  object_groups: ObjectGroupPreference[];
+  updated_at?: string | null;
+}
+
+export interface ObjectGroupPreference {
+  id: string;
+  object_ids: number[];
 }
 
 export interface CraftSource {
@@ -130,6 +155,8 @@ export interface PlazaStatus {
   daily_limit: number;
   used_today: number;
   remaining_today: number;
+  purchased_today: number;
+  next_purchase_cost: number;
   my_display?: PlazaDisplay | null;
 }
 
@@ -138,6 +165,24 @@ export interface PlazaDisplayListResponse {
   total: number;
   limit: number;
   offset: number;
+}
+
+export type WalletExchangeTarget = "stamina" | "battle_chance" | "plaza_craft";
+
+export interface WalletExchangeResponse {
+  target: WalletExchangeTarget;
+  amount: number;
+  cost_diamonds: number;
+  diamonds: number;
+  stamina: number;
+  stamina_max: number;
+  stamina_next_recovery_at?: string | null;
+  battle_chances: number;
+  plaza_craft_daily_limit: number;
+  plaza_craft_used_today: number;
+  plaza_craft_remaining_today: number;
+  plaza_craft_purchased_today: number;
+  plaza_craft_next_cost: number;
 }
 
 export interface LoadoutMember {
@@ -363,6 +408,7 @@ export interface AdminPlayer {
   created_at: string;
   updated_at: string;
   last_login_at?: string | null;
+  last_login_ip?: string | null;
 }
 
 export interface AdminPlayerListResponse {
@@ -378,7 +424,7 @@ export interface AdminPlayerActionResponse {
 
 export interface AdminAudit {
   id: number;
-  admin_user_id: number;
+  admin_user_id?: number | null;
   admin_nickname?: string | null;
   action: string;
   target: string;

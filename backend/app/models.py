@@ -34,6 +34,7 @@ class User(Base):
         Index("ix_users_team_reality_elo_id", "team_reality_elo", "id"),
         Index("ix_users_team_history_elo_id", "team_history_elo", "id"),
         Index("ix_users_team_fantasy_elo_id", "team_fantasy_elo", "id"),
+        Index("ix_users_last_login_ip", "last_login_ip"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -60,6 +61,7 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_login_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class GameObject(Base):
@@ -147,6 +149,16 @@ class ObjectCategoryAssignment(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class PlayerObjectPreference(Base):
+    __tablename__ = "player_object_preferences"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), primary_key=True)
+    category_tab_order_json: Mapped[str] = mapped_column(Text, default="[]")
+    object_order_json: Mapped[str] = mapped_column(Text, default="[]")
+    object_groups_json: Mapped[str] = mapped_column(Text, default="[]")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class PlayerBitmap(Base):
     __tablename__ = "player_bitmaps"
 
@@ -185,6 +197,20 @@ class PlazaCraftUse(Base):
     result_status: Mapped[str] = mapped_column(String(16), default="pending")
     result_object_id: Mapped[int | None] = mapped_column(ForeignKey("objects.id"), nullable=True)
     usage_date: Mapped[date] = mapped_column(Date, default=date.today, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PlazaCraftPurchase(Base):
+    __tablename__ = "plaza_craft_purchases"
+    __table_args__ = (
+        Index("ix_plaza_craft_purchases_user_date", "user_id", "purchase_date"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    purchase_date: Mapped[date] = mapped_column(Date, default=date.today, index=True)
+    amount: Mapped[int] = mapped_column(Integer, default=1)
+    cost_diamonds: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -391,7 +417,7 @@ class AdminAudit(Base):
     __tablename__ = "admin_audits"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    admin_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    admin_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
     action: Mapped[str] = mapped_column(String(80), index=True)
     target: Mapped[str] = mapped_column(String(120))
     detail_json: Mapped[str] = mapped_column(Text)

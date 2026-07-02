@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
 import sys
 import tempfile
@@ -24,15 +26,15 @@ from sqlalchemy import func, inspect, select  # noqa: E402
 
 from backend.app.db import Base, SessionLocal, engine  # noqa: E402
 from backend.app.main import app  # noqa: E402
-from backend.app.models import Battle, DailyContest, DailyContestSubmission, GameObject, Loadout, PlayerDiscovery, PlazaCraftUse, PlazaDisplay, Recipe, Season, User  # noqa: E402
-from backend.app.services import battle as battle_service, craft as craft_service, object_catalog, player_objects  # noqa: E402
+from backend.app.models import AdminAudit, Battle, DailyContest, DailyContestSubmission, GameObject, Loadout, ObjectCategoryAssignment, PlayerDiscovery, PlazaCraftPurchase, PlazaCraftUse, PlazaDisplay, Recipe, Season, User  # noqa: E402
+from backend.app.services import battle as battle_service, craft as craft_service, equipment_enrichment as equipment_enrichment_service, object_catalog, player_objects  # noqa: E402
 from backend.app.services import daily_contest as daily_contest_service  # noqa: E402
 from backend.app.routers import plaza as plaza_router  # noqa: E402
 from backend.app.services.bitmap import has_object, set_object  # noqa: E402
 from backend.app.services.consistency import combined_consistency_report  # noqa: E402
 from backend.app.services.craft import load_recipe_cache  # noqa: E402
 from backend.app.services.economy import STAMINA_MAX  # noqa: E402
-from backend.app.services.llm import LLMBattleResult, LLMDailyContestJudgment, LLMObjectResult, TimedResult  # noqa: E402
+from backend.app.services.llm import LLMBattleResult, LLMDailyContestJudgment, LLMObjectCategoryResult, LLMObjectResult, TimedResult  # noqa: E402
 from backend.app.services.metrics import snapshot as metrics_snapshot  # noqa: E402
 from backend.app.services.player_objects import PLAYER_OBJECT_STORAGE_LIMIT  # noqa: E402
 from backend.app.services.rate_limit import reset_rate_limits  # noqa: E402
@@ -41,10 +43,11 @@ from backend.app.services.tasks import consistency_check_job, refresh_leaderboar
 from backend.scripts.normalize_language_data import apply_normalization, build_report  # noqa: E402
 
 
-def _register(client: TestClient, login: str, nickname: str):
+def _register(client: TestClient, login: str, nickname: str, headers: dict[str, str] | None = None):
     response = client.post(
         "/api/auth/register",
         json={"login": login, "nickname": nickname, "password": "password123"},
+        headers=headers,
     )
     assert response.status_code == 200, response.text
     return response.cookies
@@ -62,6 +65,10 @@ def _object_named(client: TestClient, cookies, name: str):
 
 def _unique_label() -> str:
     return str(uuid.uuid4().int % 10**12)
+
+
+def _battle_result(winner: str, summary: str, *, environment: str = "测试战场", weather: str = "晴朗") -> LLMBattleResult:
+    return LLMBattleResult(environment=environment, weather=weather, winner=winner, battle_summary=summary)
 
 
 def _craft(client: TestClient, cookies, a: str, b: str):
@@ -99,6 +106,14 @@ def _make_admin(login: str) -> None:
         user = db.scalar(select(User).where(User.login == login))
         assert user is not None
         user.is_admin = True
+        db.commit()
+
+
+def _set_diamonds(login: str, diamonds: int) -> None:
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.login == login))
+        assert user is not None
+        user.diamonds = diamonds
         db.commit()
 
 
@@ -162,6 +177,73 @@ def _prepare_mythic_solo_loadout(client: TestClient, cookies, login: str, name: 
         cookies=cookies,
     )
     assert response.status_code == 200, response.text
+
+
+def _prepare_custom_solo_loadout(
+    client: TestClient,
+    cookies,
+    login: str,
+    *,
+    name: str,
+    background: str,
+    description: str,
+    specialty: str = "测试特长",
+    weakness: str = "测试弱点",
+) -> int:
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.login == login))
+        assert user is not None
+        character = GameObject(
+            name=name,
+            emoji="🧪",
+            type="creature",
+            description=description,
+            character_summary="测试生物",
+            background=background,
+            specialty=specialty,
+            weakness=weakness,
+        )
+        db.add(character)
+        db.flush()
+        assert set_object(db, user.id, character.id)
+        db.add(PlayerDiscovery(user_id=user.id, object_id=character.id, method="test"))
+        db.commit()
+        character_id = character.id
+    response = client.put(
+        "/api/loadouts/solo",
+        json={"members": [{"character_id": character_id, "equipment_ids": []}]},
+        cookies=cookies,
+    )
+    assert response.status_code == 200, response.text
+    return character_id
+
+
+def _prepare_solo_loadout_with_legacy_equipment(client: TestClient, cookies, login: str, equipment_name: str) -> int:
+    _craft(client, cookies, "水", "土")
+    _craft(client, cookies, "植物", "水")
+    _craft(client, cookies, "生命", "土")
+    character = _object_named(client, cookies, "人")
+    with SessionLocal() as db:
+        user = db.scalar(select(User).where(User.login == login))
+        assert user is not None
+        equipment = object_catalog.create_game_object(
+            db,
+            name=equipment_name,
+            emoji="🛡️",
+            type="equipment",
+            description="旧数据中的测试装备，缺少背景、特长和弱点。",
+        )
+        assert set_object(db, user.id, equipment.id)
+        db.add(PlayerDiscovery(user_id=user.id, object_id=equipment.id, method="test"))
+        db.commit()
+        equipment_id = equipment.id
+    response = client.put(
+        "/api/loadouts/solo",
+        json={"members": [{"character_id": character["id"], "equipment_ids": [equipment_id]}]},
+        cookies=cookies,
+    )
+    assert response.status_code == 200, response.text
+    return equipment_id
 
 
 def _grant_extra_objects(login: str, count: int, prefix: str) -> list[int]:
@@ -238,6 +320,25 @@ def test_register_grants_initial_objects_and_craft_cache_is_orderless():
         assert after["stamina"] == before["stamina"] - 2
 
 
+def test_mock_craft_equipment_returns_background_specialty_and_weakness():
+    with TestClient(app) as client:
+        cookies = _register(client, "equipment-craft-user", "装备合成玩家")
+        _craft(client, cookies, "水", "土")
+        _craft(client, cookies, "植物", "水")
+        _craft(client, cookies, "生命", "土")
+        _craft(client, cookies, "土", "火")
+        _craft(client, cookies, "熔岩", "水")
+        _craft(client, cookies, "石头", "火")
+        response = _craft(client, cookies, "金属", "人")
+        assert response["success"] is True
+        sword = response["result"]
+        assert sword["name"] == "剑"
+        assert sword["type"] == "equipment"
+        assert sword["background"] == "历史"
+        assert sword["specialty"]
+        assert sword["weakness"]
+
+
 def test_object_categories_are_player_private_and_returned_with_objects():
     with TestClient(app) as client:
         alice = _register(client, "category-alice", "分类玩家A")
@@ -284,6 +385,315 @@ def test_object_categories_are_player_private_and_returned_with_objects():
         delete = client.delete(f"/api/object-categories/{category['id']}", cookies=alice)
         assert delete.status_code == 200, delete.text
         assert _object_named(client, alice, "水")["category_ids"] == []
+
+
+def test_auto_object_category_charges_and_adds_matches(monkeypatch):
+    async def fake_matches(category_name: str, requirement: str, object_names: list[str]) -> TimedResult:
+        assert category_name == "水系"
+        assert requirement == "名字里像水"
+        assert object_names
+        indexes = [index for index, name in enumerate(object_names) if name in {"水", "火"}]
+        result = LLMObjectCategoryResult(matched_indexes=indexes)
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    monkeypatch.setattr("backend.app.services.object_auto_category.generate_object_category_matches", fake_matches)
+    with TestClient(app) as client:
+        cookies = _register(client, "auto-category-player", "自动分类玩家")
+        _set_diamonds("auto-category-player", 1500)
+        response = client.post(
+            "/api/object-categories/auto-classify",
+            json={"name": "  水系  ", "requirement": " 名字里像水 "},
+            cookies=cookies,
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["category"]["name"] == "水系"
+        assert body["cost_diamonds"] == 1000
+        assert body["diamonds"] == 500
+        assert body["evaluated_count"] == 4
+        assert body["matched_count"] == 2
+        assert body["assigned_count"] == 2
+        category_id = body["category"]["id"]
+        assert category_id in _object_named(client, cookies, "水")["category_ids"]
+        assert category_id in _object_named(client, cookies, "火")["category_ids"]
+        with SessionLocal() as db:
+            audit = db.scalar(select(AdminAudit).where(AdminAudit.action == "auto_classify_objects").order_by(AdminAudit.id.desc()))
+            assert audit is not None
+            assert audit.admin_user_id is None
+            assert '"matched_count": 2' in audit.detail_json
+
+
+def test_auto_object_category_reuses_existing_category_without_removing_members(monkeypatch):
+    call_count = 0
+
+    async def fake_matches(_category_name: str, _requirement: str, object_names: list[str]) -> TimedResult:
+        nonlocal call_count
+        call_count += 1
+        wanted = {"水"} if call_count == 1 else {"火"}
+        indexes = [index for index, name in enumerate(object_names) if name in wanted]
+        result = LLMObjectCategoryResult(matched_indexes=indexes)
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    monkeypatch.setattr("backend.app.services.object_auto_category.generate_object_category_matches", fake_matches)
+    with TestClient(app) as client:
+        cookies = _register(client, "auto-category-reuse-player", "复用分类玩家")
+        _set_diamonds("auto-category-reuse-player", 3000)
+        first = client.post(
+            "/api/object-categories/auto-classify",
+            json={"name": "常用", "requirement": "水"},
+            cookies=cookies,
+        )
+        assert first.status_code == 200, first.text
+        category_id = first.json()["category"]["id"]
+        second = client.post(
+            "/api/object-categories/auto-classify",
+            json={"name": "常用", "requirement": "火"},
+            cookies=cookies,
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["category"]["id"] == category_id
+        assert second.json()["assigned_count"] == 1
+        assert category_id in _object_named(client, cookies, "水")["category_ids"]
+        assert category_id in _object_named(client, cookies, "火")["category_ids"]
+        user = client.get("/api/auth/me", cookies=cookies).json()["user"]
+        assert user["diamonds"] == 1000
+
+
+def test_auto_object_category_zero_match_charges(monkeypatch):
+    async def fake_matches(_category_name: str, _requirement: str, _object_names: list[str]) -> TimedResult:
+        result = LLMObjectCategoryResult(matched_indexes=[])
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    monkeypatch.setattr("backend.app.services.object_auto_category.generate_object_category_matches", fake_matches)
+    with TestClient(app) as client:
+        cookies = _register(client, "auto-category-empty-player", "空分类玩家")
+        _set_diamonds("auto-category-empty-player", 1000)
+        response = client.post(
+            "/api/object-categories/auto-classify",
+            json={"name": "空分类", "requirement": "没有命中"},
+            cookies=cookies,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["matched_count"] == 0
+        assert response.json()["assigned_count"] == 0
+        assert client.get("/api/auth/me", cookies=cookies).json()["user"]["diamonds"] == 0
+
+
+def test_auto_object_category_failure_and_insufficient_diamonds_do_not_write(monkeypatch):
+    async def fake_matches(_category_name: str, _requirement: str, _object_names: list[str]) -> TimedResult:
+        raise RuntimeError("classification down")
+
+    monkeypatch.setattr("backend.app.services.object_auto_category.generate_object_category_matches", fake_matches)
+    with TestClient(app) as client:
+        poor = _register(client, "auto-category-poor-player", "穷分类玩家")
+        poor_response = client.post(
+            "/api/object-categories/auto-classify",
+            json={"name": "失败分类", "requirement": "水"},
+            cookies=poor,
+        )
+        assert poor_response.status_code == 400, poor_response.text
+        assert client.get("/api/object-categories", cookies=poor).json() == []
+
+        rich = _register(client, "auto-category-fail-player", "失败分类玩家")
+        _set_diamonds("auto-category-fail-player", 2000)
+        fail_response = client.post(
+            "/api/object-categories/auto-classify",
+            json={"name": "失败分类", "requirement": "水"},
+            cookies=rich,
+        )
+        assert fail_response.status_code == 502, fail_response.text
+        assert client.get("/api/auth/me", cookies=rich).json()["user"]["diamonds"] == 2000
+        assert client.get("/api/object-categories", cookies=rich).json() == []
+
+
+def test_auto_object_category_invalid_llm_index_does_not_charge(monkeypatch):
+    async def invalid_matches(_category_name: str, _requirement: str, object_names: list[str]) -> TimedResult:
+        result = LLMObjectCategoryResult(matched_indexes=[len(object_names)])
+        result.validate_for_batch(len(object_names))
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    monkeypatch.setattr("backend.app.services.object_auto_category.generate_object_category_matches", invalid_matches)
+    with TestClient(app) as client:
+        cookies = _register(client, "auto-category-invalid-player", "非法分类玩家")
+        _set_diamonds("auto-category-invalid-player", 2000)
+        response = client.post(
+            "/api/object-categories/auto-classify",
+            json={"name": "非法分类", "requirement": "水"},
+            cookies=cookies,
+        )
+        assert response.status_code == 502, response.text
+        assert client.get("/api/auth/me", cookies=cookies).json()["user"]["diamonds"] == 2000
+        assert client.get("/api/object-categories", cookies=cookies).json() == []
+
+
+def test_craft_result_inherits_shared_ingredient_categories():
+    with TestClient(app) as client:
+        cookies = _register(client, "craft-category-player", "合成分类玩家")
+        category = client.post("/api/object-categories", json={"name": "基础元素"}, cookies=cookies)
+        assert category.status_code == 200, category.text
+        category_id = category.json()["id"]
+        water = _object_named(client, cookies, "水")
+        fire = _object_named(client, cookies, "火")
+        for obj in (water, fire):
+            update = client.put(
+                f"/api/objects/{obj['id']}/categories",
+                json={"category_ids": [category_id]},
+                cookies=cookies,
+            )
+            assert update.status_code == 200, update.text
+
+        crafted = _craft(client, cookies, "水", "火")
+        assert category_id in crafted["result"]["category_ids"]
+        assert category_id in _object_named(client, cookies, "蒸汽")["category_ids"]
+
+
+def test_cached_craft_result_inherits_shared_ingredient_categories():
+    with TestClient(app) as client:
+        first_player = _register(client, "craft-category-cache-source", "缓存源玩家")
+        first = _craft(client, first_player, "水", "火")
+        result_id = first["result"]["id"]
+
+        cookies = _register(client, "craft-category-cache-player", "缓存分类玩家")
+        category = client.post("/api/object-categories", json={"name": "缓存分类"}, cookies=cookies)
+        assert category.status_code == 200, category.text
+        category_id = category.json()["id"]
+        water = _object_named(client, cookies, "水")
+        fire = _object_named(client, cookies, "火")
+        for obj in (water, fire):
+            update = client.put(
+                f"/api/objects/{obj['id']}/categories",
+                json={"category_ids": [category_id]},
+                cookies=cookies,
+            )
+            assert update.status_code == 200, update.text
+        key = craft_service.recipe_cache_key("add", water["id"], fire["id"])
+        craft_service.recipe_cache[key] = craft_service.RecipeCacheValue(False, result_id, None)
+
+        cached = _craft(client, cookies, "水", "火")
+        assert cached["cached"] is True
+        assert category_id in cached["result"]["category_ids"]
+        assert category_id in _object_named(client, cookies, "蒸汽")["category_ids"]
+
+
+def test_delete_object_category_removes_stale_assignments():
+    with TestClient(app) as client:
+        alice = _register(client, "category-delete-alice", "删分类玩家A")
+        bob = _register(client, "category-delete-bob", "删分类玩家B")
+        water = _object_named(client, alice, "水")
+
+        create = client.post("/api/object-categories", json={"name": "待删除"}, cookies=alice)
+        assert create.status_code == 200, create.text
+        category_id = create.json()["id"]
+
+        with SessionLocal() as db:
+            bob_user = db.scalar(select(User).where(User.login == "category-delete-bob"))
+            assert bob_user is not None
+            db.add(ObjectCategoryAssignment(user_id=bob_user.id, object_id=water["id"], category_id=category_id))
+            db.commit()
+
+        delete = client.delete(f"/api/object-categories/{category_id}", cookies=alice)
+        assert delete.status_code == 200, delete.text
+
+        with SessionLocal() as db:
+            remaining = db.scalars(
+                select(ObjectCategoryAssignment).where(ObjectCategoryAssignment.category_id == category_id)
+            ).all()
+            assert remaining == []
+
+
+def test_object_preferences_are_player_private_and_cleaned():
+    with TestClient(app) as client:
+        alice = _register(client, "preference-alice", "偏好玩家A")
+        bob = _register(client, "preference-bob", "偏好玩家B")
+        alice_water = _object_named(client, alice, "水")
+        alice_fire = _object_named(client, alice, "火")
+
+        category = client.post("/api/object-categories", json={"name": "素材"}, cookies=alice)
+        assert category.status_code == 200, category.text
+        bob_category = client.post("/api/object-categories", json={"name": "素材"}, cookies=bob)
+        assert bob_category.status_code == 200, bob_category.text
+
+        empty = client.get("/api/object-preferences", cookies=alice)
+        assert empty.status_code == 200, empty.text
+        assert empty.json()["category_tab_order"] == []
+        assert empty.json()["object_order"] == []
+        assert empty.json()["object_groups"] == []
+
+        save = client.put(
+            "/api/object-preferences",
+            json={
+                "category_tab_order": [
+                    "category:%s" % category.json()["id"],
+                    "category:%03d" % category.json()["id"],
+                    "category:%s" % bob_category.json()["id"],
+                    "first_craft",
+                    "none",
+                    "unknown",
+                    "first_craft",
+                ],
+                "object_order": [alice_fire["id"], True, 999999, alice_water["id"], alice_fire["id"]],
+                "object_groups": [
+                    {"id": "stale-single", "object_ids": [alice_fire["id"], 999999]},
+                    {"id": "materials", "object_ids": [alice_fire["id"], alice_fire["id"], alice_water["id"], 999999]},
+                    {"id": "duplicate-member", "object_ids": [alice_water["id"], alice_fire["id"]]},
+                    {"id": "single", "object_ids": [alice_water["id"]]},
+                    {"id": "", "object_ids": [alice_water["id"], alice_fire["id"]]},
+                ],
+            },
+            cookies=alice,
+        )
+        assert save.status_code == 200, save.text
+        assert save.json()["category_tab_order"] == [
+            "category:%s" % category.json()["id"],
+            "first_craft",
+            "none",
+        ]
+        assert save.json()["object_order"] == [alice_fire["id"], alice_water["id"]]
+        assert save.json()["object_groups"] == [
+            {"id": "materials", "object_ids": [alice_fire["id"], alice_water["id"]]}
+        ]
+
+        bob_preferences = client.get("/api/object-preferences", cookies=bob)
+        assert bob_preferences.status_code == 200, bob_preferences.text
+        assert bob_preferences.json()["category_tab_order"] == []
+        assert bob_preferences.json()["object_order"] == []
+        assert bob_preferences.json()["object_groups"] == []
+
+
+def test_objects_include_discovery_method_for_first_craft_filter():
+    with TestClient(app) as client:
+        first = _register(client, "discovery-method-user", "发现来源玩家")
+        second = _register(client, "discovery-method-user-2", "发现来源玩家二")
+        with SessionLocal() as db:
+            first_user = db.scalar(select(User).where(User.login == "discovery-method-user"))
+            second_user = db.scalar(select(User).where(User.login == "discovery-method-user-2"))
+            assert first_user is not None
+            assert second_user is not None
+            obj = object_catalog.create_game_object(
+                db,
+                name=f"首发测试对象{_unique_label()}",
+                emoji="✨",
+                type="item",
+                description="首发字段测试对象。",
+                first_discoverer_id=first_user.id,
+                first_discoverer_nickname=first_user.nickname,
+            )
+            assert set_object(db, first_user.id, obj.id)
+            assert set_object(db, second_user.id, obj.id)
+            db.add(PlayerDiscovery(user_id=first_user.id, object_id=obj.id, method="craft"))
+            db.add(PlayerDiscovery(user_id=second_user.id, object_id=obj.id, method="recipe_cache"))
+            db.commit()
+            object_name = obj.name
+
+        first_listed = _object_named(client, first, object_name)
+        second_listed = _object_named(client, second, object_name)
+        assert first_listed["discovery_method"] == "craft"
+        assert second_listed["discovery_method"] == "recipe_cache"
+        assert first_listed["is_first_discoverer"] is True
+        assert second_listed["is_first_discoverer"] is False
+        assert first_listed["first_discoverer_id"] == first_user.id
+        assert second_listed["first_discoverer_id"] == first_user.id
+        assert _object_named(client, first, "水")["discovery_method"] == "initial"
 
 
 def test_subtract_craft_is_directional_and_cached():
@@ -362,33 +772,86 @@ def test_object_detail_lists_only_discovered_craft_sources():
 
 
 def test_auth_tracks_last_login_and_admin_player_summary():
-    with TestClient(app) as client:
-        cookies = _register(client, "login-audit-user", "登录审计玩家")
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        cookies = _register(
+            client,
+            "login-audit-user",
+            "登录审计玩家",
+            headers={"x-forwarded-for": "198.51.100.23, 10.0.0.2"},
+        )
         registered = client.get("/api/auth/me", cookies=cookies)
         assert registered.status_code == 200, registered.text
         user_body = registered.json()["user"]
         assert user_body["created_at"]
         assert user_body["last_login_at"]
+        assert "last_login_ip" not in user_body
 
         old_login = datetime(2000, 1, 1)
         with SessionLocal() as db:
             user = db.scalar(select(User).where(User.login == "login-audit-user"))
             assert user is not None
+            assert user.last_login_ip == "198.51.100.23"
             user.last_login_at = old_login
             db.commit()
 
-        relogin = client.post("/api/auth/login", json={"login": "login-audit-user", "password": "password123"})
+        failed = client.post(
+            "/api/auth/login",
+            json={"login": "login-audit-user", "password": "wrongpassword"},
+            headers={"x-real-ip": "203.0.113.99"},
+        )
+        assert failed.status_code == 401
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "login-audit-user"))
+            assert user is not None
+            assert user.last_login_ip == "198.51.100.23"
+
+        relogin = client.post(
+            "/api/auth/login",
+            json={"login": "login-audit-user", "password": "password123"},
+            headers={"x-real-ip": "203.0.113.77"},
+        )
         assert relogin.status_code == 200, relogin.text
-        refreshed_at = datetime.fromisoformat(relogin.json()["user"]["last_login_at"].replace("Z", "+00:00"))
+        relogin_user = relogin.json()["user"]
+        assert "last_login_ip" not in relogin_user
+        refreshed_at = datetime.fromisoformat(relogin_user["last_login_at"].replace("Z", "+00:00"))
         if refreshed_at.tzinfo is not None:
             refreshed_at = refreshed_at.replace(tzinfo=None)
         assert refreshed_at > old_login
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "login-audit-user"))
+            assert user is not None
+            assert user.last_login_ip == "203.0.113.77"
 
         admin = _register(client, "login-audit-admin", "登录审计管理员")
         _make_admin("login-audit-admin")
         players = client.get("/api/admin/players?q=登录审计玩家", cookies=admin)
         assert players.status_code == 200, players.text
-        assert players.json()["items"][0]["last_login_at"]
+        player = players.json()["items"][0]
+        assert player["last_login_at"]
+        assert player["last_login_ip"] == "203.0.113.77"
+        detail = client.get(f"/api/admin/players/{player['id']}", cookies=admin)
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["last_login_ip"] == "203.0.113.77"
+
+
+def test_auth_rejects_sensitive_nicknames_and_keeps_duplicate_errors():
+    with TestClient(app) as client:
+        blocked = client.post(
+            "/api/auth/register",
+            json={"login": "bad-nickname-register", "nickname": "习近平", "password": "password123"},
+        )
+        assert blocked.status_code == 400
+        assert blocked.json()["detail"] == "昵称包含不适合展示的内容，请更换昵称"
+
+        cookies = _register(client, "nickname-safe-user", "安全昵称玩家")
+        rename_blocked = client.patch("/api/auth/profile", json={"nickname": "色情玩家"}, cookies=cookies)
+        assert rename_blocked.status_code == 400
+        assert rename_blocked.json()["detail"] == "昵称包含不适合展示的内容，请更换昵称"
+
+        _register(client, "nickname-duplicate-user", "重复昵称玩家")
+        duplicate = client.patch("/api/auth/profile", json={"nickname": "重复昵称玩家"}, cookies=cookies)
+        assert duplicate.status_code == 409
+        assert duplicate.json()["detail"] == "昵称已存在"
 
 
 def test_sync_pull_daily_limit_counts_only_first_page():
@@ -573,6 +1036,99 @@ def test_plaza_display_list_includes_own_display_with_hotness():
         assert own_display["hotness"] == 1
 
 
+def test_plaza_hides_and_clears_banned_display_object():
+    with TestClient(app) as client:
+        admin = _register(client, "plaza-ban-admin", "广场封禁管理员")
+        _make_admin("plaza-ban-admin")
+        alice = _register(client, "plaza-ban-alice", "广场封禁甲")
+        alice_ids = _grant_extra_objects("plaza-ban-alice", 296, "甲封禁门槛")
+
+        display_response = client.put("/api/plaza/display", json={"object_id": alice_ids[0]}, cookies=alice)
+        assert display_response.status_code == 200, display_response.text
+        display_id = display_response.json()["my_display"]["id"]
+
+        ban_response = client.patch(
+            f"/api/admin/objects/{alice_ids[0]}",
+            json={"is_banned": True, "ban_reason": "广场测试封禁"},
+            cookies=admin,
+        )
+        assert ban_response.status_code == 200, ban_response.text
+
+        status = client.get("/api/plaza/status", cookies=alice)
+        assert status.status_code == 200, status.text
+        assert status.json()["my_display"] is None
+
+        response = client.get("/api/plaza/displays?sort=hot&limit=10", cookies=alice)
+        assert response.status_code == 200, response.text
+        assert all(item["object"]["id"] != alice_ids[0] for item in response.json()["items"])
+
+        with SessionLocal() as db:
+            assert db.get(PlazaDisplay, display_id) is None
+
+
+def test_admin_can_remove_plaza_display_with_audit():
+    with TestClient(app) as client:
+        admin = _register(client, "plaza-remove-admin", "广场撤展管理员")
+        _make_admin("plaza-remove-admin")
+        alice = _register(client, "plaza-remove-alice", "广场撤展甲")
+        alice_ids = _grant_extra_objects("plaza-remove-alice", 296, "甲撤展门槛")
+
+        display_response = client.put("/api/plaza/display", json={"object_id": alice_ids[0]}, cookies=alice)
+        assert display_response.status_code == 200, display_response.text
+        display_id = display_response.json()["my_display"]["id"]
+
+        blocked = client.delete(f"/api/admin/plaza/displays/{display_id}", cookies=alice)
+        assert blocked.status_code == 403
+        admin_list = client.get("/api/plaza/displays?limit=10", cookies=admin)
+        assert admin_list.status_code == 200, admin_list.text
+        assert any(item["id"] == display_id for item in admin_list.json()["items"])
+
+        with SessionLocal() as db:
+            alice_user = db.scalar(select(User).where(User.login == "plaza-remove-alice"))
+            assert alice_user is not None
+            db.add(
+                PlazaCraftUse(
+                    user_id=alice_user.id,
+                    display_user_id=alice_user.id,
+                    display_object_id=alice_ids[0],
+                    plaza_display_id=display_id,
+                    operation="add",
+                    result_status="failed",
+                )
+            )
+            db.commit()
+
+        remove_response = client.delete(f"/api/admin/plaza/displays/{display_id}", cookies=admin)
+        assert remove_response.status_code == 200, remove_response.text
+        assert remove_response.json() == {
+            "ok": True,
+            "removed_display_id": display_id,
+            "user_id": display_response.json()["my_display"]["user_id"],
+            "object_id": alice_ids[0],
+        }
+
+        status = client.get("/api/plaza/status", cookies=alice)
+        assert status.status_code == 200, status.text
+        assert status.json()["my_display"] is None
+
+        displays = client.get("/api/plaza/displays?limit=10", cookies=alice)
+        assert displays.status_code == 200, displays.text
+        assert all(item["id"] != display_id for item in displays.json()["items"])
+
+        missing = client.delete(f"/api/admin/plaza/displays/{display_id}", cookies=admin)
+        assert missing.status_code == 404
+
+        with SessionLocal() as db:
+            assert db.get(PlazaDisplay, display_id) is None
+            use = db.scalar(select(PlazaCraftUse).where(PlazaCraftUse.display_object_id == alice_ids[0]))
+            assert use is not None
+            assert use.plaza_display_id is None
+            audit = db.scalar(select(AdminAudit).where(AdminAudit.action == "remove_plaza_display").order_by(AdminAudit.id.desc()))
+            assert audit is not None
+            assert audit.target == f"plaza_display:{display_id}"
+            assert "广场撤展甲" in audit.detail_json
+
+
 def test_plaza_craft_consumes_daily_attempt_and_does_not_grant_borrowed_object(monkeypatch):
     async def fake_generate(a, b, operation):
         result = LLMObjectResult(
@@ -662,6 +1218,92 @@ def test_plaza_craft_cached_failure_counts_and_daily_limit():
         assert blocked.status_code == 429
         assert blocked.json()["detail"] == "今日广场合成次数已用完"
         craft_service.recipe_cache.pop(key, None)
+
+
+def test_wallet_exchange_can_buy_extra_plaza_craft_chances_with_daily_doubling_cost():
+    with TestClient(app) as client:
+        locked = _register(client, "plaza-buy-locked", "广场购买未解锁")
+        unlocked = _register(client, "plaza-buy-user", "广场购买玩家")
+        _grant_extra_objects("plaza-buy-user", 296, "购买门槛")
+
+        with SessionLocal() as db:
+            locked_user = db.scalar(select(User).where(User.login == "plaza-buy-locked"))
+            user = db.scalar(select(User).where(User.login == "plaza-buy-user"))
+            assert locked_user is not None and user is not None
+            locked_user.diamonds = 10_000
+            user.diamonds = 20_000
+            db.add(
+                PlazaCraftUse(
+                    user_id=user.id,
+                    display_user_id=user.id,
+                    display_object_id=1,
+                    operation="add",
+                    result_status="failed",
+                )
+            )
+            db.commit()
+
+        locked_purchase = client.post(
+            "/api/wallet/exchange",
+            json={"target": "plaza_craft", "amount": 1},
+            cookies=locked,
+        )
+        assert locked_purchase.status_code == 403
+
+        status = client.get("/api/plaza/status", cookies=unlocked)
+        assert status.status_code == 200, status.text
+        assert status.json()["daily_limit"] == 3
+        assert status.json()["used_today"] == 1
+        assert status.json()["remaining_today"] == 2
+        assert status.json()["purchased_today"] == 0
+        assert status.json()["next_purchase_cost"] == 1000
+
+        first = client.post(
+            "/api/wallet/exchange",
+            json={"target": "plaza_craft", "amount": 1},
+            cookies=unlocked,
+        )
+        assert first.status_code == 200, first.text
+        assert first.json()["cost_diamonds"] == 1000
+        assert first.json()["diamonds"] == 19_000
+        assert first.json()["plaza_craft_daily_limit"] == 4
+        assert first.json()["plaza_craft_remaining_today"] == 3
+        assert first.json()["plaza_craft_purchased_today"] == 1
+        assert first.json()["plaza_craft_next_cost"] == 2000
+
+        second = client.post(
+            "/api/wallet/exchange",
+            json={"target": "plaza_craft", "amount": 1},
+            cookies=unlocked,
+        )
+        assert second.status_code == 200, second.text
+        assert second.json()["cost_diamonds"] == 2000
+        assert second.json()["diamonds"] == 17_000
+        assert second.json()["plaza_craft_daily_limit"] == 5
+        assert second.json()["plaza_craft_remaining_today"] == 4
+        assert second.json()["plaza_craft_purchased_today"] == 2
+        assert second.json()["plaza_craft_next_cost"] == 4000
+
+        bulk = client.post(
+            "/api/wallet/exchange",
+            json={"target": "plaza_craft", "amount": 2},
+            cookies=unlocked,
+        )
+        assert bulk.status_code == 200, bulk.text
+        assert bulk.json()["cost_diamonds"] == 12_000
+        assert bulk.json()["diamonds"] == 5_000
+        assert bulk.json()["plaza_craft_daily_limit"] == 7
+        assert bulk.json()["plaza_craft_remaining_today"] == 6
+        assert bulk.json()["plaza_craft_purchased_today"] == 4
+        assert bulk.json()["plaza_craft_next_cost"] == 16_000
+
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "plaza-buy-user"))
+            assert user is not None
+            purchased = db.scalar(
+                select(func.coalesce(func.sum(PlazaCraftPurchase.amount), 0)).where(PlazaCraftPurchase.user_id == user.id)
+            )
+            assert purchased == 4
 
 
 def test_plaza_read_api_is_player_rate_limited(monkeypatch):
@@ -1114,7 +1756,7 @@ def test_concurrent_same_craft_combination_calls_llm_once(monkeypatch):
         assert first_result["result"].id == second_result["result"].id
 
 
-def test_craft_llm_failure_returns_clear_error_without_recipe(monkeypatch):
+def test_craft_llm_failure_returns_clear_error_without_recipe(monkeypatch, caplog):
     async def fail_generate(_a, _b, _operation="add"):
         raise RuntimeError("mock craft failure")
 
@@ -1133,9 +1775,17 @@ def test_craft_llm_failure_returns_clear_error_without_recipe(monkeypatch):
             db.commit()
         monkeypatch.setattr(craft_service, "generate_craft_result", fail_generate)
 
-        response = client.post("/api/craft", json={"ingredient_ids": [water["id"], wind["id"]]}, cookies=cookies)
+        with caplog.at_level(logging.ERROR, logger="herocraft"):
+            response = client.post("/api/craft", json={"ingredient_ids": [water["id"], wind["id"]]}, cookies=cookies)
         assert response.status_code == 502, response.text
         assert response.json()["detail"] == "合成生成暂时失败，请稍后重试"
+        failure_logs = [record for record in caplog.records if '"event": "craft.generation_failed"' in record.message]
+        assert len(failure_logs) == 1
+        assert failure_logs[0].exc_info is None
+        assert "Traceback" not in failure_logs[0].message
+        payload = json.loads(failure_logs[0].message)
+        assert payload["error_type"] == "RuntimeError"
+        assert payload["failure_reason"] == "mock craft failure"
         with SessionLocal() as db:
             recipe = db.scalar(
                 select(Recipe).where(Recipe.operation == "add", Recipe.ingredient_a_id == pair[0], Recipe.ingredient_b_id == pair[1])
@@ -1214,9 +1864,66 @@ def test_mythic_ranked_battle_is_unrated():
         assert after["elo_ratings"] == before["elo_ratings"]
 
 
+def test_battle_corrects_misclassified_creature_before_matching():
+    with TestClient(app) as client:
+        alice = _register(client, "correct-bg-alice", "纠偏甲")
+        bob = _register(client, "correct-bg-bob", "纠偏乙")
+        alice_character_id = _prepare_custom_solo_loadout(
+            client,
+            alice,
+            "correct-bg-alice",
+            name="虚空终焉龙" + _unique_label(),
+            background="现实",
+            description="来自虚空的终焉巨龙。",
+            specialty="虚空吞噬",
+            weakness="光明秩序",
+        )
+        bob_character_id = _prepare_custom_solo_loadout(
+            client,
+            bob,
+            "correct-bg-bob",
+            name="火种机甲龙" + _unique_label(),
+            background="幻想",
+            description="幻想世界中的机甲巨龙。",
+            specialty="火种合体",
+            weakness="核心过热",
+        )
+
+        response = client.post(
+            "/api/battles/match",
+            json={"mode": "solo", "battle_type": "ranked"},
+            cookies=alice,
+        )
+        assert response.status_code == 200, response.text
+        battle = response.json()
+        assert battle["background_pool"] == "幻想"
+        assert battle["environment"]
+        assert battle["weather"]
+        assert battle["attacker_elo_before"] == 1000
+        assert battle["attacker_elo_after"] != battle["attacker_elo_before"]
+
+        after = client.get("/api/auth/me", cookies=alice).json()["user"]
+        assert after["elo_ratings"]["solo"]["现实"] == 1000
+        assert after["elo_ratings"]["solo"]["幻想"] == battle["attacker_elo_after"]
+        with SessionLocal() as db:
+            alice_character = db.get(GameObject, alice_character_id)
+            bob_character = db.get(GameObject, bob_character_id)
+            assert alice_character is not None
+            assert bob_character is not None
+            assert alice_character.background == "幻想"
+            assert bob_character.background == "幻想"
+            audit = db.scalar(
+                select(AdminAudit).where(
+                    AdminAudit.action == battle_service.BATTLE_BACKGROUND_CORRECTION_ACTION,
+                    AdminAudit.target == f"object:{alice_character_id}",
+                )
+            )
+            assert audit is not None
+
+
 def test_ranked_attacker_win_grants_trophy_beyond_storage_limit(monkeypatch):
     async def attacker_wins(*_args, **_kwargs):
-        result = LLMBattleResult(winner="attacker", battle_summary="挑战方取胜并获得战利品。")
+        result = _battle_result("attacker", "挑战方取胜并获得战利品。")
         return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=12)
 
     monkeypatch.setattr(battle_service, "judge_battle", attacker_wins)
@@ -1269,7 +1976,7 @@ def test_ranked_attacker_win_grants_trophy_beyond_storage_limit(monkeypatch):
 
 def test_ranked_trophy_no_candidate_and_non_ranked_skip(monkeypatch):
     async def attacker_wins(*_args, **_kwargs):
-        result = LLMBattleResult(winner="attacker", battle_summary="挑战方取胜。")
+        result = _battle_result("attacker", "挑战方取胜。")
         return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=9)
 
     monkeypatch.setattr(battle_service, "judge_battle", attacker_wins)
@@ -1300,7 +2007,7 @@ def test_ranked_trophy_no_candidate_and_non_ranked_skip(monkeypatch):
 
 def test_ranked_attacker_loss_does_not_grant_trophy(monkeypatch):
     async def defender_wins(*_args, **_kwargs):
-        result = LLMBattleResult(winner="defender", battle_summary="防守方守住了战斗。")
+        result = _battle_result("defender", "防守方守住了战斗。")
         return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=11)
 
     monkeypatch.setattr(battle_service, "judge_battle", defender_wins)
@@ -1358,9 +2065,75 @@ def test_casual_battle_audits_llm_and_keeps_elo():
             assert row.llm_latency_ms == battle["llm_latency_ms"]
 
 
+def test_battle_preflight_enriches_legacy_equipment_before_snapshot(monkeypatch):
+    with TestClient(app) as client:
+        alice = _register(client, "legacy-equip-alice", "旧装甲")
+        bob = _register(client, "legacy-equip-bob", "旧装乙")
+        alice_equipment_id = _prepare_solo_loadout_with_legacy_equipment(client, alice, "legacy-equip-alice", "旧式测试盾甲")
+        _prepare_solo_loadout(client, bob)
+        _force_match(monkeypatch, "legacy-equip-bob")
+
+        response = client.post(
+            "/api/battles/match",
+            json={"mode": "solo", "battle_type": "casual"},
+            cookies=alice,
+        )
+        assert response.status_code == 200, response.text
+        battle = response.json()
+        equipment_snapshot = battle["attacker_snapshot"]["members"][0]["equipment"][0]
+        assert equipment_snapshot["id"] == alice_equipment_id
+        assert equipment_snapshot["background"] in {"现实", "历史", "幻想", "神话"}
+        assert equipment_snapshot["specialty"]
+        assert equipment_snapshot["weakness"]
+
+        with SessionLocal() as db:
+            equipment = db.get(GameObject, alice_equipment_id)
+            assert equipment is not None
+            assert equipment.background in {"现实", "历史", "幻想", "神话"}
+            assert equipment.specialty
+            assert equipment.weakness
+            audit = db.scalar(
+                select(AdminAudit).where(
+                    AdminAudit.action == equipment_enrichment_service.EQUIPMENT_ENRICHMENT_AUDIT_ACTION,
+                    AdminAudit.target == f"object:{alice_equipment_id}",
+                )
+            )
+            assert audit is not None
+
+
+def test_battle_preflight_equipment_enrichment_failure_does_not_spend_or_record(monkeypatch):
+    async def fail_enrichment(_objects):
+        raise RuntimeError("mock enrichment failure")
+
+    monkeypatch.setattr(battle_service, "generate_equipment_enrichment", fail_enrichment)
+    with TestClient(app) as client:
+        alice = _register(client, "legacy-fail-alice", "旧装失败甲")
+        bob = _register(client, "legacy-fail-bob", "旧装失败乙")
+        _prepare_solo_loadout_with_legacy_equipment(client, alice, "legacy-fail-alice", "失败旧装备")
+        _prepare_solo_loadout(client, bob)
+        _force_match(monkeypatch, "legacy-fail-bob")
+        before = client.get("/api/auth/me", cookies=alice).json()["user"]
+
+        response = client.post(
+            "/api/battles/match",
+            json={"mode": "solo", "battle_type": "casual"},
+            cookies=alice,
+        )
+        assert response.status_code == 502, response.text
+        assert "装备词条补齐" in response.json()["detail"]
+        after = client.get("/api/auth/me", cookies=alice).json()["user"]
+        assert after["battle_chances"] == before["battle_chances"]
+
+        with SessionLocal() as db:
+            attacker = db.scalar(select(User).where(User.login == "legacy-fail-alice"))
+            assert attacker is not None
+            battle_count = db.scalar(select(func.count(Battle.id)).where(Battle.attacker_id == attacker.id))
+            assert battle_count == 0
+
+
 def test_battle_accepts_500_char_summary(monkeypatch):
     async def long_judge(*_args, **_kwargs):
-        result = LLMBattleResult(winner="attacker", battle_summary="长" * 500)
+        result = _battle_result("attacker", "长" * 500)
         return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=8)
 
     monkeypatch.setattr(battle_service, "judge_battle", long_judge)
@@ -1474,9 +2247,9 @@ def test_matchmaking_prefers_nearest_defender_as_range_expands():
 
 
 def test_concurrent_battles_from_same_attacker_only_spend_available_chance(monkeypatch):
-    async def slow_judge(_attacker, _defender, _environment, _weather):
+    async def slow_judge(_attacker, _defender):
         await asyncio.sleep(0.05)
-        result = LLMBattleResult(winner="attacker", battle_summary="并发战斗测试完成。")
+        result = _battle_result("attacker", "并发战斗测试完成。")
         return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=25)
 
     with TestClient(app) as client:
@@ -2069,6 +2842,11 @@ def test_admin_player_audit_and_consistency_reports():
         assert craft_requests >= 1
         assert metrics_body["counters"].get("llm.craft.calls", 0) >= 1
         assert "llm.craft_ms" in metrics_body["timers"]
+        assert "db_pool" in metrics_body
+        assert "status" in metrics_body["db_pool"]
+        assert "checkout_wait_avg_ms" in metrics_body["db_pool"]
+        assert "checkout_wait_max_ms" in metrics_body["db_pool"]
+        assert "timeout_count" in metrics_body["db_pool"]
 
         client.post(
             "/api/admin/codes/batches",
@@ -2241,8 +3019,8 @@ def test_banned_objects_are_rejected_by_loadout_daily_contest_and_trophies(monke
         assert ban_trophy.status_code == 200, ban_trophy.text
         _force_match(monkeypatch, "ban-battle-defender")
 
-        async def attacker_wins(_attacker, _defender, _environment, _weather):
-            result = LLMBattleResult(winner="attacker", battle_summary="挑战方获胜。")
+        async def attacker_wins(_attacker, _defender):
+            result = _battle_result("attacker", "挑战方获胜。")
             return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
 
         monkeypatch.setattr(battle_service, "judge_battle", attacker_wins)

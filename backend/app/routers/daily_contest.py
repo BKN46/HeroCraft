@@ -17,8 +17,9 @@ async def today_daily_contest(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DailyContestTodayResponse:
+    user_id = user.id
     contest = await ensure_daily_contest(db)
-    return DailyContestTodayResponse(**daily_contest_response(db, contest, user))
+    return DailyContestTodayResponse(**daily_contest_response(db, contest, user_id))
 
 
 @router.post("/submit", response_model=DailyContestSubmitResponse)

@@ -1,11 +1,74 @@
-import { Download, FlaskConical, ListChecks, LoaderCircle, RefreshCcw, Search, Trash2, X } from "lucide-react";
+import { Download, FlaskConical, ListChecks, LoaderCircle, RefreshCcw, Search, Sparkles, Trash2, X } from "lucide-react";
 import { type CSSProperties, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { api, type ApiRequestOptions } from "../../api";
 import { cacheRecipe, deleteCachedObject, exportDiscovery, readCachedRecipe, readObjectFavorites, writeMeta, writeObjectFavorites } from "../../db";
-import { filterObjects, isObjectUsable, objectBanLabel, sortObjects, type ObjectSortMode } from "../../gameRules";
-import { DEFAULT_DETAIL_PANE_WIDTH, DEFAULT_FEATURE_PANE_WIDTH, DETAIL_PANE_WIDTH_STORAGE_KEY, EmptyState, FEATURE_PANE_WIDTH_STORAGE_KEY, LoadingState, MAX_DETAIL_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH, MIN_FEATURE_PANE_WIDTH, OBJECT_SORT_STORAGE_KEY, OBJECT_VIEW_MODE_STORAGE_KEY, SEARCH_DEBOUNCE_MS, cacheCraftSourcesForObject, clamp, craftOperationLabel, craftOperationSymbol, errorText, initialObjectSortMode, initialObjectViewMode, initialStoredWidth, isProtectedInitialObject, objectSortOptions, objectViewModeOptions, ownedSlot, slotObject, slotTitle, type CraftSlotItem, type ObjectCategoryFilter, type ObjectViewMode, typeFilterTabs, useDebouncedValue } from "../../shared/common";
-import type { CraftIngredientSource, CraftOperation, GameObject, ObjectCategory, ObjectDetail as ObjectDetailData, ObjectType, User } from "../../types";
+import {
+  categoryFilterToTabId,
+  categoryTabIdToFilter,
+  createObjectGroup,
+  filterObjects,
+  isObjectUsable,
+  normalizeCategoryTabOrder,
+  normalizeObjectGroups,
+  normalizeObjectOrder,
+  objectDisplayItems,
+  objectBanLabel,
+  reorderVisibleObjectOrder,
+  sortObjects,
+  toggleVisibleSelection,
+  ungroupObjects,
+  type CategoryTabId,
+  type ObjectSortMode
+} from "../../gameRules";
+import { CATEGORY_TAB_ORDER_STORAGE_KEY, DEFAULT_DETAIL_PANE_WIDTH, DEFAULT_FEATURE_PANE_WIDTH, DETAIL_PANE_WIDTH_STORAGE_KEY, FEATURE_PANE_WIDTH_STORAGE_KEY, MAX_DETAIL_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH, MIN_FEATURE_PANE_WIDTH, OBJECT_CUSTOM_ORDER_STORAGE_KEY, OBJECT_GROUPS_STORAGE_KEY, OBJECT_SORT_STORAGE_KEY, OBJECT_VIEW_MODE_STORAGE_KEY, SEARCH_DEBOUNCE_MS, cacheCraftSourcesForObject, clamp, craftOperationLabel, craftOperationSymbol, errorText, initialObjectSortMode, initialObjectViewMode, initialStoredWidth, isProtectedInitialObject, objectSortOptions, objectViewModeOptions, ownedSlot, slotObject, slotTitle, type CraftSlotItem, type ObjectCategoryFilter, type ObjectViewMode, typeFilterTabs, useDebouncedValue } from "../../shared/common";
+import type { CraftIngredientSource, CraftOperation, GameObject, ObjectCategory, ObjectDetail as ObjectDetailData, ObjectGroupPreference, ObjectType, User } from "../../types";
 import { ObjectDetail, ObjectGrid } from "../objects/ObjectLibrary";
+
+function readStoredStringArray(storageKey: string): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const value = JSON.parse(window.localStorage.getItem(storageKey) ?? "[]");
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function readStoredNumberArray(storageKey: string): number[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const value = JSON.parse(window.localStorage.getItem(storageKey) ?? "[]");
+    return Array.isArray(value) ? value.filter((item): item is number => Number.isInteger(item) && item > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredArray(storageKey: string, value: Array<string | number>): void {
+  window.localStorage.setItem(storageKey, JSON.stringify(value));
+}
+
+function readStoredObjectGroups(): ObjectGroupPreference[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const value = JSON.parse(window.localStorage.getItem(OBJECT_GROUPS_STORAGE_KEY) ?? "[]");
+    if (!Array.isArray(value)) return [];
+    return value
+      .filter((item): item is { id: unknown; object_ids: unknown } => Boolean(item && typeof item === "object"))
+      .map((item) => ({
+        id: String(item.id ?? ""),
+        object_ids: Array.isArray(item.object_ids)
+          ? item.object_ids.filter((id): id is number => Number.isInteger(id) && id > 0)
+          : []
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredObjectGroups(groups: ObjectGroupPreference[]): void {
+  window.localStorage.setItem(OBJECT_GROUPS_STORAGE_KEY, JSON.stringify(groups));
+}
 
 export function CraftPanel({
   active,
@@ -44,11 +107,16 @@ export function CraftPanel({
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<ObjectType | "all">("all");
   const [categoryFilter, setCategoryFilter] = useState<ObjectCategoryFilter>("all");
+  const [categoryTabOrder, setCategoryTabOrder] = useState<CategoryTabId[]>(() => []);
+  const [customObjectOrder, setCustomObjectOrder] = useState<number[]>(() => readStoredNumberArray(OBJECT_CUSTOM_ORDER_STORAGE_KEY));
+  const [objectGroups, setObjectGroups] = useState<ObjectGroupPreference[]>(() => readStoredObjectGroups());
+  const [expandedGroupIds, setExpandedGroupIds] = useState<Set<string>>(() => new Set());
   const [sortMode, setSortMode] = useState<ObjectSortMode>(() => initialObjectSortMode());
   const [viewMode, setViewMode] = useState<ObjectViewMode>(() => initialObjectViewMode());
   const [craftOperation, setCraftOperation] = useState<CraftOperation>("add");
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [preferenceSyncing, setPreferenceSyncing] = useState<"push" | "pull" | null>(null);
   const [showSyncConfirm, setShowSyncConfirm] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [resultText, setResultText] = useState("");
@@ -69,6 +137,11 @@ export function CraftPanel({
   const [bulkCategoryId, setBulkCategoryId] = useState<number | "">("");
   const [bulkCategorizing, setBulkCategorizing] = useState(false);
   const [bulkCategoryError, setBulkCategoryError] = useState("");
+  const [showAutoCategoryDialog, setShowAutoCategoryDialog] = useState(false);
+  const [autoCategoryName, setAutoCategoryName] = useState("");
+  const [autoCategoryRequirement, setAutoCategoryRequirement] = useState("");
+  const [autoCategorizing, setAutoCategorizing] = useState(false);
+  const [autoCategoryError, setAutoCategoryError] = useState("");
   const [mobileAdvancedOpen, setMobileAdvancedOpen] = useState(false);
   const [favoriteIds, setFavoriteIds] = useState<Set<number>>(() => new Set());
   const [pressDetail, setPressDetail] = useState<GameObject | ObjectDetailData | null>(null);
@@ -121,7 +194,66 @@ export function CraftPanel({
   }, [onPendingPlazaSlotConsumed, onToast, pendingPlazaSlot]);
 
   useEffect(() => {
-    if (categoryFilter === "all" || categoryFilter === "none") return;
+    setCategoryTabOrder((current) => {
+      const source = current.length ? current : (readStoredStringArray(CATEGORY_TAB_ORDER_STORAGE_KEY) as CategoryTabId[]);
+      const next = normalizeCategoryTabOrder(source, objectCategories);
+      if (typeof window !== "undefined") {
+        try {
+          writeStoredArray(CATEGORY_TAB_ORDER_STORAGE_KEY, next);
+        } catch {
+          onToast("分类 tab 顺序保存失败");
+        }
+      }
+      return next;
+    });
+  }, [objectCategories, onToast]);
+
+  useEffect(() => {
+    setCustomObjectOrder((current) => {
+      const next = normalizeObjectOrder(current, objects);
+      if (typeof window !== "undefined") {
+        try {
+          writeStoredArray(OBJECT_CUSTOM_ORDER_STORAGE_KEY, next);
+        } catch {
+          onToast("自定义排序保存失败");
+        }
+      }
+      return next;
+    });
+  }, [objects, onToast]);
+
+  useEffect(() => {
+    setObjectGroups((current) => {
+      const next = normalizeObjectGroups(current, objects);
+      if (typeof window !== "undefined") {
+        try {
+          writeStoredObjectGroups(next);
+        } catch {
+          onToast("收纳信息保存失败");
+        }
+      }
+      return next;
+    });
+  }, [objects, onToast]);
+
+  useEffect(() => {
+    const groupIds = new Set(objectGroups.map((group) => group.id));
+    setExpandedGroupIds((current) => {
+      let changed = false;
+      const next = new Set<string>();
+      current.forEach((id) => {
+        if (groupIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      });
+      return changed ? next : current;
+    });
+  }, [objectGroups]);
+
+  useEffect(() => {
+    if (categoryFilter === "all" || categoryFilter === "none" || categoryFilter === "first_craft") return;
     if (!objectCategories.some((category) => category.id === categoryFilter)) setCategoryFilter("all");
   }, [categoryFilter, objectCategories]);
 
@@ -198,11 +330,20 @@ export function CraftPanel({
   useEffect(() => {
     if (!showSyncConfirm) return;
     function handleKeydown(event: globalThis.KeyboardEvent) {
-      if (event.key === "Escape" && !syncing) setShowSyncConfirm(false);
+      if (event.key === "Escape" && !syncing && !preferenceSyncing) setShowSyncConfirm(false);
     }
     window.addEventListener("keydown", handleKeydown);
     return () => window.removeEventListener("keydown", handleKeydown);
-  }, [showSyncConfirm, syncing]);
+  }, [preferenceSyncing, showSyncConfirm, syncing]);
+
+  useEffect(() => {
+    if (!showAutoCategoryDialog) return;
+    function handleKeydown(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape" && !autoCategorizing) closeAutoCategoryDialog();
+    }
+    window.addEventListener("keydown", handleKeydown);
+    return () => window.removeEventListener("keydown", handleKeydown);
+  }, [autoCategorizing, showAutoCategoryDialog]);
 
   useEffect(() => {
     if (!showBulkDestroyConfirm) return;
@@ -242,6 +383,42 @@ export function CraftPanel({
     } catch {
       onToast("展示偏好保存失败");
     }
+  }
+
+  function changeCategoryTab(tabId: CategoryTabId) {
+    setCategoryFilter(categoryTabIdToFilter(tabId));
+  }
+
+  function moveCategoryTab(draggedTabId: CategoryTabId, targetTabId: CategoryTabId) {
+    if (draggedTabId === targetTabId) return;
+    setCategoryTabOrder((current) => {
+      const normalized = normalizeCategoryTabOrder(current, objectCategories);
+      const withoutDragged = normalized.filter((tabId) => tabId !== draggedTabId);
+      const targetIndex = withoutDragged.indexOf(targetTabId);
+      if (targetIndex < 0) return normalized;
+      withoutDragged.splice(targetIndex, 0, draggedTabId);
+      try {
+        writeStoredArray(CATEGORY_TAB_ORDER_STORAGE_KEY, withoutDragged);
+      } catch {
+        onToast("分类 tab 顺序保存失败");
+      }
+      return withoutDragged;
+    });
+  }
+
+  function reorderObject(draggedId: number, targetId: number) {
+    if (sortMode !== "custom") return;
+    const visibleIds = filtered.map((object) => object.id);
+    setCustomObjectOrder((current) => {
+      const normalized = normalizeObjectOrder(current, objectsRef.current);
+      const next = reorderVisibleObjectOrder(normalized, visibleIds, draggedId, targetId);
+      try {
+        writeStoredArray(OBJECT_CUSTOM_ORDER_STORAGE_KEY, next);
+      } catch {
+        onToast("自定义排序保存失败");
+      }
+      return next;
+    });
   }
 
   useEffect(() => {
@@ -309,9 +486,18 @@ export function CraftPanel({
   }, [onToast, resizingPane]);
 
   const filtered = useMemo(() => {
-    return sortObjects(filterObjects(objects, debouncedQuery, filter, categoryFilter), sortMode, favoriteIds);
-  }, [objects, debouncedQuery, filter, categoryFilter, sortMode, favoriteIds]);
-  const objectListResetKey = `${debouncedQuery}\n${filter}\n${categoryFilter}\n${sortMode}\n${viewMode}`;
+    return sortObjects(filterObjects(objects, debouncedQuery, filter, categoryFilter, { currentUserId: user.id }), sortMode, favoriteIds, {
+      categoryTabOrder,
+      customObjectOrder
+    });
+  }, [objects, debouncedQuery, filter, categoryFilter, user.id, sortMode, favoriteIds, categoryTabOrder, customObjectOrder]);
+  const objectListResetKey = `${debouncedQuery}\n${filter}\n${categoryFilter}\n${sortMode}\n${viewMode}\n${categoryTabOrder.join(",")}`;
+  const displayItems = useMemo(
+    () => objectDisplayItems(filtered, objectGroups, expandedGroupIds),
+    [expandedGroupIds, filtered, objectGroups]
+  );
+  const filteredObjectIds = useMemo(() => filtered.map((object) => object.id), [filtered]);
+  const allFilteredSelected = filteredObjectIds.length > 0 && filteredObjectIds.every((id) => selectedObjectIds.has(id));
   const selectedObjects = useMemo(
     () => objects.filter((object) => selectedObjectIds.has(object.id)),
     [objects, selectedObjectIds]
@@ -479,6 +665,77 @@ export function CraftPanel({
     });
   }
 
+  function toggleFilteredSelection() {
+    setSelectedObjectIds((current) => toggleVisibleSelection(current, filteredObjectIds));
+  }
+
+  function toggleGroupSelection(objectIds: number[]) {
+    setSelectedObjectIds((current) => {
+      const next = new Set(current);
+      const selectableIds = objectIds.filter((id) => objectsRef.current.some((object) => object.id === id));
+      const selected = selectableIds.length > 0 && selectableIds.every((id) => next.has(id));
+      selectableIds.forEach((id) => {
+        if (selected) {
+          next.delete(id);
+        } else {
+          next.add(id);
+        }
+      });
+      return next;
+    });
+  }
+
+  function toggleGroupExpanded(groupId: string) {
+    setExpandedGroupIds((current) => {
+      const next = new Set(current);
+      if (next.has(groupId)) {
+        next.delete(groupId);
+      } else {
+        next.add(groupId);
+      }
+      return next;
+    });
+  }
+
+  function createGroupFromSelection() {
+    if (selectedObjectIds.size < 2) {
+      onToast("至少选择 2 个对象才能收纳");
+      return;
+    }
+    const nextGroupId = `group-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    setObjectGroups((current) => {
+      const next = createObjectGroup(current, [...selectedObjectIds], filteredObjectIds, objectsRef.current, nextGroupId);
+      try {
+        writeStoredObjectGroups(next);
+      } catch {
+        onToast("收纳信息保存失败");
+      }
+      return next;
+    });
+    setExpandedGroupIds((current) => {
+      const next = new Set(current);
+      next.delete(nextGroupId);
+      return next;
+    });
+    setSelectionMode(false);
+    setSelectedObjectIds(new Set());
+    onToast("已收纳同类项");
+  }
+
+  function ungroupSelection() {
+    if (!selectedObjectIds.size) return;
+    setObjectGroups((current) => {
+      const next = ungroupObjects(current, [...selectedObjectIds], objectsRef.current);
+      try {
+        writeStoredObjectGroups(next);
+      } catch {
+        onToast("收纳信息保存失败");
+      }
+      return next;
+    });
+    onToast("已取消收纳");
+  }
+
   function requestBulkDestroyObjects() {
     if (!selectedDestroyableObjects.length) {
       onToast("已选对象中没有可删除对象");
@@ -565,6 +822,82 @@ export function CraftPanel({
       }
     } finally {
       setBulkCategorizing(false);
+    }
+  }
+
+  function openAutoCategoryDialog() {
+    setAutoCategoryError("");
+    setShowAutoCategoryDialog(true);
+  }
+
+  function closeAutoCategoryDialog() {
+    if (autoCategorizing) return;
+    setShowAutoCategoryDialog(false);
+    setAutoCategoryError("");
+  }
+
+  async function submitAutoCategory() {
+    const name = autoCategoryName.trim();
+    const requirement = autoCategoryRequirement.trim();
+    if (!name) {
+      setAutoCategoryError("请输入分类名");
+      return;
+    }
+    if (!requirement) {
+      setAutoCategoryError("请输入分类要求");
+      return;
+    }
+    if (requirement.length > 50) {
+      setAutoCategoryError("分类要求不能超过 50 个字符");
+      return;
+    }
+    if (user.diamonds < 1000) {
+      setAutoCategoryError("钻石不足");
+      return;
+    }
+    setAutoCategorizing(true);
+    setAutoCategoryError("");
+    try {
+      const response = await api.autoClassifyObjectCategory(name, requirement);
+      const categoryId = response.category.id;
+      const nextCategories = objectCategories.some((category) => category.id === categoryId)
+        ? objectCategories.map((category) => (category.id === categoryId ? response.category : category))
+        : [...objectCategories, response.category].sort((left, right) => left.name.localeCompare(right.name) || left.id - right.id);
+      onObjectCategoriesChanged(nextCategories);
+
+      const matchedIds = new Set(response.matched_object_ids);
+      if (matchedIds.size) {
+        const nextObjects = objectsRef.current.map((object) =>
+          matchedIds.has(object.id)
+            ? { ...object, category_ids: Array.from(new Set([...object.category_ids, categoryId])) }
+            : object
+        );
+        await onObjectsChanged(nextObjects);
+        setDetail((current) =>
+          current && matchedIds.has(current.id)
+            ? { ...current, category_ids: Array.from(new Set([...current.category_ids, categoryId])) }
+            : current
+        );
+        setPressDetail((current) =>
+          current && matchedIds.has(current.id)
+            ? { ...current, category_ids: Array.from(new Set([...current.category_ids, categoryId])) }
+            : current
+        );
+      }
+      setCategoryFilter(categoryId);
+      await onUserChanged();
+      setShowAutoCategoryDialog(false);
+      setAutoCategoryName("");
+      setAutoCategoryRequirement("");
+      onToast(
+        response.matched_count
+          ? `AI分类完成：命中 ${response.matched_count} 个对象，新增 ${response.assigned_count} 个归属`
+          : "AI分类完成：没有对象符合要求"
+      );
+    } catch (err) {
+      setAutoCategoryError(errorText(err));
+    } finally {
+      setAutoCategorizing(false);
     }
   }
 
@@ -694,6 +1027,16 @@ export function CraftPanel({
         }).catch(() => onToast("本地公式缓存失败"));
         const merged = [...objectsRef.current.filter((item) => item.id !== response.result!.id), response.result];
         await onObjectsChanged(merged);
+        setCustomObjectOrder((current) => {
+          if (current.includes(response.result!.id)) return current;
+          const next = [...current, response.result!.id];
+          try {
+            writeStoredArray(OBJECT_CUSTOM_ORDER_STORAGE_KEY, next);
+          } catch {
+            onToast("自定义排序保存失败");
+          }
+          return next;
+        });
         await onUserChanged();
         void openDetail(response.result);
         setResultText(`${response.result.emoji} ${response.result.name}`);
@@ -753,6 +1096,53 @@ export function CraftPanel({
       onToast(errorText(err));
     } finally {
       setSyncing(false);
+    }
+  }
+
+  async function pushObjectPreferences() {
+    setPreferenceSyncing("push");
+    try {
+      const response = await api.updateObjectPreferences({
+        category_tab_order: categoryTabOrder,
+        object_order: customObjectOrder,
+        object_groups: objectGroups
+      });
+      const nextTabOrder = normalizeCategoryTabOrder(response.category_tab_order, objectCategories);
+      const nextObjectOrder = normalizeObjectOrder(response.object_order, objectsRef.current);
+      const nextObjectGroups = normalizeObjectGroups(response.object_groups, objectsRef.current);
+      setCategoryTabOrder(nextTabOrder);
+      setCustomObjectOrder(nextObjectOrder);
+      setObjectGroups(nextObjectGroups);
+      writeStoredArray(CATEGORY_TAB_ORDER_STORAGE_KEY, nextTabOrder);
+      writeStoredArray(OBJECT_CUSTOM_ORDER_STORAGE_KEY, nextObjectOrder);
+      writeStoredObjectGroups(nextObjectGroups);
+      onToast("本机收纳信息已上传");
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setPreferenceSyncing(null);
+    }
+  }
+
+  async function pullObjectPreferences() {
+    setPreferenceSyncing("pull");
+    try {
+      const response = await api.objectPreferences();
+      const nextTabOrder = normalizeCategoryTabOrder(response.category_tab_order, objectCategories);
+      const nextObjectOrder = normalizeObjectOrder(response.object_order, objectsRef.current);
+      const nextObjectGroups = normalizeObjectGroups(response.object_groups, objectsRef.current);
+      setCategoryTabOrder(nextTabOrder);
+      setCustomObjectOrder(nextObjectOrder);
+      setObjectGroups(nextObjectGroups);
+      writeStoredArray(CATEGORY_TAB_ORDER_STORAGE_KEY, nextTabOrder);
+      writeStoredArray(OBJECT_CUSTOM_ORDER_STORAGE_KEY, nextObjectOrder);
+      writeStoredObjectGroups(nextObjectGroups);
+      if (!nextTabOrder.includes(categoryFilterToTabId(categoryFilter))) setCategoryFilter("all");
+      onToast("服务器收纳信息已拉取");
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setPreferenceSyncing(null);
     }
   }
 
@@ -918,24 +1308,6 @@ export function CraftPanel({
             </div>
           </div>
           <div className="library-toolbar-row library-toolbar-secondary">
-            <label className="sort-control category-filter-control">
-              <span>分类</span>
-              <select
-                value={String(categoryFilter)}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  setCategoryFilter(value === "all" || value === "none" ? value : Number(value));
-                }}
-              >
-                <option value="all">全部分类</option>
-                <option value="none">未分类</option>
-                {objectCategories.map((category) => (
-                  <option key={category.id} value={category.id}>
-                    {category.name}
-                  </option>
-                ))}
-              </select>
-            </label>
             <label className="sort-control">
               <span>排序</span>
               <select value={sortMode} onChange={(event) => changeSortMode(event.target.value as ObjectSortMode)}>
@@ -967,8 +1339,17 @@ export function CraftPanel({
               <ListChecks size={16} />
               {selectionMode ? `已选 ${selectedObjects.length}` : "多选"}
             </button>
-            {selectionMode && (
+          {selectionMode && (
               <>
+                <button
+                  className="icon-text-button"
+                  onClick={toggleFilteredSelection}
+                  disabled={!filteredObjectIds.length}
+                  aria-pressed={allFilteredSelected}
+                >
+                  <ListChecks size={16} />
+                  {allFilteredSelected ? "取消当前筛选" : "全选当前筛选"}
+                </button>
                 <label className="sort-control bulk-category-control">
                   <span>批量</span>
                   <select
@@ -993,6 +1374,14 @@ export function CraftPanel({
                   {bulkCategorizing ? <LoaderCircle size={16} className="spin-icon" /> : <ListChecks size={16} />}
                   {bulkCategorizing ? "添加中" : "添加分类"}
                 </button>
+                <button className="icon-text-button" onClick={createGroupFromSelection} disabled={selectedObjects.length < 2}>
+                  <ListChecks size={16} />
+                  收纳同类项
+                </button>
+                <button className="icon-text-button" onClick={ungroupSelection} disabled={!selectedObjects.length}>
+                  <X size={16} />
+                  取消收纳
+                </button>
                 <button
                   className="danger-button subtle"
                   onClick={requestBulkDestroyObjects}
@@ -1011,6 +1400,10 @@ export function CraftPanel({
               <RefreshCcw size={16} />
               {syncing ? "同步中" : "同步"}
             </button>
+            <button className="icon-text-button" onClick={openAutoCategoryDialog} disabled={autoCategorizing}>
+              <Sparkles size={16} />
+              {autoCategorizing ? "分类中" : "AI分类"}
+            </button>
             <button className="icon-text-button" onClick={downloadExport} disabled={exporting}>
               <Download size={16} />
               {exporting ? "导出中" : "导出"}
@@ -1019,8 +1412,17 @@ export function CraftPanel({
           {selectionMode && bulkCategoryError && <p className="toolbar-error">{bulkCategoryError}</p>}
         </div>
 
+        <CategoryTabBar
+          tabs={categoryTabOrder}
+          categories={objectCategories}
+          activeTab={categoryFilterToTabId(categoryFilter)}
+          onSelect={changeCategoryTab}
+          onMove={moveCategoryTab}
+        />
+
         <ObjectGrid
           objects={filtered}
+          items={displayItems}
           favoriteIds={favoriteIds}
           onPick={addToSlot}
           onDetail={(object) => void openDetail(object)}
@@ -1036,6 +1438,10 @@ export function CraftPanel({
           selectionMode={selectionMode}
           selectedIds={selectedObjectIds}
           onToggleSelection={toggleObjectSelection}
+          reorderMode={sortMode === "custom"}
+          onReorderObject={reorderObject}
+          onToggleGroup={toggleGroupExpanded}
+          onToggleGroupSelection={(item) => toggleGroupSelection(item.objects.map((object) => object.id))}
         />
         <div className="object-library-footer">
           <span>对象 {user.object_storage_count} / {user.object_storage_limit}</span>
@@ -1150,7 +1556,7 @@ export function CraftPanel({
         </div>
       )}
       {showSyncConfirm && (
-        <div className="modal-backdrop" role="presentation" onMouseDown={() => !syncing && setShowSyncConfirm(false)}>
+        <div className="modal-backdrop" role="presentation" onMouseDown={() => !syncing && !preferenceSyncing && setShowSyncConfirm(false)}>
           <section
             className="confirm-dialog sync-confirm-dialog"
             role="dialog"
@@ -1162,19 +1568,89 @@ export function CraftPanel({
               <RefreshCcw size={20} />
               <h3 id="sync-confirm-title">确认同步</h3>
             </div>
-            <p>手动同步会从服务器拉取你的已发现对象，并消耗今日同步次数。</p>
+            <p>对象同步会从服务器拉取你的已发现对象并消耗今日同步次数；收纳信息只处理分类 tab、自定义排序和同类项收纳组。</p>
             <div className="sync-confirm-stats">
               <span>今日已用 <strong>{syncCountToday}</strong> 次</span>
               <span>剩余 <strong>{syncRemainingToday}</strong> 次</span>
             </div>
             {syncRemainingToday <= 0 && <p className="form-error">今日手动同步次数已用完。</p>}
+            <div className="sync-preference-actions">
+              <button
+                className="icon-text-button"
+                onClick={() => void pushObjectPreferences()}
+                disabled={syncing || Boolean(preferenceSyncing)}
+              >
+                {preferenceSyncing === "push" ? <LoaderCircle size={16} className="spin-icon" /> : <RefreshCcw size={16} />}
+                {preferenceSyncing === "push" ? "上传中" : "上传本机收纳信息"}
+              </button>
+              <button
+                className="icon-text-button"
+                onClick={() => void pullObjectPreferences()}
+                disabled={syncing || Boolean(preferenceSyncing)}
+              >
+                {preferenceSyncing === "pull" ? <LoaderCircle size={16} className="spin-icon" /> : <Download size={16} />}
+                {preferenceSyncing === "pull" ? "拉取中" : "拉取服务器收纳信息"}
+              </button>
+            </div>
             <div className="confirm-dialog-actions">
-              <button className="text-button" onClick={() => setShowSyncConfirm(false)} disabled={syncing}>
+              <button className="text-button" onClick={() => setShowSyncConfirm(false)} disabled={syncing || Boolean(preferenceSyncing)}>
                 取消
               </button>
-              <button className="primary-button" onClick={manualSync} disabled={syncing || syncRemainingToday <= 0}>
+              <button className="primary-button" onClick={manualSync} disabled={syncing || Boolean(preferenceSyncing) || syncRemainingToday <= 0}>
                 {syncing ? <LoaderCircle size={18} className="spin-icon" /> : <RefreshCcw size={18} />}
-                {syncing ? "同步中" : "确认同步"}
+                {syncing ? "同步中" : "同步对象"}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+      {showAutoCategoryDialog && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={closeAutoCategoryDialog}>
+          <section
+            className="confirm-dialog auto-category-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="auto-category-title"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="confirm-dialog-header">
+              <Sparkles size={20} />
+              <h3 id="auto-category-title">AI分类</h3>
+            </div>
+            <label className="dialog-field">
+              <span>分类名</span>
+              <input
+                value={autoCategoryName}
+                onChange={(event) => setAutoCategoryName(event.target.value)}
+                maxLength={32}
+                disabled={autoCategorizing}
+                aria-label="自动分类名"
+              />
+            </label>
+            <label className="dialog-field">
+              <span>分类要求</span>
+              <textarea
+                value={autoCategoryRequirement}
+                onChange={(event) => setAutoCategoryRequirement(event.target.value.slice(0, 50))}
+                maxLength={50}
+                rows={3}
+                disabled={autoCategorizing}
+                aria-label="自动分类要求"
+              />
+            </label>
+            <div className="sync-confirm-stats auto-category-stats">
+              <span>消耗 <strong>1000</strong> 钻石</span>
+              <span>当前 <strong>{user.diamonds}</strong> 钻石</span>
+            </div>
+            {user.diamonds < 1000 && <p className="form-error">钻石不足，无法使用 AI 分类。</p>}
+            {autoCategoryError && <p className="form-error">{autoCategoryError}</p>}
+            <div className="confirm-dialog-actions">
+              <button className="text-button" onClick={closeAutoCategoryDialog} disabled={autoCategorizing}>
+                取消
+              </button>
+              <button className="primary-button" onClick={() => void submitAutoCategory()} disabled={autoCategorizing || user.diamonds < 1000}>
+                {autoCategorizing ? <LoaderCircle size={18} className="spin-icon" /> : <Sparkles size={18} />}
+                {autoCategorizing ? "分类中" : "开始分类"}
               </button>
             </div>
           </section>
@@ -1247,5 +1723,64 @@ export function CraftPanel({
         </div>
       )}
     </section>
+  );
+}
+
+function CategoryTabBar({
+  tabs,
+  categories,
+  activeTab,
+  onSelect,
+  onMove
+}: {
+  tabs: CategoryTabId[];
+  categories: ObjectCategory[];
+  activeTab: CategoryTabId;
+  onSelect: (tabId: CategoryTabId) => void;
+  onMove: (draggedTabId: CategoryTabId, targetTabId: CategoryTabId) => void;
+}) {
+  const categoryNameById = useMemo(() => new Map(categories.map((category) => [category.id, category.name])), [categories]);
+  const normalizedTabs = useMemo(() => normalizeCategoryTabOrder(tabs, categories), [categories, tabs]);
+
+  function tabLabel(tabId: CategoryTabId): string {
+    if (tabId === "all") return "全部";
+    if (tabId === "first_craft") return "我的首发";
+    if (tabId === "none") return "未分类";
+    return categoryNameById.get(Number(tabId.slice("category:".length))) ?? "分类";
+  }
+
+  return (
+    <div className="category-tab-bar" role="tablist" aria-label="对象分类">
+      {normalizedTabs.map((tabId) => (
+        <button
+          key={tabId}
+          className={activeTab === tabId ? "category-tab active" : "category-tab"}
+          draggable
+          onClick={() => onSelect(tabId)}
+          onDragStart={(event) => {
+            event.dataTransfer.effectAllowed = "move";
+            event.dataTransfer.setData("text/herocraft-category-tab", tabId);
+          }}
+          onDragOver={(event) => {
+            if (event.dataTransfer.types.includes("text/herocraft-category-tab")) {
+              event.preventDefault();
+              event.dataTransfer.dropEffect = "move";
+            }
+          }}
+          onDrop={(event) => {
+            const draggedTabId = event.dataTransfer.getData("text/herocraft-category-tab") as CategoryTabId;
+            if (draggedTabId) {
+              event.preventDefault();
+              onMove(draggedTabId, tabId);
+            }
+          }}
+          role="tab"
+          aria-selected={activeTab === tabId}
+          title="拖动调整分类 tab 顺序"
+        >
+          {tabLabel(tabId)}
+        </button>
+      ))}
+    </div>
   );
 }

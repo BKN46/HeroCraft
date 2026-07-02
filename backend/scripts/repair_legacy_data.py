@@ -184,15 +184,16 @@ async def _llm_review(objects: list[GameObject], decisions: dict[int, RepairDeci
     for start in range(0, len(candidates), 40):
         batch = candidates[start : start + 40]
         prompt = {
-            "task": "HeroCraft legacy object audit",
+            "task": "HeroCraft 旧对象数据审计",
             "requirements": [
-                "Return strict JSON only.",
-                "For each object decide keep, update, or delete.",
-                "Delete objects with no basis in reality, history, an explicit fantasy work/stable fantasy trope, or mythology.",
-                "For creatures classify background as 现实, 历史, 幻想, or 神话 using these definitions: 现实=现实逻辑核心, 历史=历史记载可带浪漫主义要素, 幻想=幻想作品或稳定幻想母题且战斗力相对可控, 神话=神话/宗教或幻想作品中的超级存在.",
-                "Boundary examples: 鬼/幽灵 should usually be 幻想; 始龙/祖龙 or creator/progenitor dragon should be 神话.",
-                "Use concept for abstract non-entity ideas.",
-                "Rewrite English descriptions into concise Chinese if keeping.",
+                "只返回严格 JSON。",
+                "对每个对象判断 keep、update 或 delete。",
+                "删除没有现实、历史、明确幻想作品、稳定幻想母题或神话依据的对象。",
+                "对 creature 的 background 按以下定义分类：现实=现实逻辑核心，历史=历史记载可带浪漫主义要素，幻想=幻想作品或稳定幻想母题且战斗力相对可控，神话=神话/宗教或幻想作品中的超级存在。",
+                "边界示例：鬼/幽灵通常应为 幻想；始龙/祖龙或创世/始祖龙通常应为 神话。",
+                "抽象且非实体的想法使用 concept。",
+                "如果保留对象，请把英文描述改写为简洁中文。",
+                "除 JSON 字段名、枚举值和必要缩写外，所有自然语言必须使用简体中文。",
             ],
             "objects": [
                 {
@@ -208,12 +209,12 @@ async def _llm_review(objects: list[GameObject], decisions: dict[int, RepairDeci
             "schema": {
                 "items": [
                     {
-                        "id": "number",
+                        "id": "数字",
                         "action": "keep|update|delete",
-                        "reason": "Chinese reason",
-                        "type": "optional element|item|equipment|creature|concept",
-                        "background": "optional 现实|历史|幻想|神话",
-                        "description": "optional Chinese description",
+                        "reason": "中文原因",
+                        "type": "可选，填写 element|item|equipment|creature|concept 之一",
+                        "background": "可选，填写 现实|历史|幻想|神话 之一",
+                        "description": "可选中文描述",
                     }
                 ]
             },
@@ -226,7 +227,7 @@ async def _llm_review(objects: list[GameObject], decisions: dict[int, RepairDeci
                     json={
                         "model": settings.llm_model,
                         "messages": [
-                            {"role": "system", "content": "You are a strict JSON data auditor."},
+                            {"role": "system", "content": "你是严格的 JSON 数据审计员。只返回严格 JSON；除字段名和枚举值外，所有自然语言必须使用简体中文。"},
                             {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
                         ],
                         "response_format": {"type": "json_object"},

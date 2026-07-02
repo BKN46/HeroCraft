@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
-from ..db import get_db
-from ..models import AdminAudit, Battle, Friendship, GameObject, PlayerDiscovery, Recipe, User, utcnow
+from ..db import db_pool_snapshot, get_db, release_connection
+from ..models import AdminAudit, Battle, Friendship, GameObject, PlayerDiscovery, PlazaDisplay, Recipe, User, utcnow
 from ..schemas import (
     AdminAuditListResponse,
     AdminAuditOut,
@@ -17,6 +18,7 @@ from ..schemas import (
     AdminAddDiamondsRequest,
     AdminMetricsResponse,
     AdminObjectUpdateRequest,
+    AdminPlazaDisplayRemoveResponse,
     AdminPlayerActionResponse,
     AdminPlayerListResponse,
     AdminPlayerOut,
@@ -30,7 +32,7 @@ from ..schemas import (
 )
 from ..security import hash_password, require_admin
 from ..services.battle import elo_ratings_payload
-from ..services.craft import RecipeCacheValue, recipe_cache, recipe_cache_key
+from ..services.craft import RecipeCacheValue, recipe_cache_key, set_recipe_cache_value
 from ..services.daily_contest import contest_payload, ensure_daily_contest, update_today_contest_theme
 from ..services.economy import STAMINA_MAX, settle_stamina, stamina_next_recovery_at
 from ..services.language import normalize_object_attrs, validate_failure_reason_language
@@ -38,6 +40,7 @@ from ..services.llm import LLMObjectResult, generate_craft_result
 from ..services.metrics import snapshot as metrics_snapshot
 from ..services.object_bans import ensure_object_not_banned
 from ..services.object_catalog import ObjectCatalogFull, create_game_object
+from ..services.plaza import detach_plaza_display_uses
 from .objects import object_out
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -46,10 +49,13 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 def _recipe_cache_set(recipe: Recipe) -> None:
     operation = recipe.operation if recipe.operation in {"add", "subtract"} else "add"
     key = recipe_cache_key(operation, recipe.ingredient_a_id, recipe.ingredient_b_id)  # type: ignore[arg-type]
-    recipe_cache[key] = RecipeCacheValue(
-        failed=recipe.failed,
-        result_object_id=recipe.result_object_id,
-        failure_reason=recipe.failure_reason,
+    set_recipe_cache_value(
+        key,
+        RecipeCacheValue(
+            failed=recipe.failed,
+            result_object_id=recipe.result_object_id,
+            failure_reason=recipe.failure_reason,
+        ),
     )
 
 
@@ -119,6 +125,7 @@ def _player_out(db: Session, user: User) -> AdminPlayerOut:
         created_at=user.created_at,
         updated_at=user.updated_at,
         last_login_at=user.last_login_at,
+        last_login_ip=user.last_login_ip,
     )
 
 
@@ -269,7 +276,14 @@ def list_audits(
 
 @router.get("/metrics", response_model=AdminMetricsResponse)
 def metrics(_admin: User = Depends(require_admin)) -> dict:
-    return metrics_snapshot()
+    payload = metrics_snapshot()
+    db_pool = db_pool_snapshot()
+    checkout_wait = payload["timers"].get("db_pool.checkout_wait_ms", {})
+    db_pool["checkout_wait_avg_ms"] = checkout_wait.get("avg_ms", 0)
+    db_pool["checkout_wait_max_ms"] = checkout_wait.get("max_ms", 0)
+    db_pool["timeout_count"] = payload["counters"].get("db_pool.timeouts", 0)
+    payload["db_pool"] = db_pool
+    return payload
 
 
 @router.patch("/daily-contest/today", response_model=AdminDailyContestUpdateResponse)
@@ -293,6 +307,43 @@ async def update_daily_contest_theme(
     _audit(db, admin, "update_daily_contest", f"daily_contest:{contest.id}", {"before": before, "after": after, "cleared": cleared})
     db.commit()
     return AdminDailyContestUpdateResponse(contest=after, cleared_submissions=cleared)
+
+
+@router.delete("/plaza/displays/{display_id}", response_model=AdminPlazaDisplayRemoveResponse)
+def remove_plaza_display(
+    display_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminPlazaDisplayRemoveResponse:
+    row = db.execute(
+        select(PlazaDisplay, GameObject, User)
+        .join(GameObject, GameObject.id == PlazaDisplay.object_id)
+        .join(User, User.id == PlazaDisplay.user_id)
+        .where(PlazaDisplay.id == display_id)
+    ).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="广场展示不存在")
+    display, obj, owner = row
+    removed = {
+        "display_id": display.id,
+        "user_id": display.user_id,
+        "nickname": owner.nickname,
+        "object_id": display.object_id,
+        "object_name": obj.name,
+        "object_type": obj.type,
+        "created_at": display.created_at.isoformat(),
+        "updated_at": display.updated_at.isoformat(),
+    }
+    _audit(db, admin, "remove_plaza_display", f"plaza_display:{display.id}", removed)
+    detach_plaza_display_uses(db, display.id)
+    db.delete(display)
+    db.commit()
+    return AdminPlazaDisplayRemoveResponse(
+        ok=True,
+        removed_display_id=removed["display_id"],
+        user_id=removed["user_id"],
+        object_id=removed["object_id"],
+    )
 
 
 @router.get("/recipes", response_model=AdminRecipeListResponse)
@@ -372,6 +423,10 @@ def update_object(
     raw_updates = payload.model_dump(exclude_unset=True)
     ban_requested = "is_banned" in raw_updates or "ban_reason" in raw_updates
     text_updates = {key: value for key, value in raw_updates.items() if key not in {"is_banned", "ban_reason"}}
+    gameplay_edit_requested = any(
+        key in text_updates
+        for key in ("name", "emoji", "type", "description", "character_summary", "background", "specialty", "weakness")
+    )
     updates = normalize_object_attrs(text_updates)
     if "ban_reason" in raw_updates:
         reason = raw_updates["ban_reason"]
@@ -403,14 +458,25 @@ def update_object(
             obj.ban_reason = None
             obj.banned_at = None
             obj.banned_by_user_id = None
-    if obj.type != "creature":
+    if obj.type not in {"equipment", "creature"}:
         obj.character_summary = None
         obj.background = None
         obj.specialty = None
         obj.weakness = None
-    if obj.type in {"equipment", "creature"} and not obj.description:
+    elif obj.type == "equipment":
+        obj.character_summary = None
+    should_validate_gameplay_fields = gameplay_edit_requested or not ban_requested
+    if should_validate_gameplay_fields and obj.type in {"equipment", "creature"} and not obj.description:
         raise HTTPException(status_code=400, detail="装备和生物必须有描述")
-    if obj.type == "creature":
+    if should_validate_gameplay_fields and obj.type == "equipment":
+        missing = [
+            key
+            for key in ("background", "specialty", "weakness")
+            if getattr(obj, key) in (None, "")
+        ]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"装备缺少字段：{', '.join(missing)}")
+    if should_validate_gameplay_fields and obj.type == "creature":
         missing = [
             key
             for key in ("character_summary", "background", "specialty", "weakness")
@@ -503,12 +569,24 @@ def _object_from_llm(db: Session, admin: User, result: LLMObjectResult) -> tuple
     return obj, True
 
 
+def _llm_object_snapshot(obj: GameObject) -> GameObject:
+    return SimpleNamespace(
+        id=obj.id,
+        name=obj.name,
+        emoji=obj.emoji,
+        type=obj.type,
+        description=obj.description,
+        background=obj.background,
+    )  # type: ignore[return-value]
+
+
 @router.post("/recipes/{recipe_id}/regenerate", response_model=AdminRegenerateRecipeResponse)
 async def regenerate_recipe(
     recipe_id: int,
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> AdminRegenerateRecipeResponse:
+    admin_id = admin.id
     recipe, ingredient_a, ingredient_b, _ = _get_recipe_joined(db, recipe_id)
     before = {
         "failed": recipe.failed,
@@ -516,9 +594,20 @@ async def regenerate_recipe(
         "failure_reason": recipe.failure_reason,
     }
     operation = recipe.operation if recipe.operation in {"add", "subtract"} else "add"
-    timed = await generate_craft_result(ingredient_a, ingredient_b, operation)  # type: ignore[arg-type]
+    ingredient_a_id = ingredient_a.id
+    ingredient_b_id = ingredient_b.id
+    llm_ingredient_a = _llm_object_snapshot(ingredient_a)
+    llm_ingredient_b = _llm_object_snapshot(ingredient_b)
+    release_connection(db, commit=False)
+    timed = await generate_craft_result(llm_ingredient_a, llm_ingredient_b, operation)  # type: ignore[arg-type]
     result = timed.data
     assert isinstance(result, LLMObjectResult)
+    recipe, ingredient_a, ingredient_b, _ = _get_recipe_joined(db, recipe_id)
+    if ingredient_a.id != ingredient_a_id or ingredient_b.id != ingredient_b_id:
+        raise HTTPException(status_code=409, detail="配方材料已变化，请重新打开后再生成")
+    admin = db.get(User, admin_id)
+    if admin is None or not admin.is_admin:
+        raise HTTPException(status_code=403, detail="需要管理员权限")
     first_discovery = False
     if result.success:
         obj, first_discovery = _object_from_llm(db, admin, result)

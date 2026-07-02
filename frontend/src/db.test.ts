@@ -28,6 +28,8 @@ const water: GameObject = {
   banned_at: null,
   banned_by_user_id: null,
   category_ids: [],
+  discovery_method: null,
+  is_first_discoverer: false,
   created_at: "2026-06-30T00:00:00Z"
 };
 
@@ -41,6 +43,8 @@ const fire: GameObject = {
   banned_at: null,
   banned_by_user_id: null,
   category_ids: [],
+  discovery_method: null,
+  is_first_discoverer: false,
   created_at: "2026-06-30T00:00:00Z"
 };
 
@@ -54,6 +58,8 @@ const stormBlade: GameObject = {
   banned_at: null,
   banned_by_user_id: null,
   category_ids: [7],
+  discovery_method: null,
+  is_first_discoverer: false,
   created_at: "2026-06-30T00:00:00Z"
 };
 
@@ -66,6 +72,8 @@ const legacyHuman: LegacyGameObject = {
   ban_reason: null,
   banned_at: null,
   banned_by_user_id: null,
+  discovery_method: null,
+  is_first_discoverer: false,
   created_at: "2026-06-30T00:00:00Z"
 };
 
@@ -184,6 +192,8 @@ describe("IndexedDB object cache", () => {
       banned_at: null,
       banned_by_user_id: null,
       category_ids: [],
+      discovery_method: null,
+      is_first_discoverer: false,
       created_at: "2026-06-30T00:00:00Z"
     }));
 

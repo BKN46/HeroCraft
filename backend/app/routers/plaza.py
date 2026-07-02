@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from ..db import get_db
+from ..db import get_db, release_connection
 from ..models import GameObject, PlazaDisplay, User
 from ..schemas import (
     ObjectType,
@@ -17,12 +17,15 @@ from ..schemas import (
 from ..security import get_current_user
 from ..services.player_objects import player_object_count
 from ..services.plaza import (
-    PLAZA_DAILY_CRAFT_LIMIT,
     PLAZA_READ_RATE_LIMIT_PER_MINUTE,
     PLAZA_REQUIRED_DISCOVERIES,
     PLAZA_WRITE_RATE_LIMIT_PER_MINUTE,
+    detach_plaza_display_uses,
     ensure_plaza_unlocked,
+    plaza_daily_limit,
     plaza_hotness_subquery,
+    plaza_next_purchase_cost,
+    plaza_purchases_today,
     plaza_remaining_today,
     plaza_usage_today,
     validate_display_object,
@@ -65,7 +68,29 @@ def _my_display_out(db: Session, user: User) -> PlazaDisplayOut | None:
     if row is None:
         return None
     display, obj, row_hotness = row
+    if obj.is_banned:
+        detach_plaza_display_uses(db, display.id)
+        db.delete(display)
+        db.commit()
+        return None
     return _display_out(display, obj, user.nickname, int(row_hotness or 0))
+
+
+def _status_response(db: Session, user: User, discovered_count: int | None = None) -> PlazaStatusResponse:
+    if discovered_count is None:
+        discovered_count = player_object_count(db, user.id)
+    used_today = plaza_usage_today(db, user.id)
+    return PlazaStatusResponse(
+        unlocked=discovered_count >= PLAZA_REQUIRED_DISCOVERIES,
+        discovered_count=discovered_count,
+        required_discoveries=PLAZA_REQUIRED_DISCOVERIES,
+        daily_limit=plaza_daily_limit(db, user.id),
+        used_today=used_today,
+        remaining_today=plaza_remaining_today(db, user.id),
+        purchased_today=plaza_purchases_today(db, user.id),
+        next_purchase_cost=plaza_next_purchase_cost(db, user.id),
+        my_display=_my_display_out(db, user) if discovered_count >= PLAZA_REQUIRED_DISCOVERIES else None,
+    )
 
 
 @router.get("/status", response_model=PlazaStatusResponse)
@@ -74,17 +99,9 @@ def plaza_status(
     db: Session = Depends(get_db),
 ) -> PlazaStatusResponse:
     check_player_rate_limit(user.id, "plaza:read", PLAZA_READ_RATE_LIMIT_PER_MINUTE)
-    discovered_count = player_object_count(db, user.id)
-    used_today = plaza_usage_today(db, user.id)
-    return PlazaStatusResponse(
-        unlocked=discovered_count >= PLAZA_REQUIRED_DISCOVERIES,
-        discovered_count=discovered_count,
-        required_discoveries=PLAZA_REQUIRED_DISCOVERIES,
-        daily_limit=PLAZA_DAILY_CRAFT_LIMIT,
-        used_today=used_today,
-        remaining_today=max(0, PLAZA_DAILY_CRAFT_LIMIT - used_today),
-        my_display=_my_display_out(db, user) if discovered_count >= PLAZA_REQUIRED_DISCOVERIES else None,
-    )
+    response = _status_response(db, user)
+    release_connection(db, commit=False)
+    return response
 
 
 @router.get("/displays", response_model=PlazaDisplayListResponse)
@@ -98,7 +115,8 @@ def plaza_displays(
     db: Session = Depends(get_db),
 ) -> PlazaDisplayListResponse:
     check_player_rate_limit(user.id, "plaza:read", PLAZA_READ_RATE_LIMIT_PER_MINUTE)
-    ensure_plaza_unlocked(db, user)
+    if not user.is_admin:
+        ensure_plaza_unlocked(db, user)
     hotness = plaza_hotness_subquery()
     conditions = [
         GameObject.is_banned.is_(False),
@@ -158,16 +176,7 @@ def set_plaza_display(
     else:
         display.object_id = payload.object_id
     db.commit()
-    used_today = plaza_usage_today(db, user.id)
-    return PlazaStatusResponse(
-        unlocked=True,
-        discovered_count=discovered_count,
-        required_discoveries=PLAZA_REQUIRED_DISCOVERIES,
-        daily_limit=PLAZA_DAILY_CRAFT_LIMIT,
-        used_today=used_today,
-        remaining_today=plaza_remaining_today(db, user.id),
-        my_display=_my_display_out(db, user),
-    )
+    return _status_response(db, user, discovered_count)
 
 
 @router.delete("/display", response_model=PlazaStatusResponse)
@@ -179,15 +188,7 @@ def clear_plaza_display(
     discovered_count = ensure_plaza_unlocked(db, user)
     display = db.scalar(select(PlazaDisplay).where(PlazaDisplay.user_id == user.id))
     if display is not None:
+        detach_plaza_display_uses(db, display.id)
         db.delete(display)
         db.commit()
-    used_today = plaza_usage_today(db, user.id)
-    return PlazaStatusResponse(
-        unlocked=True,
-        discovered_count=discovered_count,
-        required_discoveries=PLAZA_REQUIRED_DISCOVERIES,
-        daily_limit=PLAZA_DAILY_CRAFT_LIMIT,
-        used_today=used_today,
-        remaining_today=plaza_remaining_today(db, user.id),
-        my_display=None,
-    )
+    return _status_response(db, user, discovered_count)

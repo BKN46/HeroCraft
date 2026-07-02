@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -14,6 +14,8 @@ from ..security import clear_auth_cookie, get_current_user, hash_password, set_a
 from ..services.bootstrap import grant_initial_objects
 from ..services.battle import elo_ratings_payload, reset_daily_counters
 from ..services.economy import STAMINA_MAX, settle_stamina, stamina_next_recovery_at
+from ..services.client_ip import client_ip_from_request
+from ..services.nickname_review import validate_player_nickname
 from ..services.player_objects import PLAYER_OBJECT_STORAGE_LIMIT, player_object_count
 from .objects import SYNC_DAILY_LIMIT
 
@@ -47,21 +49,32 @@ def user_public(db: Session, user: User) -> UserPublic:
 
 
 @router.post("/register", response_model=AuthResponse)
-def register(payload: RegisterRequest, response: Response, db: Session = Depends(get_db)) -> AuthResponse:
+def register(
+    payload: RegisterRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
     if payload.login.strip() != payload.login or " " in payload.login:
         raise HTTPException(status_code=400, detail="登录名不能包含空格")
     if len(payload.password) < 8:
         raise HTTPException(status_code=400, detail="密码至少 8 位")
+    try:
+        nickname = validate_player_nickname(payload.nickname)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    now = utcnow()
     user = User(
         login=payload.login.lower(),
-        nickname=payload.nickname.strip(),
+        nickname=nickname,
         password_hash=hash_password(payload.password),
         battle_chances_date=date.today(),
         stamina=STAMINA_MAX,
-        stamina_updated_at=utcnow(),
+        stamina_updated_at=now,
         diamonds=0,
         sync_count_date=date.today(),
-        last_login_at=utcnow(),
+        last_login_at=now,
+        last_login_ip=client_ip_from_request(request),
     )
     db.add(user)
     try:
@@ -76,11 +89,19 @@ def register(payload: RegisterRequest, response: Response, db: Session = Depends
 
 
 @router.post("/login", response_model=AuthResponse)
-def login(payload: AuthRequest, response: Response, db: Session = Depends(get_db)) -> AuthResponse:
+def login(
+    payload: AuthRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
     user = db.scalar(select(User).where(User.login == payload.login.lower()))
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登录名或密码错误")
     user.last_login_at = utcnow()
+    login_ip = client_ip_from_request(request)
+    if login_ip is not None:
+        user.last_login_ip = login_ip
     set_auth_cookie(response, user.id)
     db.commit()
     return AuthResponse(user=user_public(db, user))
@@ -105,7 +126,10 @@ def rename(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AuthResponse:
-    user.nickname = payload.nickname.strip()
+    try:
+        user.nickname = validate_player_nickname(payload.nickname)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         db.commit()
     except IntegrityError as exc:

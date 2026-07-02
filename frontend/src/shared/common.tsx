@@ -9,6 +9,7 @@ export type Tab = "craft" | "plaza" | "loadouts" | "battle" | "daily" | "leaderb
 export type ObjectViewMode = "standard" | "compact";
 export type CraftSlotSource = { kind: "owned" } | { kind: "plaza"; displayId: number; ownerNickname: string };
 export type CraftSlotItem = { object: GameObject; source: CraftSlotSource };
+export type { ObjectCategoryFilter } from "../gameRules";
 
 export const typeLabels: Record<ObjectType, string> = {
   element: "元素",
@@ -39,13 +40,14 @@ export const objectSortOptions: Array<{ value: ObjectSortMode; label: string }> 
   { value: "emoji", label: "按照 emoji 排序" },
   { value: "obtained_asc", label: "获得顺序正序" },
   { value: "obtained_desc", label: "获得顺序倒序" },
-  { value: "dictionary", label: "字典序" }
+  { value: "dictionary", label: "字典序" },
+  { value: "category", label: "按分类排序" },
+  { value: "custom", label: "自定义顺序" }
 ];
 export const objectViewModeOptions: Array<{ value: ObjectViewMode; label: string }> = [
   { value: "standard", label: "普通" },
   { value: "compact", label: "方格" }
 ];
-export type ObjectCategoryFilter = number | "all" | "none";
 export const PROTECTED_INITIAL_OBJECT_NAMES = new Set(["水", "火", "土", "风"]);
 export const STANDARD_OBJECT_CARD_HEIGHT = 76;
 export const STANDARD_OBJECT_GRID_MIN_WIDTH = 160;
@@ -57,6 +59,9 @@ export const SEARCH_DEBOUNCE_MS = 140;
 export const ADMIN_PAGE_SIZE = 20;
 export const OBJECT_SORT_STORAGE_KEY = "herocraft_object_sort_mode_v1";
 export const OBJECT_VIEW_MODE_STORAGE_KEY = "herocraft_object_view_mode_v1";
+export const CATEGORY_TAB_ORDER_STORAGE_KEY = "herocraft_category_tab_order_v1";
+export const OBJECT_CUSTOM_ORDER_STORAGE_KEY = "herocraft_object_custom_order_v1";
+export const OBJECT_GROUPS_STORAGE_KEY = "herocraft_object_groups_v1";
 export const MOBILE_OBJECT_CARD_SCALE_STORAGE_KEY = "herocraft_mobile_object_card_scale_v2";
 export const DESKTOP_OBJECT_CARD_SCALE_STORAGE_KEY = "herocraft_desktop_object_card_scale_v2";
 export const DETAIL_PANE_WIDTH_STORAGE_KEY = "herocraft_detail_pane_width_v1";
@@ -79,7 +84,14 @@ export function clamp(value: number, min: number, max: number): number {
 }
 
 export function isObjectSortMode(value: unknown): value is ObjectSortMode {
-  return value === "emoji" || value === "obtained_asc" || value === "obtained_desc" || value === "dictionary";
+  return (
+    value === "emoji" ||
+    value === "obtained_asc" ||
+    value === "obtained_desc" ||
+    value === "dictionary" ||
+    value === "category" ||
+    value === "custom"
+  );
 }
 
 export function initialObjectSortMode(): ObjectSortMode {

@@ -39,6 +39,10 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _tuple_env(name: str, default: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in os.getenv(name, default).split(",") if item.strip())
+
+
 @dataclass(frozen=True)
 class Settings:
     app_name: str = "HeroCraft"
@@ -70,6 +74,16 @@ class Settings:
     deepseek_base_url: str = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
     llm_model: str = os.getenv("HEROCRAFT_LLM_MODEL", "deepseek-v4-pro")
     llm_mock: bool = _bool_env("HEROCRAFT_LLM_MOCK", not bool(os.getenv("DEEPSEEK_API_KEY")))
+    db_pool_size: int = max(1, _int_env("HEROCRAFT_DB_POOL_SIZE", 40))
+    db_max_overflow: int = max(0, _int_env("HEROCRAFT_DB_MAX_OVERFLOW", 40))
+    db_pool_timeout: int = max(1, _int_env("HEROCRAFT_DB_POOL_TIMEOUT", 20))
+    db_pool_recycle: int = max(1, _int_env("HEROCRAFT_DB_POOL_RECYCLE", 1800))
+    db_idle_tx_timeout_ms: int = max(0, _int_env("HEROCRAFT_DB_IDLE_TX_TIMEOUT_MS", 60_000))
+    db_statement_timeout_ms: int = max(0, _int_env("HEROCRAFT_DB_STATEMENT_TIMEOUT_MS", 30_000))
+    trusted_proxy_cidrs: tuple[str, ...] = _tuple_env(
+        "HEROCRAFT_TRUSTED_PROXY_CIDRS",
+        "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",
+    )
     token_ttl_seconds: int = int(os.getenv("HEROCRAFT_TOKEN_TTL_SECONDS", "604800"))
     admin_login: str = os.getenv("HEROCRAFT_ADMIN_LOGIN", "admin")
     admin_password: str = os.getenv("HEROCRAFT_ADMIN_PASSWORD", "")

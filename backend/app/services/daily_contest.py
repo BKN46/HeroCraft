@@ -171,7 +171,7 @@ async def ensure_daily_contest(db: Session, contest_date: date | None = None) ->
         contest = db.scalar(select(DailyContest).where(DailyContest.contest_date == target_date))
         if contest is not None:
             return contest
-        release_connection(db)
+        release_connection(db, commit=False)
         try:
             timed = await generate_daily_contest_theme(target_date.isoformat())
         except RuntimeError as exc:
@@ -203,14 +203,14 @@ async def ensure_daily_contest(db: Session, contest_date: date | None = None) ->
         return contest
 
 
-def daily_contest_response(db: Session, contest: DailyContest, user: User) -> dict[str, Any]:
-    submitted = user_submission_count(db, contest.id, user.id)
+def daily_contest_response(db: Session, contest: DailyContest, user_id: int) -> dict[str, Any]:
+    submitted = user_submission_count(db, contest.id, user_id)
     return {
         "contest": contest_payload(contest),
         "leaderboard": [leaderboard_entry_payload(item) for item in current_leaderboard(db, contest.id)],
         "my_remaining_submissions": max(0, DAILY_CONTEST_SUBMISSION_LIMIT - submitted),
         "my_submission_limit": DAILY_CONTEST_SUBMISSION_LIMIT,
-        "my_submissions": [submission_payload(item) for item in my_submissions(db, contest.id, user.id)],
+        "my_submissions": [submission_payload(item) for item in my_submissions(db, contest.id, user_id)],
     }
 
 
@@ -304,7 +304,7 @@ async def submit_daily_contest_object(db: Session, user: User, object_id: int) -
             db.expunge(contest)
             for item in leaderboard:
                 db.expunge(item)
-            release_connection(db)
+            release_connection(db, commit=False)
             try:
                 timed = await judge_daily_contest_submission(
                     contest_prompt,
@@ -373,13 +373,13 @@ async def submit_daily_contest_object(db: Session, user: User, object_id: int) -
                 logging.INFO,
                 "daily_contest.submitted",
                 contest_id=contest.id,
-                user_id=user.id,
+                user_id=user_id,
                 object_id=object_id,
                 eligible=judgment.eligible,
                 entered_leaderboard=entered,
                 final_rank=candidate_rank,
             )
-            payload = daily_contest_response(db, contest, user)
+            payload = daily_contest_response(db, contest, user_id)
             payload["submission"] = submission_payload(submission)
             return payload
     raise HTTPException(status_code=409, detail="日赛榜单刚刚变化，请重试提交")

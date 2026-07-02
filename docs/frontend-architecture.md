@@ -15,14 +15,15 @@ HeroCraft 前端使用 React + TypeScript + Vite。入口文件保持轻量，�
 - `frontend/src/shared/common.tsx`：跨 feature 使用的类型、常量、格式化函数、hooks、`LoadingState`、`EmptyState`。
 - `frontend/src/api.ts`：后端 API client。
 - `frontend/src/db.ts`：IndexedDB 缓存、收藏、导出等本地存储。
+- 对象库分类 tab 顺序、自定义对象顺序和同类项收纳组默认使用 `localStorage`；同步弹窗内的收纳信息按钮再通过 `objectPreferences` / `updateObjectPreferences` 与服务器交换。
 - `frontend/src/gameRules.ts`：可测试的纯业务规则，如对象筛选、阵容校验、日赛预筛。
 
 ## Feature 模块
 
 - `features/auth/AuthScreen.tsx`：登录与注册。
-- `features/craft/CraftPanel.tsx`：合成台、对象库工具栏、同步、销毁、详情侧栏承载。
-- `features/objects/ObjectLibrary.tsx`：`ObjectGrid`、`ObjectCard`、对象详情、分类编辑、合成来源树。
-- `features/plaza/PlazaPanel.tsx`：广场状态、展示对象选择、广场列表。
+- `features/craft/CraftPanel.tsx`：合成台、对象库工具栏、AI 自动分类入口、分类 tab 条、自定义排序、同类项收纳组、同步、销毁、详情侧栏承载。
+- `features/objects/ObjectLibrary.tsx`：`ObjectGrid`、`ObjectCard`、收纳组折叠卡、对象详情、分类编辑、合成来源树。
+- `features/plaza/PlazaPanel.tsx`：广场状态、展示对象选择、广场列表；管理员可在列表中撤下展示。
 - `features/account/AccountPanel.tsx`：账号资料、改密、显示偏好。
 - `features/loadouts/LoadoutPanel.tsx`：出战阵容保存与对象选择。
 - `features/battle/BattlePanel.tsx`：战斗发起、战斗日志、战斗快照和战利品提示。
@@ -31,7 +32,7 @@ HeroCraft 前端使用 React + TypeScript + Vite。入口文件保持轻量，�
 - `features/admin/AdminPanel.tsx`：管理员配方、玩家、日赛、指标和审计工具。
 - `features/social/SocialPanel.tsx`：好友搜索、申请、切磋。
 - `features/messages/MessagesPanel.tsx`：消息中心和战斗详情打开。
-- `features/redeem/RedeemPanel.tsx`：兑换码、钱包兑换、管理员兑换码批次。
+- `features/redeem/RedeemPanel.tsx`：兑换码、钱包兑换、广场合成次数购买、管理员兑换码批次。
 
 ## 样式入口
 

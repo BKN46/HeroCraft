@@ -104,8 +104,9 @@ VITE_API_BASE_URL=/api npm run build
 当前线上约定：
 
 - `http://toogle.club:36024`：生产前端，Nginx 托管 `frontend/dist`。
+- `http://herocraft.toogle.club`：CDN 入口，回源到本机 `36024`。
 - `http://toogle.club:36034`：前端测试服务，Vite dev，源码热更新。
-- `http://toogle.club:36025`：正式后端 API 与健康检查。
+- `http://toogle.club:36025`：正式后端 API 与健康检查，浏览器端统一经当前来源 `/api` 访问。
 
 生产前端发布：
 
@@ -122,10 +123,10 @@ curl -I http://127.0.0.1:36024/
 
 ```bash
 cd /ssd/herocraft/frontend
-VITE_API_BASE_URL=http://toogle.club:36025/api npm run dev -- --host 0.0.0.0 --port 36034 --strictPort
+npm run dev -- --host 0.0.0.0 --port 36034 --strictPort
 ```
 
-正式后端重启前先确认是否有迁移；有迁移先备份/升级，再重启服务。当前 screen 检查命令：
+正式后端重启前先确认是否有迁移；有迁移先备份/升级，再重启服务。后端代码、配置或迁移修改并通过对应测试后，除非属于高危变更（例如破坏性迁移、批量数据修复、凭据/网络入口调整、不可逆资产写入），默认重启正式后端服务并做健康检查；高危时先暂停并向用户确认。当前 screen 检查命令：
 
 ```bash
 screen -ls
@@ -142,6 +143,7 @@ curl -i http://127.0.0.1:36024/api/plaza/status
 
 - 代码已实现用户最新请求，不是旧上下文里的残留目标。
 - 已运行与风险匹配的测试，并记录未能运行的测试。
+- 后端代码、配置或迁移已修改且测试通过时，除高危变更外，已重启正式后端服务并验证健康检查。
 - 涉及线上服务时，已验证端口、健康检查和静态资源。
 - 涉及行为/接口/部署/架构时，已更新对应文档。
 - 没有覆盖用户已有改动，没有使用破坏性 git/数据库操作。

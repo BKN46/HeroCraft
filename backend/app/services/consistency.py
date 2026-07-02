@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from ..models import DailyContestSubmission, GameObject, PlayerBitmap, PlayerDiscovery, Recipe, User
 from .bitmap import MAX_OBJECT_ID, discovered_ids_from_bitmap
-from .craft import RecipeCacheValue, load_recipe_cache, normalize_pair, recipe_cache, recipe_cache_key
+from .craft import RecipeCacheValue, load_recipe_cache, normalize_pair, recipe_cache_key, recipe_cache_snapshot
 
 
 @dataclass
@@ -78,10 +78,12 @@ def check_recipe_cache_consistency(db: Session) -> ConsistencyReport:
         )
         for recipe in recipes
     }
-    stale_pairs = [pair for pair in recipe_cache if pair not in database_pairs]
-    missing_cache_pairs = [pair for pair in database_pairs if pair not in recipe_cache]
+    cache_snapshot = recipe_cache_snapshot()
+    stale_pairs = [pair for pair in cache_snapshot if pair not in database_pairs]
+    missing_cache_pairs = [pair for pair in database_pairs if pair not in cache_snapshot]
     if stale_pairs or missing_cache_pairs:
         load_recipe_cache(db)
+        cache_snapshot = recipe_cache_snapshot()
         if stale_pairs:
             report.add_warning(f"recipe cache had stale pairs and was reloaded from database: {stale_pairs[:20]}")
         if missing_cache_pairs:
@@ -102,7 +104,7 @@ def check_recipe_cache_consistency(db: Session) -> ConsistencyReport:
             report.add_error(f"recipe {recipe.id} is failed but has a result object")
         if not recipe.failed and recipe.result_object_id is None:
             report.add_error(f"recipe {recipe.id} is successful but has no result object")
-        cached = recipe_cache.get(pair)
+        cached = cache_snapshot.get(pair)
         if cached is not None:
             expected = RecipeCacheValue(
                 failed=recipe.failed,
@@ -111,8 +113,8 @@ def check_recipe_cache_consistency(db: Session) -> ConsistencyReport:
             )
             if cached != expected:
                 report.add_error(f"recipe cache mismatch for pair {pair}")
-    report.stats["cache_entries"] = len(recipe_cache)
-    for pair in recipe_cache:
+    report.stats["cache_entries"] = len(cache_snapshot)
+    for pair in cache_snapshot:
         if pair not in seen_pairs:
             report.add_error(f"cache contains pair missing from database recipes: {pair}")
     return report

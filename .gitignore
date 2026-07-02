@@ -16,6 +16,7 @@ venv/
 data/
 backend/data/
 backend/.venv/
+tools/output/
 
 # Frontend dependencies and builds
 frontend/node_modules/
