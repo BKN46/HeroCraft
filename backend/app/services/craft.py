@@ -21,6 +21,7 @@ from .metrics import increment, observe
 from .object_bans import ensure_object_not_banned
 from .object_catalog import ObjectCatalogFull, create_game_object
 from .economy import settle_stamina, spend_stamina_for_successful_craft
+from .easter_eggs import EASTER_EGG_SOURCE, EASTER_EGG_UNOPENED_REASON
 from .player_objects import ensure_can_add_discovery, grant_discovery
 from .plaza import (
     PLAZA_WRITE_RATE_LIMIT_PER_MINUTE,
@@ -134,6 +135,8 @@ def _llm_object_snapshot(obj: GameObject) -> GameObject:
 def _object_from_llm(db: Session, user: User, result: LLMObjectResult) -> tuple[GameObject, bool]:
     existing = db.scalar(select(GameObject).where(GameObject.name == result.name, GameObject.type == result.type))
     if existing:
+        if existing.source == EASTER_EGG_SOURCE:
+            raise HTTPException(status_code=400, detail=EASTER_EGG_UNOPENED_REASON)
         ensure_object_not_banned(existing, "作为合成结果")
         return existing, False
     try:
@@ -147,6 +150,7 @@ def _object_from_llm(db: Session, user: User, result: LLMObjectResult) -> tuple[
             background=result.background,
             specialty=result.specialty,
             weakness=result.weakness,
+            source="llm",
             first_discoverer_id=user.id,
             first_discoverer_nickname=user.nickname,
         )
@@ -257,6 +261,10 @@ def _plaza_remaining_for_response(db: Session, user_id: int, record: PlazaCraftU
     return plaza_remaining_today(db, user_id) if record is not None else None
 
 
+def _has_easter_egg_ingredient(a: GameObject, b: GameObject) -> bool:
+    return a.source == EASTER_EGG_SOURCE or b.source == EASTER_EGG_SOURCE
+
+
 def _get_ingredients(
     db: Session,
     user: User,
@@ -333,6 +341,61 @@ async def craft_objects(
             "first_discovery": False,
             "plaza_craft_remaining_today": _plaza_remaining_for_response(db, user.id, plaza_use),
         }
+
+    if _has_easter_egg_ingredient(a, b):
+        lock = await _get_lock(key)
+        async with lock:
+            cached = get_recipe_cache_value(key)
+            if cached:
+                increment("craft.cache_hits")
+                obj, new_discovery, failure_reason = _response_from_cache(db, user, cached)
+                success = obj is not None
+                if success:
+                    _inherit_shared_categories(db, user.id, obj.id, shared_category_ids)
+                    spend_stamina_for_successful_craft(user)
+                _finish_plaza_use(db, plaza_use, "success" if success else "failed", obj.id if obj else None)
+                if success or plaza_use is not None:
+                    db.commit()
+                return {
+                    "success": success,
+                    "operation": operation,
+                    "result": obj,
+                    "failure_reason": failure_reason,
+                    "cached": True,
+                    "new_discovery": new_discovery,
+                    "first_discovery": False,
+                    "plaza_craft_remaining_today": _plaza_remaining_for_response(db, user.id, plaza_use),
+                }
+            recipe = Recipe(
+                operation=operation,
+                ingredient_a_id=key[1],
+                ingredient_b_id=key[2],
+                failed=True,
+                failure_reason=EASTER_EGG_UNOPENED_REASON,
+            )
+            db.add(recipe)
+            db.flush()
+            _finish_plaza_use(db, plaza_use, "failed")
+            db.commit()
+            set_recipe_cache_value(key, RecipeCacheValue(True, None, EASTER_EGG_UNOPENED_REASON))
+            increment("craft.failures")
+            log_event(
+                logging.INFO,
+                "craft.easter_egg_unopened",
+                operation=operation,
+                pair=key[1:],
+                failure_reason=EASTER_EGG_UNOPENED_REASON,
+            )
+            return {
+                "success": False,
+                "operation": operation,
+                "result": None,
+                "failure_reason": EASTER_EGG_UNOPENED_REASON,
+                "cached": False,
+                "new_discovery": False,
+                "first_discovery": False,
+                "plaza_craft_remaining_today": _plaza_remaining_for_response(db, user.id, plaza_use),
+            }
 
     ensure_can_add_discovery(db, user)
     llm_a = _llm_object_snapshot(a)
@@ -474,6 +537,42 @@ async def craft_objects(
                 "operation": operation,
                 "result": None,
                 "failure_reason": failure_reason,
+                "cached": False,
+                "new_discovery": False,
+                "first_discovery": False,
+                "plaza_craft_remaining_today": _plaza_remaining_for_response(db, user.id, plaza_use),
+            }
+        if existing_result is not None and existing_result.source == EASTER_EGG_SOURCE:
+            increment("craft.failures")
+            log_event(
+                logging.INFO,
+                "craft.easter_egg_result_blocked",
+                operation=operation,
+                pair=key[1:],
+                result_object_id=existing_result.id,
+                latency_ms=timed.latency_ms,
+                failure_reason=EASTER_EGG_UNOPENED_REASON,
+            )
+            recipe = Recipe(
+                operation=operation,
+                ingredient_a_id=key[1],
+                ingredient_b_id=key[2],
+                failed=True,
+                failure_reason=EASTER_EGG_UNOPENED_REASON,
+                llm_raw_response=timed.raw,
+                llm_latency_ms=timed.latency_ms,
+            )
+            db.add(recipe)
+            db.flush()
+            plaza_use = _reload_plaza_use(db, plaza_use)
+            _finish_plaza_use(db, plaza_use, "failed")
+            db.commit()
+            set_recipe_cache_value(key, RecipeCacheValue(True, None, EASTER_EGG_UNOPENED_REASON))
+            return {
+                "success": False,
+                "operation": operation,
+                "result": None,
+                "failure_reason": EASTER_EGG_UNOPENED_REASON,
                 "cached": False,
                 "new_discovery": False,
                 "first_discovery": False,

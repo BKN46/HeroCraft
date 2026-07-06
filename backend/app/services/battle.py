@@ -5,16 +5,18 @@ import json
 import logging
 import random
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from ..config import settings
 from ..db import release_connection
-from ..models import AdminAudit, Battle, GameObject, Loadout, Message, User
+from ..models import AdminAudit, Battle, GameObject, Loadout, Message, User, utcnow
 from ..schemas import BattleMode
+from .auto_balance import active_balance_adjustments_for_member
 from .bitmap import bitmap_difference_ids, ensure_bitmap, has_object
 from .equipment_enrichment import (
     apply_equipment_enrichment_result,
@@ -23,6 +25,7 @@ from .equipment_enrichment import (
 )
 from .llm import LLMBattleResult, LLMEquipmentEnrichmentResult, generate_equipment_enrichment, judge_battle
 from .metrics import increment
+from .mythic_scale import find_mythic_scale_text
 from .object_bans import ensure_object_not_banned
 from .player_objects import grant_discovery
 from .runtime_logging import log_event, log_exception_event
@@ -34,6 +37,7 @@ BATTLE_BACKGROUND_CORRECTION_ACTION = "battle_background_correction"
 TROPHY_NOT_APPLICABLE = "not_applicable"
 TROPHY_GRANTED = "granted"
 TROPHY_NO_CANDIDATE = "no_candidate"
+NO_RANKED_OPPONENT_DETAIL = "暂时没有可对战的对象了，请稍后再看"
 ELO_FIELDS: dict[tuple[str, str], str] = {
     ("solo", "现实"): "solo_reality_elo",
     ("solo", "历史"): "solo_history_elo",
@@ -311,6 +315,11 @@ def elo_delta(winner_elo: int, loser_elo: int, k: int = 32) -> int:
     return max(1, round(k * (1 - expected)))
 
 
+def elo_score_delta(player_elo: int, opponent_elo: int, score: float, k: int = 32) -> int:
+    expected = 1 / (1 + 10 ** ((opponent_elo - player_elo) / 400))
+    return round(k * (score - expected))
+
+
 def get_ranked_elo(user: User, mode: BattleMode | str, background_pool: str | None) -> int | None:
     field = ELO_FIELDS.get((str(mode), str(background_pool)))
     return int(getattr(user, field)) if field else None
@@ -359,11 +368,16 @@ def loadout_to_snapshot(db: Session, loadout: Loadout, battle_pool: str | None =
         for item in equipment:
             if item is not None:
                 ensure_object_not_banned(item, "出战")
+        equipment_ids = [int(item.id) for item in equipment if item is not None]
+        member_snapshot = {
+            "character": object_snapshot(character),
+            "equipment": [equipment_snapshot(item, character, battle_pool) for item in equipment if item],
+        }
+        balance_adjustments = active_balance_adjustments_for_member(db, int(character.id), equipment_ids)
+        if balance_adjustments:
+            member_snapshot["balance_adjustments"] = balance_adjustments
         members.append(
-            {
-                "character": object_snapshot(character),
-                "equipment": [equipment_snapshot(item, character, battle_pool) for item in equipment if item],
-            }
+            member_snapshot
         )
     return {"mode": loadout.mode, "battle_pool": battle_pool, "members": members}
 
@@ -385,6 +399,16 @@ def infer_creature_background(obj: GameObject) -> str | None:
     if obj.type != "creature":
         return None
     text = _object_text(obj)
+    if find_mythic_scale_text(
+        {
+            "name": obj.name,
+            "description": obj.description,
+            "character_summary": obj.character_summary,
+            "specialty": obj.specialty,
+            "weakness": obj.weakness,
+        }
+    ):
+        return "神话"
     if any(keyword in text for keyword in MYTHIC_CREATURE_KEYWORDS):
         return "神话"
     if any(keyword in text for keyword in FANTASY_CREATURE_KEYWORDS):
@@ -661,7 +685,47 @@ def validate_loadout_data(db: Session, user: User, mode: BattleMode, members: li
                 raise HTTPException(status_code=403, detail="阵容包含未发现的装备")
 
 
-def find_match(db: Session, user: User, mode: BattleMode, attacker_loadout: Loadout) -> tuple[User, Loadout]:
+def recent_ranked_opponent_ids(db: Session, user_id: int, mode: BattleMode | str, background_pool: str) -> set[int]:
+    cooldown = settings.ranked_rematch_cooldown_seconds
+    if cooldown <= 0:
+        return set()
+    cutoff = utcnow() - timedelta(seconds=cooldown)
+    rows = db.execute(
+        select(Battle.attacker_id, Battle.defender_id).where(
+            Battle.battle_type == "ranked",
+            Battle.mode == str(mode),
+            Battle.background_pool == background_pool,
+            Battle.created_at >= cutoff,
+            or_(Battle.attacker_id == user_id, Battle.defender_id == user_id),
+        )
+    ).all()
+    opponents: set[int] = set()
+    for attacker_id, defender_id in rows:
+        if attacker_id == user_id:
+            opponents.add(int(defender_id))
+        else:
+            opponents.add(int(attacker_id))
+    return opponents
+
+
+def ranked_pair_in_cooldown(
+    db: Session,
+    attacker_id: int,
+    defender_id: int,
+    mode: BattleMode | str,
+    background_pool: str,
+) -> bool:
+    return int(defender_id) in recent_ranked_opponent_ids(db, int(attacker_id), mode, background_pool)
+
+
+def find_match(
+    db: Session,
+    user: User,
+    mode: BattleMode,
+    attacker_loadout: Loadout,
+    *,
+    battle_type: str = "ranked",
+) -> tuple[User, Loadout]:
     own_pool = loadout_background_pool(db, attacker_loadout)
     own_elo = get_ranked_elo(user, mode, own_pool)
     all_candidates = db.execute(
@@ -676,12 +740,22 @@ def find_match(db: Session, user: User, mode: BattleMode, attacker_loadout: Load
     ]
     if not same_pool_candidates:
         raise HTTPException(status_code=404, detail=f"暂时没有{own_pool}池的防守阵容")
+    eligible_candidates = same_pool_candidates
+    if battle_type == "ranked":
+        recent_opponents = recent_ranked_opponent_ids(db, int(user.id), mode, own_pool)
+        eligible_candidates = [
+            (candidate, loadout)
+            for candidate, loadout in same_pool_candidates
+            if int(candidate.id) not in recent_opponents
+        ]
+        if not eligible_candidates:
+            raise HTTPException(status_code=404, detail=NO_RANKED_OPPONENT_DETAIL)
     if own_elo is None:
-        return random.choice(same_pool_candidates)
+        return random.choice(eligible_candidates)
     candidates = []
     tolerance = 100
     while tolerance <= 1000 and not candidates:
-        for candidate, loadout in same_pool_candidates:
+        for candidate, loadout in eligible_candidates:
             candidate_elo = get_ranked_elo(candidate, mode, own_pool)
             if candidate_elo is None:
                 continue
@@ -689,7 +763,7 @@ def find_match(db: Session, user: User, mode: BattleMode, attacker_loadout: Load
                 candidates.append((candidate, loadout))
         tolerance += 100
     return min(
-        candidates or same_pool_candidates,
+        candidates or eligible_candidates,
         key=lambda row: abs((get_ranked_elo(row[0], mode, own_pool) or 1000) - own_elo),
     )
 
@@ -717,7 +791,7 @@ def _load_battle_participants(
     attacker_pool = loadout_background_pool(db, attacker_loadout)
     if defender_id is None:
         for _attempt in range(10):
-            defender, defender_loadout = find_match(db, attacker, mode, attacker_loadout)
+            defender, defender_loadout = find_match(db, attacker, mode, attacker_loadout, battle_type=battle_type)
             if review_objects:
                 prepare_battle_objects(db, defender_loadout)
             defender_pool = loadout_background_pool(db, defender_loadout)
@@ -818,14 +892,17 @@ def _record_battle_result(
     environment = result.environment
     weather = result.weather
     attacker.battle_chances -= 1
-    winner = attacker if result.winner == "attacker" else defender
+    winner = attacker if result.winner == "attacker" else defender if result.winner == "defender" else None
     ranked_elo_enabled = battle_type == "ranked" and get_ranked_elo(attacker, mode, attacker_pool) is not None
     attacker_elo_before = get_ranked_elo(attacker, mode, attacker_pool) if ranked_elo_enabled else None
     defender_elo_before = get_ranked_elo(defender, mode, attacker_pool) if ranked_elo_enabled else None
     attacker_elo_after = attacker_elo_before
     defender_elo_after = defender_elo_before
     if ranked_elo_enabled and attacker_elo_before is not None and defender_elo_before is not None:
-        if winner.id == attacker.id:
+        if result.winner == "draw":
+            attacker_elo_after += elo_score_delta(attacker_elo_before, defender_elo_before, 0.5)
+            defender_elo_after += elo_score_delta(defender_elo_before, attacker_elo_before, 0.5)
+        elif winner is not None and winner.id == attacker.id:
             delta = elo_delta(attacker_elo_before, defender_elo_before)
             attacker_elo_after += delta
             defender_elo_after -= delta
@@ -836,7 +913,7 @@ def _record_battle_result(
         set_ranked_elo(attacker, mode, attacker_pool, attacker_elo_after)
         set_ranked_elo(defender, mode, attacker_pool, defender_elo_after)
 
-    trophy_status, trophy_object = grant_ranked_trophy(db, attacker, defender, battle_type, winner.id == attacker.id)
+    trophy_status, trophy_object = grant_ranked_trophy(db, attacker, defender, battle_type, winner is not None and winner.id == attacker.id)
     trophy_snapshot = json.dumps(object_snapshot(trophy_object), ensure_ascii=False) if trophy_object else None
     battle = Battle(
         attacker_id=attacker.id,
@@ -848,7 +925,7 @@ def _record_battle_result(
         defender_snapshot=json.dumps(defender_snapshot, ensure_ascii=False),
         environment=environment,
         weather=weather,
-        winner_user_id=winner.id,
+        winner_user_id=winner.id if winner is not None else None,
         summary=result.battle_summary,
         attacker_elo_before=attacker_elo_before,
         attacker_elo_after=attacker_elo_after,
@@ -886,7 +963,8 @@ def _record_battle_result(
     increment(f"battle.type.{battle_type}")
     for recipient in (attacker, defender):
         trophy_line = trophy_message_line(trophy_status, trophy_object, recipient, attacker)
-        body = f"{attacker.nickname} 对阵 {defender.nickname}，胜者：{winner.nickname}"
+        result_line = "结果：平局" if winner is None else f"胜者：{winner.nickname}"
+        body = f"{attacker.nickname} 对阵 {defender.nickname}，{result_line}"
         if trophy_line:
             body = f"{body}\n{trophy_line}"
         db.add(
@@ -905,7 +983,7 @@ def _record_battle_result(
         defender_id=defender.id,
         mode=mode,
         battle_type=battle_type,
-        winner_user_id=winner.id,
+        winner_user_id=winner.id if winner is not None else None,
         winner_side=result.winner,
         latency_ms=timed.latency_ms,
     )
@@ -920,87 +998,100 @@ async def run_battle_transaction(
     defender: User | None = None,
 ) -> Battle:
     attacker_id = attacker.id
-    selected_defender_id = defender.id if defender is not None else None
+    fixed_defender_id = defender.id if defender is not None else None
+    rematch_retries = 0
     try:
-        if selected_defender_id is None:
-            _attacker, selected_defender, _attacker_loadout, _defender_loadout, _pool = _load_battle_participants(
-                db,
-                attacker_id,
-                mode,
-                battle_type,
-                None,
-            )
-            selected_defender_id = selected_defender.id
-        release_connection(db, commit=True)
+        while True:
+            selected_defender_id = fixed_defender_id
+            if selected_defender_id is None:
+                _attacker, selected_defender, _attacker_loadout, _defender_loadout, _pool = _load_battle_participants(
+                    db,
+                    attacker_id,
+                    mode,
+                    battle_type,
+                    None,
+                )
+                selected_defender_id = selected_defender.id
+            release_connection(db, commit=True)
 
-        async with _locked_battle_users([attacker_id, selected_defender_id]):
-            (
-                prepared_attacker,
-                prepared_defender,
-                prepared_attacker_loadout,
-                prepared_defender_loadout,
-                prepared_pool,
-            ) = _load_battle_participants(db, attacker_id, mode, battle_type, selected_defender_id)
-            await _enrich_battle_equipment_preflight(db, prepared_attacker_loadout, prepared_defender_loadout)
-            release_connection(db, commit=True)
-            (
-                prepared_attacker,
-                prepared_defender,
-                attacker_pool,
-                attacker_snapshot,
-                defender_snapshot,
-            ) = _prepare_battle_judgment(db, attacker_id, mode, battle_type, selected_defender_id)
-            if attacker_pool != prepared_pool:
-                raise HTTPException(status_code=409, detail="阵容背景池已变化，请重试战斗")
-            log_event(
-                logging.INFO,
-                "battle.judgment_started",
-                attacker_id=prepared_attacker.id,
-                defender_id=prepared_defender.id,
-                mode=mode,
-                battle_type=battle_type,
-                background_pool=attacker_pool,
-            )
-            release_connection(db, commit=True)
-            try:
-                timed = await judge_battle(attacker_snapshot, defender_snapshot)
-            except RuntimeError as exc:
-                increment("battle.failures")
-                log_exception_event(
-                    "battle.judgment_failed",
-                    exc,
-                    attacker_id=attacker_id,
-                    defender_id=selected_defender_id,
+            async with _locked_battle_users([attacker_id, selected_defender_id]):
+                (
+                    prepared_attacker,
+                    prepared_defender,
+                    prepared_attacker_loadout,
+                    prepared_defender_loadout,
+                    prepared_pool,
+                ) = _load_battle_participants(db, attacker_id, mode, battle_type, selected_defender_id)
+                if (
+                    fixed_defender_id is None
+                    and battle_type == "ranked"
+                    and ranked_pair_in_cooldown(db, attacker_id, selected_defender_id, mode, prepared_pool)
+                ):
+                    rematch_retries += 1
+                    release_connection(db, commit=True)
+                    if rematch_retries >= 10:
+                        raise HTTPException(status_code=404, detail=NO_RANKED_OPPONENT_DETAIL)
+                    continue
+                await _enrich_battle_equipment_preflight(db, prepared_attacker_loadout, prepared_defender_loadout)
+                release_connection(db, commit=True)
+                (
+                    prepared_attacker,
+                    prepared_defender,
+                    attacker_pool,
+                    attacker_snapshot,
+                    defender_snapshot,
+                ) = _prepare_battle_judgment(db, attacker_id, mode, battle_type, selected_defender_id)
+                if attacker_pool != prepared_pool:
+                    raise HTTPException(status_code=409, detail="阵容背景池已变化，请重试战斗")
+                log_event(
+                    logging.INFO,
+                    "battle.judgment_started",
+                    attacker_id=prepared_attacker.id,
+                    defender_id=prepared_defender.id,
                     mode=mode,
                     battle_type=battle_type,
                     background_pool=attacker_pool,
                 )
-                raise HTTPException(status_code=502, detail="战斗判定暂时失败，请稍后重试") from exc
+                release_connection(db, commit=True)
+                try:
+                    timed = await judge_battle(attacker_snapshot, defender_snapshot)
+                except RuntimeError as exc:
+                    increment("battle.failures")
+                    log_exception_event(
+                        "battle.judgment_failed",
+                        exc,
+                        attacker_id=attacker_id,
+                        defender_id=selected_defender_id,
+                        mode=mode,
+                        battle_type=battle_type,
+                        background_pool=attacker_pool,
+                    )
+                    raise HTTPException(status_code=502, detail="战斗判定暂时失败，请稍后重试") from exc
 
-            attacker, defender, _attacker_loadout, _defender_loadout, current_pool = _load_battle_participants(
-                db,
-                attacker_id,
-                mode,
-                battle_type,
-                selected_defender_id,
-                review_objects=False,
-            )
-            if current_pool != attacker_pool:
-                raise HTTPException(status_code=409, detail="阵容背景池已变化，请重试战斗")
-            battle = _record_battle_result(
-                db,
-                attacker,
-                defender,
-                mode,
-                battle_type,
-                attacker_pool,
-                attacker_snapshot,
-                defender_snapshot,
-                timed,
-            )
-            db.commit()
-            db.refresh(battle)
-            return battle
+                attacker, defender, _attacker_loadout, _defender_loadout, current_pool = _load_battle_participants(
+                    db,
+                    attacker_id,
+                    mode,
+                    battle_type,
+                    selected_defender_id,
+                    review_objects=False,
+                )
+                if current_pool != attacker_pool:
+                    raise HTTPException(status_code=409, detail="阵容背景池已变化，请重试战斗")
+                battle = _record_battle_result(
+                    db,
+                    attacker,
+                    defender,
+                    mode,
+                    battle_type,
+                    attacker_pool,
+                    attacker_snapshot,
+                    defender_snapshot,
+                    timed,
+                )
+                db.commit()
+                db.refresh(battle)
+                return battle
     except Exception:
         db.rollback()
         raise

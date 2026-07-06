@@ -155,6 +155,26 @@ export async function cacheObjects(objects: GameObject[], options: CacheObjectsO
   }
 }
 
+export async function replaceCachedObjects(objects: GameObject[], options: CacheObjectsOptions = {}): Promise<void> {
+  const normalized = sortObjectsByEmoji(objects.map(normalizeGameObject));
+  const chunkSize = Math.max(1, Math.floor(options.chunkSize ?? DEFAULT_CACHE_CHUNK_SIZE));
+  const db = await openDb();
+  try {
+    const clearTx = db.transaction([OBJECT_STORE], "readwrite");
+    clearTx.objectStore(OBJECT_STORE).clear();
+    await waitForTransaction(clearTx);
+    for (let start = 0; start < normalized.length; start += chunkSize) {
+      const tx = db.transaction([OBJECT_STORE], "readwrite");
+      const store = tx.objectStore(OBJECT_STORE);
+      normalized.slice(start, start + chunkSize).forEach((object) => store.put(object));
+      await waitForTransaction(tx);
+      if (start + chunkSize < normalized.length) await yieldToEventLoop();
+    }
+  } finally {
+    db.close();
+  }
+}
+
 export async function listCachedObjects(): Promise<GameObject[]> {
   const db = await openDb();
   const result = await new Promise<GameObject[]>((resolve, reject) => {

@@ -49,21 +49,28 @@ export function AppContent() {
   const isNarrowViewport = useMediaQuery("(max-width: 860px)");
   const staminaRefreshAtRef = useRef<number | null>(null);
   const nextStaminaAt = user?.stamina_next_recovery_at ? new Date(user.stamina_next_recovery_at).getTime() : null;
+  const nextStaminaReserveAt = user?.stamina_reserve_next_recovery_at ? new Date(user.stamina_reserve_next_recovery_at).getTime() : null;
+  const nextStaminaRefreshAt =
+    user && user.stamina < user.stamina_max
+      ? nextStaminaAt
+      : user && user.stamina_reserve < user.stamina_reserve_max
+        ? nextStaminaReserveAt
+        : null;
 
   useEffect(() => {
     if (!user) setActiveTab("craft");
   }, [user]);
 
   useEffect(() => {
-    if (!user || user.stamina >= user.stamina_max || !nextStaminaAt || nextStaminaAt > now) return;
-    if (staminaRefreshAtRef.current === nextStaminaAt) return;
-    staminaRefreshAtRef.current = nextStaminaAt;
+    if (!user || !nextStaminaRefreshAt || nextStaminaRefreshAt > now) return;
+    if (staminaRefreshAtRef.current === nextStaminaRefreshAt) return;
+    staminaRefreshAtRef.current = nextStaminaRefreshAt;
     void refreshUser({ suppressRecoverableError: true }).finally(() => {
       window.setTimeout(() => {
-        if (staminaRefreshAtRef.current === nextStaminaAt) staminaRefreshAtRef.current = null;
+        if (staminaRefreshAtRef.current === nextStaminaRefreshAt) staminaRefreshAtRef.current = null;
       }, 1000);
     });
-  }, [nextStaminaAt, now, refreshUser, user]);
+  }, [nextStaminaRefreshAt, now, refreshUser, user]);
 
   async function handleLogout() {
     await logout();
@@ -141,28 +148,44 @@ export function AppContent() {
         currentUser={user}
       />
     );
-	  } else if (activeTab === "account") {
-	    sidePanel = (
-	      <AccountPanel
-	        user={user}
-	        mobileObjectCardScale={mobileObjectCardScale}
-	        desktopObjectCardScale={desktopObjectCardScale}
-	        onMobileObjectCardScaleChanged={setMobileObjectCardScale}
-	        onDesktopObjectCardScaleChanged={setDesktopObjectCardScale}
-	        onUserChanged={setCurrentUser}
-	        onToast={notify}
-	      />
+  } else if (activeTab === "account") {
+    sidePanel = (
+      <AccountPanel
+        user={user}
+        mobileObjectCardScale={mobileObjectCardScale}
+        desktopObjectCardScale={desktopObjectCardScale}
+        onMobileObjectCardScaleChanged={setMobileObjectCardScale}
+        onDesktopObjectCardScaleChanged={setDesktopObjectCardScale}
+        onUserChanged={setCurrentUser}
+        onObjectsReset={async (nextUser) => {
+          setCurrentUser(nextUser);
+          setPendingPlazaSlot(null);
+          await replaceObjects([]);
+          setObjectCategories([]);
+          await Promise.all([
+            loadObjects({ suppressRecoverableError: true }),
+            loadObjectCategories({ suppressRecoverableError: true }),
+            loadLoadouts({ suppressRecoverableError: true })
+          ]);
+        }}
+        onToast={notify}
+      />
     );
   } else if (activeTab === "admin" && user.is_admin) {
     sidePanel = <AdminPanel onToast={notify} />;
   }
 
+  const staminaReserveText = `储备 ${user.stamina_reserve}/${user.stamina_reserve_max}`;
   const staminaCountdown =
-    user.stamina >= user.stamina_max
-      ? "已满"
-      : nextStaminaAt
+    user.stamina < user.stamina_max
+      ? nextStaminaAt
         ? formatCompactCountdown((nextStaminaAt - now) / 1000)
-        : "--:--";
+        : "--:--"
+      : user.stamina_reserve < user.stamina_reserve_max
+        ? nextStaminaReserveAt
+          ? `${staminaReserveText} · ${formatCompactCountdown((nextStaminaReserveAt - now) / 1000)}`
+          : `${staminaReserveText} · --:--`
+        : "储备已满";
   const showMobileFeaturePage = isNarrowViewport && activeTab !== "craft" && sidePanel !== null && sidePanel !== undefined;
   const activeObjectCardScale = isNarrowViewport ? mobileObjectCardScale : desktopObjectCardScale;
 
@@ -180,7 +203,11 @@ export function AppContent() {
           <span className="chance-pill"><Gift size={16} /> {user.diamonds}</span>
           <span className="chance-pill stamina-pill">
             <FlaskConical size={16} />
-            <span>{user.stamina}/{user.stamina_max}</span>
+            <span className="stamina-values">
+              <span>{user.stamina}/{user.stamina_max}</span>
+              {user.stamina_reserve > 0 && <span className="stamina-reserve-desktop">+{user.stamina_reserve}</span>}
+              <span className="stamina-reserve-mobile">{user.stamina_reserve}/{user.stamina_reserve_max}</span>
+            </span>
             <small>{staminaCountdown}</small>
           </span>
           <span className="chance-pill"><Gamepad2 size={16} /> {user.battle_chances}</span>
@@ -229,7 +256,7 @@ export function AppContent() {
             onObjectCategoriesChanged={setObjectCategories}
             onObjectCategoriesRefresh={loadObjectCategories}
             onUserChanged={refreshUser}
-	            onLoadoutsRefresh={loadLoadouts}
+            onLoadoutsRefresh={loadLoadouts}
             onToast={notify}
             isNarrowViewport={isNarrowViewport}
             objectCardScale={activeObjectCardScale}
@@ -253,4 +280,3 @@ export function AppContent() {
     </div>
   );
 }
-

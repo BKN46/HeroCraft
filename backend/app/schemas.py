@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, field_validator
 
 ObjectType = Literal["element", "item", "equipment", "creature", "concept"]
 ObjectBackground = Literal["现实", "历史", "幻想", "神话"]
+ObjectSource = Literal["system", "llm", "easter_egg"]
 RankedBackground = Literal["现实", "历史", "幻想"]
 BattleMode = Literal["solo", "team"]
 BattleType = Literal["ranked", "casual", "friend"]
@@ -42,6 +43,9 @@ class UserPublic(BaseModel):
     stamina: int
     stamina_max: int
     stamina_next_recovery_at: datetime | None = None
+    stamina_reserve: int
+    stamina_reserve_max: int
+    stamina_reserve_next_recovery_at: datetime | None = None
     diamonds: int
     object_storage_count: int
     object_storage_limit: int
@@ -81,6 +85,7 @@ class GameObjectOut(BaseModel):
     background: ObjectBackground | None = None
     specialty: str | None = None
     weakness: str | None = None
+    source: ObjectSource = "llm"
     is_banned: bool = False
     ban_reason: str | None = None
     banned_at: datetime | None = None
@@ -365,8 +370,10 @@ class BattleOut(BaseModel):
     battle_type: BattleType
     background_pool: ObjectBackground | None = None
     attacker_id: int
+    attacker_nickname: str
     defender_id: int
-    winner_user_id: int
+    defender_nickname: str
+    winner_user_id: int | None
     environment: str
     weather: str
     summary: str
@@ -388,6 +395,7 @@ class LeaderboardEntry(BaseModel):
     nickname: str
     elo: int
     wins: int = 0
+    draws: int = 0
     losses: int = 0
 
 
@@ -613,6 +621,29 @@ class AdminRecipeListResponse(BaseModel):
     offset: int
 
 
+class AdminRecipeCreateRequest(BaseModel):
+    operation: CraftOperation = "add"
+    ingredient_a_id: int = Field(gt=0)
+    ingredient_b_id: int = Field(gt=0)
+    result_object_id: int | None = Field(default=None, gt=0)
+    failed: bool = False
+    failure_reason: str | None = Field(default=None, max_length=240)
+
+
+class AdminOverviewResponse(BaseModel):
+    registered_player_count: int
+    active_player_24h_count: int
+    object_count: int
+    recipe_count: int
+
+
+class AdminObjectListResponse(BaseModel):
+    items: list[GameObjectOut]
+    total: int
+    limit: int
+    offset: int
+
+
 class AdminObjectUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     emoji: str | None = Field(default=None, min_length=1, max_length=16)
@@ -628,7 +659,7 @@ class AdminObjectUpdateRequest(BaseModel):
 
 class AdminRecipeUpdateRequest(BaseModel):
     failed: bool | None = None
-    result_object_id: int | None = None
+    result_object_id: int | None = Field(default=None, gt=0)
     failure_reason: str | None = Field(default=None, max_length=240)
 
 
@@ -650,6 +681,9 @@ class AdminPlayerOut(BaseModel):
     stamina: int
     stamina_max: int
     stamina_next_recovery_at: datetime | None = None
+    stamina_reserve: int
+    stamina_reserve_max: int
+    stamina_reserve_next_recovery_at: datetime | None = None
     diamonds: int
     discovered_count: int
     battle_count: int
@@ -676,24 +710,49 @@ class AdminResetPasswordRequest(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
+class AdminPlayerBanRequest(BaseModel):
+    is_banned: bool
+    note: str | None = Field(default=None, max_length=240)
+
+
+class AdminPlayerNicknameRequest(BaseModel):
+    nickname: str = Field(min_length=2, max_length=40)
+
+
 class AdminPlayerActionResponse(BaseModel):
     player: AdminPlayerOut
 
 
+class AdminGrantObjectRequest(BaseModel):
+    object_id: int = Field(gt=0)
+    note: str | None = Field(default=None, max_length=240)
+
+
+class AdminGrantObjectResponse(BaseModel):
+    player: AdminPlayerOut
+    object: GameObjectOut
+    granted: bool
+
+
 class WalletExchangeRequest(BaseModel):
-    target: Literal["stamina", "battle_chance", "plaza_craft"]
+    target: Literal["stamina", "battle_chance", "plaza_craft", "object_storage"]
     amount: int = Field(ge=1, le=1000)
 
 
 class WalletExchangeResponse(BaseModel):
-    target: Literal["stamina", "battle_chance", "plaza_craft"]
+    target: Literal["stamina", "battle_chance", "plaza_craft", "object_storage"]
     amount: int
     cost_diamonds: int
     diamonds: int
     stamina: int
     stamina_max: int
     stamina_next_recovery_at: datetime | None = None
+    stamina_reserve: int
+    stamina_reserve_max: int
+    stamina_reserve_next_recovery_at: datetime | None = None
     battle_chances: int
+    object_storage_count: int
+    object_storage_limit: int
     plaza_craft_daily_limit: int
     plaza_craft_used_today: int
     plaza_craft_remaining_today: int

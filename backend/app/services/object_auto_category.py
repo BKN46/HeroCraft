@@ -17,7 +17,7 @@ from .llm import LLMObjectCategoryResult, generate_object_category_matches
 from .metrics import increment
 from .runtime_logging import log_event, log_exception_event
 
-AUTO_CATEGORY_COST_DIAMONDS = 1000
+AUTO_CATEGORY_COST_STEP_DIAMONDS = 1000
 AUTO_CATEGORY_BATCH_SIZE = 150
 
 _category_locks: dict[int, asyncio.Lock] = {}
@@ -37,6 +37,10 @@ async def _locked_auto_category(user_id: int) -> AsyncIterator[None]:
 
 def _chunked(items: list[tuple[int, str]], size: int) -> list[list[tuple[int, str]]]:
     return [items[index:index + size] for index in range(0, len(items), size)]
+
+
+def auto_category_cost(evaluated_count: int) -> int:
+    return max(1, max(0, evaluated_count) // 1000) * AUTO_CATEGORY_COST_STEP_DIAMONDS
 
 
 def _player_object_names(db: Session, user_id: int) -> list[tuple[int, str]]:
@@ -102,10 +106,11 @@ def _valid_matched_ids(db: Session, user_id: int, matched_ids: set[int]) -> set[
 async def auto_classify_objects(db: Session, user: User, category_name: str, requirement: str) -> dict:
     user_id = user.id
     async with _locked_auto_category(user_id):
-        if user.diamonds < AUTO_CATEGORY_COST_DIAMONDS:
-            raise HTTPException(status_code=400, detail="钻石不足")
         objects = _player_object_names(db, user_id)
         evaluated_count = len(objects)
+        cost_diamonds = auto_category_cost(evaluated_count)
+        if user.diamonds < cost_diamonds:
+            raise HTTPException(status_code=400, detail="钻石不足")
         try:
             release_connection(db, commit=False)
             matched_ids = await _classify_object_names(category_name, requirement, objects)
@@ -123,7 +128,7 @@ async def auto_classify_objects(db: Session, user: User, category_name: str, req
         user = db.get(User, user_id)
         if user is None:
             raise HTTPException(status_code=401, detail="登录状态已失效")
-        if user.diamonds < AUTO_CATEGORY_COST_DIAMONDS:
+        if user.diamonds < cost_diamonds:
             raise HTTPException(status_code=400, detail="钻石不足")
 
         valid_matched_ids = _valid_matched_ids(db, user_id, matched_ids)
@@ -143,7 +148,7 @@ async def auto_classify_objects(db: Session, user: User, category_name: str, req
             db.add(ObjectCategoryAssignment(user_id=user_id, object_id=object_id, category_id=category.id))
             assigned_count += 1
 
-        user.diamonds -= AUTO_CATEGORY_COST_DIAMONDS
+        user.diamonds -= cost_diamonds
         db.add(
             AdminAudit(
                 admin_user_id=None,
@@ -153,7 +158,7 @@ async def auto_classify_objects(db: Session, user: User, category_name: str, req
                     {
                         "category_name": category_name,
                         "requirement": requirement,
-                        "cost_diamonds": AUTO_CATEGORY_COST_DIAMONDS,
+                        "cost_diamonds": cost_diamonds,
                         "evaluated_count": evaluated_count,
                         "matched_count": len(valid_matched_ids),
                         "assigned_count": assigned_count,
@@ -178,7 +183,7 @@ async def auto_classify_objects(db: Session, user: User, category_name: str, req
         increment("object_category.auto.successes")
         return {
             "category": category,
-            "cost_diamonds": AUTO_CATEGORY_COST_DIAMONDS,
+            "cost_diamonds": cost_diamonds,
             "diamonds": user.diamonds,
             "evaluated_count": evaluated_count,
             "matched_count": len(valid_matched_ids),

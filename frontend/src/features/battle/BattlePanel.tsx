@@ -1,8 +1,23 @@
 import { ChevronRight, RefreshCcw, Swords } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api";
-import { EmptyState, LoadingState, errorText } from "../../shared/common";
+import { EmptyState, LoadingState, errorText, formatUtc8DateTime } from "../../shared/common";
 import type { Battle, BattleMode, BattleSnapshot, User } from "../../types";
+
+export function battleResultLabel(battle: Pick<Battle, "winner_user_id">, viewerId?: number, compact = false) {
+  if (battle.winner_user_id == null) return compact ? "平" : "平局";
+  if (viewerId == null) return compact ? "胜负" : "已决胜负";
+  return battle.winner_user_id === viewerId ? (compact ? "胜" : "胜利") : (compact ? "负" : "落败");
+}
+
+export function battleOpponentNickname(
+  battle: Pick<Battle, "attacker_id" | "attacker_nickname" | "defender_id" | "defender_nickname">,
+  viewerId?: number
+) {
+  if (viewerId === battle.attacker_id) return battle.defender_nickname || `玩家#${battle.defender_id}`;
+  if (viewerId === battle.defender_id) return battle.attacker_nickname || `玩家#${battle.attacker_id}`;
+  return battle.defender_nickname || battle.attacker_nickname || "未知对手";
+}
 
 export function BattleSnapshotView({ title, snapshot }: { title: string; snapshot?: BattleSnapshot | null }) {
   if (!snapshot) return null;
@@ -138,7 +153,10 @@ export function BattlePanel({
       </button>
       {battle && (
         <article className="battle-result">
-          <h3>{battle.winner_user_id === currentUser.id ? "胜利" : "落败"}</h3>
+          <h3>{battleResultLabel(battle, currentUser.id)}</h3>
+          <p className="battle-result-meta">
+            对手昵称：{battleOpponentNickname(battle, currentUser.id)} · 挑战时间：{formatUtc8DateTime(battle.created_at)} UTC+8
+          </p>
           <p>{battle.environment} · {battle.weather} · {battle.background_pool ? `${battle.background_pool}池` : "旧战斗"}</p>
           <p>{battle.summary}</p>
           {battle.llm_latency_ms != null && <p className="muted">判定耗时 {battle.llm_latency_ms}ms</p>}
@@ -177,7 +195,10 @@ export function BattlePanel({
               <span className="battle-history-main">
                 <span>
                   #{item.id} {item.mode} · {item.background_pool ? `${item.background_pool}池` : "旧战斗"} ·{" "}
-                  {item.winner_user_id === currentUser.id ? "胜" : "负"}
+                  {battleResultLabel(item, currentUser.id, true)}
+                </span>
+                <span className="battle-history-meta">
+                  对手昵称：{battleOpponentNickname(item, currentUser.id)} · 挑战时间：{formatUtc8DateTime(item.created_at)} UTC+8
                 </span>
                 <BattleTrophySummary battle={item} viewerId={currentUser.id} />
               </span>
@@ -233,4 +254,3 @@ export function BattleTrophyNotice({ battle, viewerId }: { battle: Battle; viewe
   }
   return null;
 }
-

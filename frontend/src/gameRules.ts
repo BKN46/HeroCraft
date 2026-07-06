@@ -371,6 +371,10 @@ export function filterObjects(
   });
 }
 
+export function autoCategoryCost(evaluatedCount: number): number {
+  return Math.max(1, Math.floor(Math.max(0, evaluatedCount) / 1000)) * 1000;
+}
+
 export function inferDailyContestPrefilter(themeText: string): DailyContestPrefilter {
   const text = themeText.replace(/\s+/g, "");
   const result: DailyContestPrefilter = { ...DEFAULT_DAILY_CONTEST_PREFILTER };

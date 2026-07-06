@@ -39,6 +39,16 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _float_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
 def _tuple_env(name: str, default: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in os.getenv(name, default).split(",") if item.strip())
 
@@ -100,6 +110,52 @@ class Settings:
     consistency_check_interval_seconds: int = max(
         1,
         _int_env("HEROCRAFT_CONSISTENCY_CHECK_INTERVAL_SECONDS", 1800),
+    )
+    ranked_rematch_cooldown_seconds: int = max(
+        0,
+        _int_env("HEROCRAFT_RANKED_REMATCH_COOLDOWN_SECONDS", 1800),
+    )
+    auto_balance_enabled: bool = _bool_env("HEROCRAFT_AUTO_BALANCE_ENABLED", True)
+    auto_balance_interval_seconds: int = max(
+        1,
+        _int_env("HEROCRAFT_AUTO_BALANCE_INTERVAL_SECONDS", 21600),
+    )
+    auto_balance_window_seconds: int = max(
+        1,
+        _int_env("HEROCRAFT_AUTO_BALANCE_WINDOW_SECONDS", 21600),
+    )
+    auto_balance_min_appearances: int = max(
+        1,
+        _int_env("HEROCRAFT_AUTO_BALANCE_MIN_APPEARANCES", 8),
+    )
+    auto_balance_min_distinct_opponents: int = max(
+        1,
+        _int_env("HEROCRAFT_AUTO_BALANCE_MIN_DISTINCT_OPPONENTS", 4),
+    )
+    auto_balance_win_rate_threshold: float = _float_env("HEROCRAFT_AUTO_BALANCE_WIN_RATE_THRESHOLD", 0.75)
+    auto_balance_max_candidates: int = max(
+        1,
+        _int_env("HEROCRAFT_AUTO_BALANCE_MAX_CANDIDATES", 30),
+    )
+    auto_balance_max_adjustments: int = max(
+        1,
+        _int_env("HEROCRAFT_AUTO_BALANCE_MAX_ADJUSTMENTS", 10),
+    )
+    auto_balance_note_ttl_seconds: int = max(
+        1,
+        _int_env("HEROCRAFT_AUTO_BALANCE_NOTE_TTL_SECONDS", 259200),
+    )
+    auto_balance_escalation_flags: int = max(
+        1,
+        _int_env("HEROCRAFT_AUTO_BALANCE_ESCALATION_FLAGS", 3),
+    )
+    auto_balance_object_cooldown_seconds: int = max(
+        1,
+        _int_env("HEROCRAFT_AUTO_BALANCE_OBJECT_COOLDOWN_SECONDS", 604800),
+    )
+    easter_egg_objects_path: str = os.getenv(
+        "HEROCRAFT_EASTER_EGG_OBJECTS_PATH",
+        str(ROOT_DIR / "backend" / "app" / "data" / "easter_egg_objects.json"),
     )
 
 

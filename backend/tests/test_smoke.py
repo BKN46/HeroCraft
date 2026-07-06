@@ -8,7 +8,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -26,15 +26,16 @@ from sqlalchemy import func, inspect, select  # noqa: E402
 
 from backend.app.db import Base, SessionLocal, engine  # noqa: E402
 from backend.app.main import app  # noqa: E402
-from backend.app.models import AdminAudit, Battle, DailyContest, DailyContestSubmission, GameObject, Loadout, ObjectCategoryAssignment, PlayerDiscovery, PlazaCraftPurchase, PlazaCraftUse, PlazaDisplay, Recipe, Season, User  # noqa: E402
+from backend.app.models import AdminAudit, Battle, DailyContest, DailyContestSubmission, GameObject, LeaderboardCache, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerBitmap, PlayerDiscovery, PlayerObjectPreference, PlazaCraftPurchase, PlazaCraftUse, PlazaDisplay, Recipe, Season, User  # noqa: E402
 from backend.app.services import battle as battle_service, craft as craft_service, equipment_enrichment as equipment_enrichment_service, object_catalog, player_objects  # noqa: E402
 from backend.app.services import daily_contest as daily_contest_service  # noqa: E402
 from backend.app.routers import plaza as plaza_router  # noqa: E402
 from backend.app.services.bitmap import has_object, set_object  # noqa: E402
 from backend.app.services.consistency import combined_consistency_report  # noqa: E402
-from backend.app.services.craft import load_recipe_cache  # noqa: E402
+from backend.app.services.craft import load_recipe_cache, recipe_cache_key, recipe_cache_snapshot  # noqa: E402
+from backend.app.services.easter_eggs import EASTER_EGG_SOURCE, EASTER_EGG_UNOPENED_REASON  # noqa: E402
 from backend.app.services.economy import STAMINA_MAX  # noqa: E402
-from backend.app.services.llm import LLMBattleResult, LLMDailyContestJudgment, LLMObjectCategoryResult, LLMObjectResult, TimedResult  # noqa: E402
+from backend.app.services.llm import DailyContestJudgmentValidationError, LLMBattleResult, LLMDailyContestJudgment, LLMObjectCategoryResult, LLMObjectResult, TimedResult  # noqa: E402
 from backend.app.services.metrics import snapshot as metrics_snapshot  # noqa: E402
 from backend.app.services.player_objects import PLAYER_OBJECT_STORAGE_LIMIT  # noqa: E402
 from backend.app.services.rate_limit import reset_rate_limits  # noqa: E402
@@ -284,7 +285,7 @@ def _grant_named_object(login: str, name: str) -> int:
 
 
 def _force_match(monkeypatch, defender_login: str) -> None:
-    def fake_find_match(db, _user, mode, _attacker_loadout):
+    def fake_find_match(db, _user, mode, _attacker_loadout, **_kwargs):
         defender = db.scalar(select(User).where(User.login == defender_login))
         assert defender is not None
         loadout = db.scalar(select(Loadout).where(Loadout.user_id == defender.id, Loadout.mode == mode))
@@ -292,6 +293,14 @@ def _force_match(monkeypatch, defender_login: str) -> None:
         return defender, loadout
 
     monkeypatch.setattr(battle_service, "find_match", fake_find_match)
+
+
+def _keep_only_solo_loadouts(*logins: str) -> None:
+    with SessionLocal() as db:
+        keep_ids = list(db.scalars(select(User.id).where(User.login.in_(logins))).all())
+        assert keep_ids
+        db.query(Loadout).filter(Loadout.mode == "solo", ~Loadout.user_id.in_(keep_ids)).delete(synchronize_session=False)
+        db.commit()
 
 
 def _clear_daily_contests() -> None:
@@ -318,6 +327,103 @@ def test_register_grants_initial_objects_and_craft_cache_is_orderless():
         assert second["cached"] is True
         after = client.get("/api/auth/me", cookies=cookies).json()["user"]
         assert after["stamina"] == before["stamina"] - 2
+
+
+def test_reset_objects_restores_initial_library_and_preserves_account_resources():
+    with TestClient(app) as client:
+        cookies = _register(client, "reset-objects-player", "重置对象玩家")
+        _prepare_solo_loadout(client, cookies)
+        water = _object_named(client, cookies, "水")
+        sword = _object_named(client, cookies, "剑")
+
+        category = client.post("/api/object-categories", json={"name": "重置前"}, cookies=cookies)
+        assert category.status_code == 200, category.text
+        assignment = client.put(
+            f"/api/objects/{sword['id']}/categories",
+            json={"category_ids": [category.json()["id"]]},
+            cookies=cookies,
+        )
+        assert assignment.status_code == 200, assignment.text
+        preferences = client.put(
+            "/api/object-preferences",
+            json={
+                "category_tab_order": [f"category:{category.json()['id']}"],
+                "object_order": [sword["id"], water["id"]],
+                "object_groups": [{"id": "reset-group", "object_ids": [sword["id"], water["id"]]}],
+            },
+            cookies=cookies,
+        )
+        assert preferences.status_code == 200, preferences.text
+
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "reset-objects-player"))
+            assert user is not None
+            user.stamina = 17
+            user.stamina_updated_at = datetime.now(timezone.utc)
+            user.battle_chances = 3
+            user.battle_chances_date = date.today()
+            user.solo_elo = 1234
+            user.team_elo = 1401
+            user.solo_reality_elo = 1333
+            user.team_history_elo = 1444
+            user.diamonds = 777
+            user.sync_count = 2
+            user.sync_count_date = date.today()
+            display = PlazaDisplay(user_id=user.id, object_id=sword["id"])
+            db.add(display)
+            db.flush()
+            db.add(
+                PlazaCraftUse(
+                    user_id=user.id,
+                    display_user_id=user.id,
+                    display_object_id=sword["id"],
+                    plaza_display_id=display.id,
+                    operation="add",
+                    result_status="success",
+                    usage_date=date.today(),
+                )
+            )
+            db.commit()
+
+        reset = client.post("/api/auth/reset-objects", cookies=cookies)
+        assert reset.status_code == 200, reset.text
+        reset_user = reset.json()["user"]
+        assert reset_user["stamina"] == 17
+        assert reset_user["battle_chances"] == 3
+        assert reset_user["solo_elo"] == 1234
+        assert reset_user["team_elo"] == 1401
+        assert reset_user["elo_ratings"]["solo"]["现实"] == 1333
+        assert reset_user["elo_ratings"]["team"]["历史"] == 1444
+        assert reset_user["diamonds"] == 777
+        assert reset_user["sync_count_today"] == 2
+        assert reset_user["object_storage_count"] == 4
+
+        objects = _objects(client, cookies)
+        assert {item["name"] for item in objects} == {"水", "火", "土", "风"}
+        assert {item["discovery_method"] for item in objects} == {"initial"}
+        assert client.get("/api/object-categories", cookies=cookies).json() == []
+        assert client.get("/api/object-preferences", cookies=cookies).json()["object_groups"] == []
+        assert all(not item["members"] for item in client.get("/api/loadouts", cookies=cookies).json())
+
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "reset-objects-player"))
+            assert user is not None
+            assert db.scalar(select(func.count(ObjectCategory.id)).where(ObjectCategory.user_id == user.id)) == 0
+            assert db.scalar(select(func.count(ObjectCategoryAssignment.id)).where(ObjectCategoryAssignment.user_id == user.id)) == 0
+            assert db.get(PlayerObjectPreference, user.id) is None
+            assert db.scalar(select(PlazaDisplay).where(PlazaDisplay.user_id == user.id)) is None
+            plaza_use = db.scalar(select(PlazaCraftUse).where(PlazaCraftUse.user_id == user.id))
+            assert plaza_use is not None
+            assert plaza_use.plaza_display_id is None
+            assert db.scalar(select(func.count(Loadout.id)).where(Loadout.user_id == user.id)) == 0
+            assert db.scalar(select(func.count(PlayerDiscovery.id)).where(PlayerDiscovery.user_id == user.id)) == 4
+            assert db.scalar(select(func.count(PlayerBitmap.user_id)).where(PlayerBitmap.user_id == user.id)) == 1
+            assert db.get(GameObject, sword["id"]) is not None
+
+        second_reset = client.post("/api/auth/reset-objects", cookies=cookies)
+        assert second_reset.status_code == 200, second_reset.text
+        assert second_reset.json()["user"]["object_storage_count"] == 4
+        assert {item["name"] for item in _objects(client, cookies)} == {"水", "火", "土", "风"}
 
 
 def test_mock_craft_equipment_returns_background_specialty_and_weakness():
@@ -833,6 +939,53 @@ def test_auth_tracks_last_login_and_admin_player_summary():
         assert detail.status_code == 200, detail.text
         assert detail.json()["last_login_ip"] == "203.0.113.77"
 
+        ip_search = client.get("/api/admin/players?q=203.0.113.77", cookies=admin)
+        assert ip_search.status_code == 200, ip_search.text
+        assert ip_search.json()["items"][0]["login"] == "login-audit-user"
+
+
+def test_banned_player_cannot_login_or_use_existing_session():
+    with TestClient(app) as client:
+        player = _register(client, "ban-login-player", "封号玩家")
+        admin = _register(client, "ban-login-admin", "封号管理员")
+        other_admin = _register(client, "ban-login-admin-two", "封号管理员二")
+        _make_admin("ban-login-admin")
+        _make_admin("ban-login-admin-two")
+        with SessionLocal() as db:
+            player_user = db.scalar(select(User).where(User.login == "ban-login-player"))
+            admin_user = db.scalar(select(User).where(User.login == "ban-login-admin"))
+            other_admin_user = db.scalar(select(User).where(User.login == "ban-login-admin-two"))
+            assert player_user is not None
+            assert admin_user is not None
+            assert other_admin_user is not None
+            player_id = player_user.id
+            admin_id = admin_user.id
+            other_admin_id = other_admin_user.id
+
+        banned = client.patch(
+            f"/api/admin/players/{player_id}/ban",
+            json={"is_banned": True, "note": "测试封禁"},
+            cookies=admin,
+        )
+        assert banned.status_code == 200, banned.text
+        assert banned.json()["player"]["is_banned"] is True
+
+        existing_session = client.get("/api/auth/me", cookies=player)
+        assert existing_session.status_code == 403
+        relogin = client.post("/api/auth/login", json={"login": "ban-login-player", "password": "password123"})
+        assert relogin.status_code == 403
+        assert relogin.json()["detail"] == "账号已被限制"
+
+        self_ban = client.patch(f"/api/admin/players/{admin_id}/ban", json={"is_banned": True}, cookies=admin)
+        assert self_ban.status_code == 400
+        other_admin_ban = client.patch(f"/api/admin/players/{other_admin_id}/ban", json={"is_banned": True}, cookies=admin)
+        assert other_admin_ban.status_code == 400
+
+        unbanned = client.patch(f"/api/admin/players/{player_id}/ban", json={"is_banned": False}, cookies=admin)
+        assert unbanned.status_code == 200, unbanned.text
+        relogin_after_unban = client.post("/api/auth/login", json={"login": "ban-login-player", "password": "password123"})
+        assert relogin_after_unban.status_code == 200, relogin_after_unban.text
+
 
 def test_auth_rejects_sensitive_nicknames_and_keeps_duplicate_errors():
     with TestClient(app) as client:
@@ -1306,6 +1459,57 @@ def test_wallet_exchange_can_buy_extra_plaza_craft_chances_with_daily_doubling_c
             assert purchased == 4
 
 
+def test_wallet_exchange_can_buy_object_storage_capacity_and_extend_craft_limit(monkeypatch):
+    monkeypatch.setattr("backend.app.services.player_objects.PLAYER_OBJECT_STORAGE_LIMIT", 4)
+    with TestClient(app) as client:
+        cookies = _register(client, "storage-buy-user", "仓库购买玩家")
+        _set_diamonds("storage-buy-user", 500)
+        water = _object_named(client, cookies, "水")
+        fire = _object_named(client, cookies, "火")
+        key = craft_service.recipe_cache_key("add", water["id"], fire["id"])
+        with SessionLocal() as db:
+            new_obj = GameObject(name=f"扩容新物-{_unique_label()}", emoji="📦", type="item", description="用于扩容测试。")
+            db.add(new_obj)
+            db.commit()
+            new_id = new_obj.id
+        monkeypatch.setattr(craft_service, "recipe_cache", {key: craft_service.RecipeCacheValue(False, new_id, None)})
+
+        before = client.get("/api/auth/me", cookies=cookies).json()["user"]
+        assert before["object_storage_count"] == 4
+        assert before["object_storage_limit"] == 4
+
+        blocked = client.post("/api/craft", json={"ingredient_ids": [water["id"], fire["id"]]}, cookies=cookies)
+        assert blocked.status_code == 400
+        assert "对象库空间已满" in blocked.json()["detail"]
+
+        purchase = client.post(
+            "/api/wallet/exchange",
+            json={"target": "object_storage", "amount": 1},
+            cookies=cookies,
+        )
+        assert purchase.status_code == 200, purchase.text
+        assert purchase.json()["cost_diamonds"] == 100
+        assert purchase.json()["diamonds"] == 400
+        assert purchase.json()["object_storage_count"] == 4
+        assert purchase.json()["object_storage_limit"] == 104
+
+        allowed = client.post("/api/craft", json={"ingredient_ids": [water["id"], fire["id"]]}, cookies=cookies)
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.json()["success"] is True
+        assert allowed.json()["new_discovery"] is True
+        after = client.get("/api/auth/me", cookies=cookies).json()["user"]
+        assert after["object_storage_count"] == 5
+        assert after["object_storage_limit"] == 104
+
+        too_much = client.post(
+            "/api/wallet/exchange",
+            json={"target": "object_storage", "amount": 50},
+            cookies=cookies,
+        )
+        assert too_much.status_code == 400
+        assert "对象库上限最高" in too_much.json()["detail"]
+
+
 def test_plaza_read_api_is_player_rate_limited(monkeypatch):
     reset_rate_limits()
     monkeypatch.setattr(plaza_router, "PLAZA_READ_RATE_LIMIT_PER_MINUTE", 2)
@@ -1375,10 +1579,14 @@ def test_daily_contest_records_ineligible_submission_and_limit(monkeypatch):
     monkeypatch.setattr(daily_contest_service, "judge_daily_contest_submission", ineligible)
     with TestClient(app) as client:
         cookies = _register(client, "daily-limit-user", "日赛次数玩家")
-        water = _object_named(client, cookies, "水")
+        object_ids = [
+            _object_named(client, cookies, "水")["id"],
+            _object_named(client, cookies, "火")["id"],
+            _object_named(client, cookies, "土")["id"],
+        ]
 
-        for expected_remaining in (2, 1, 0):
-            response = client.post("/api/daily-contest/submit", json={"object_id": water["id"]}, cookies=cookies)
+        for object_id, expected_remaining in zip(object_ids, (2, 1, 0)):
+            response = client.post("/api/daily-contest/submit", json={"object_id": object_id}, cookies=cookies)
             assert response.status_code == 200, response.text
             body = response.json()
             assert body["submission"]["eligible"] is False
@@ -1386,9 +1594,78 @@ def test_daily_contest_records_ineligible_submission_and_limit(monkeypatch):
             assert body["my_remaining_submissions"] == expected_remaining
             assert body["leaderboard"] == []
 
-        blocked = client.post("/api/daily-contest/submit", json={"object_id": water["id"]}, cookies=cookies)
+        blocked = client.post("/api/daily-contest/submit", json={"object_id": _object_named(client, cookies, "风")["id"]}, cookies=cookies)
         assert blocked.status_code == 429
         assert blocked.json()["detail"] == "今日日赛提交次数已用完"
+
+
+def test_daily_contest_rejects_duplicate_object_without_consuming_attempt(monkeypatch):
+    _clear_daily_contests()
+    calls = 0
+
+    async def always_rank(_contest, candidate, _leaderboard):
+        nonlocal calls
+        calls += 1
+        candidate_id = int(candidate["submission_id"])
+        result = LLMDailyContestJudgment(
+            eligible=True,
+            ranked_submission_ids=[candidate_id],
+            candidate_rank=1,
+            judge_comment="候选对象符合今日主题并进入榜单。",
+            comparison=["测试对象排在第一。"],
+        )
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=5)
+
+    monkeypatch.setattr(daily_contest_service, "judge_daily_contest_submission", always_rank)
+    with TestClient(app) as client:
+        alice = _register(client, "daily-duplicate-alice", "日赛重复甲")
+        bob = _register(client, "daily-duplicate-bob", "日赛重复乙")
+        charlie = _register(client, "daily-duplicate-charlie", "日赛重复丙")
+        water = _object_named(client, alice, "水")
+        with SessionLocal() as db:
+            charlie_user = db.scalar(select(User).where(User.login == "daily-duplicate-charlie"))
+            assert charlie_user is not None
+            same_name_object = object_catalog.create_game_object(
+                db,
+                name="水",
+                emoji="📱",
+                type="equipment",
+                description="同名不同类型测试对象。",
+                background="现实",
+                specialty="测试",
+                weakness="测试",
+            )
+            assert set_object(db, charlie_user.id, same_name_object.id)
+            db.add(PlayerDiscovery(user_id=charlie_user.id, object_id=same_name_object.id, method="test"))
+            db.commit()
+
+        first = client.post("/api/daily-contest/submit", json={"object_id": water["id"]}, cookies=alice)
+        assert first.status_code == 200, first.text
+        assert first.json()["my_remaining_submissions"] == 2
+
+        duplicate_by_same_user = client.post("/api/daily-contest/submit", json={"object_id": water["id"]}, cookies=alice)
+        assert duplicate_by_same_user.status_code == 409
+        assert duplicate_by_same_user.json()["detail"] == "这个对象今天已经提交过日赛"
+
+        duplicate_by_other_user = client.post("/api/daily-contest/submit", json={"object_id": water["id"]}, cookies=bob)
+        assert duplicate_by_other_user.status_code == 409
+        assert duplicate_by_other_user.json()["detail"] == "这个对象今天已经提交过日赛"
+        duplicate_by_same_name = client.post("/api/daily-contest/submit", json={"object_id": same_name_object.id}, cookies=charlie)
+        assert duplicate_by_same_name.status_code == 409
+        assert duplicate_by_same_name.json()["detail"] == "这个对象今天已经提交过日赛"
+        assert calls == 1
+
+        alice_today = client.get("/api/daily-contest/today", cookies=alice)
+        bob_today = client.get("/api/daily-contest/today", cookies=bob)
+        charlie_today = client.get("/api/daily-contest/today", cookies=charlie)
+        assert alice_today.status_code == 200, alice_today.text
+        assert bob_today.status_code == 200, bob_today.text
+        assert charlie_today.status_code == 200, charlie_today.text
+        assert alice_today.json()["my_remaining_submissions"] == 2
+        assert bob_today.json()["my_remaining_submissions"] == 3
+        assert charlie_today.json()["my_remaining_submissions"] == 3
+        assert bob_today.json()["my_submissions"] == []
+        assert charlie_today.json()["my_submissions"] == []
 
 
 def test_daily_contest_ranks_top_five_and_keeps_single_best_per_player(monkeypatch):
@@ -1482,6 +1759,26 @@ def test_daily_contest_llm_failure_does_not_consume_attempt(monkeypatch):
 
         response = client.post("/api/daily-contest/submit", json={"object_id": water["id"]}, cookies=cookies)
         assert response.status_code == 502, response.text
+        today = client.get("/api/daily-contest/today", cookies=cookies)
+        assert today.status_code == 200, today.text
+        assert today.json()["my_remaining_submissions"] == 3
+        assert today.json()["my_submissions"] == []
+
+
+def test_daily_contest_validation_failure_is_visible_without_consuming_attempt(monkeypatch):
+    _clear_daily_contests()
+
+    async def invalid_judge(_contest, _candidate, _leaderboard):
+        raise DailyContestJudgmentValidationError("评审说明 judge_comment：必须使用简体中文。")
+
+    monkeypatch.setattr(daily_contest_service, "judge_daily_contest_submission", invalid_judge)
+    with TestClient(app) as client:
+        cookies = _register(client, "daily-validation-user", "日赛校验玩家")
+        water = _object_named(client, cookies, "水")
+
+        response = client.post("/api/daily-contest/submit", json={"object_id": water["id"]}, cookies=cookies)
+        assert response.status_code == 502, response.text
+        assert response.json()["detail"] == "日赛评审结果校验失败：评审说明 judge_comment：必须使用简体中文。"
         today = client.get("/api/daily-contest/today", cookies=cookies)
         assert today.status_code == 200, today.text
         assert today.json()["my_remaining_submissions"] == 3
@@ -1689,6 +1986,43 @@ def test_craft_requires_stamina_for_success():
         assert response.json()["detail"] == "体力不足"
 
 
+def test_craft_uses_stamina_reserve_after_normal_stamina(monkeypatch):
+    async def fake_generate(_a, _b, _operation="add"):
+        return TimedResult(
+            data=LLMObjectResult(
+                success=True,
+                name=f"储备合成产物{_unique_label()}",
+                emoji="✨",
+                type="item",
+                description="体力储备测试产物",
+                basis_category="现实机制",
+                basis_note="验证休息储备可用于成功合成。",
+            ),
+            raw="{}",
+            latency_ms=5,
+        )
+
+    monkeypatch.setattr(craft_service, "generate_craft_result", fake_generate)
+    with TestClient(app) as client:
+        cookies = _register(client, "stamina-reserve-craft-user", "储备合成玩家")
+        water = _object_named(client, cookies, "水")
+        fire = _object_named(client, cookies, "火")
+        user_id = client.get("/api/auth/me", cookies=cookies).json()["user"]["id"]
+        with SessionLocal() as db:
+            user = db.get(User, user_id)
+            assert user is not None
+            user.stamina = 0
+            user.stamina_reserve = 1
+            db.commit()
+
+        response = client.post("/api/craft", json={"ingredient_ids": [water["id"], fire["id"]]}, cookies=cookies)
+        assert response.status_code == 200, response.text
+        assert response.json()["success"] is True
+        after = client.get("/api/auth/me", cookies=cookies).json()["user"]
+        assert after["stamina"] == 0
+        assert after["stamina_reserve"] == 0
+
+
 def test_concurrent_same_craft_combination_calls_llm_once(monkeypatch):
     calls = 0
 
@@ -1832,8 +2166,13 @@ def test_ranked_battle_updates_elo_from_saved_loadouts():
         battle = response.json()
         assert battle["mode"] == "solo"
         assert battle["background_pool"] == "现实"
+        assert battle["attacker_nickname"] == "战斗甲"
+        assert battle["defender_nickname"] == "战斗乙"
+        assert battle["created_at"]
         assert battle["attacker_elo_before"] == 1000
-        assert battle["attacker_elo_after"] != battle["attacker_elo_before"]
+        assert battle["attacker_elo_after"] is not None
+        if battle["winner_user_id"] is not None:
+            assert battle["attacker_elo_after"] != battle["attacker_elo_before"]
         after = client.get("/api/auth/me", cookies=alice).json()["user"]
         assert after["elo_ratings"]["solo"]["现实"] == battle["attacker_elo_after"]
         assert after["elo_ratings"]["solo"]["历史"] == 1000
@@ -1900,7 +2239,9 @@ def test_battle_corrects_misclassified_creature_before_matching():
         assert battle["environment"]
         assert battle["weather"]
         assert battle["attacker_elo_before"] == 1000
-        assert battle["attacker_elo_after"] != battle["attacker_elo_before"]
+        assert battle["attacker_elo_after"] is not None
+        if battle["winner_user_id"] is not None:
+            assert battle["attacker_elo_after"] != battle["attacker_elo_before"]
 
         after = client.get("/api/auth/me", cookies=alice).json()["user"]
         assert after["elo_ratings"]["solo"]["现实"] == 1000
@@ -1919,6 +2260,119 @@ def test_battle_corrects_misclassified_creature_before_matching():
                 )
             )
             assert audit is not None
+
+
+def test_ranked_rematch_cooldown_blocks_only_available_opponent():
+    with TestClient(app) as client:
+        alice = _register(client, "cooldown-only-alice", "冷却甲")
+        bob = _register(client, "cooldown-only-bob", "冷却乙")
+        _prepare_solo_loadout(client, alice)
+        _prepare_solo_loadout(client, bob)
+        _keep_only_solo_loadouts("cooldown-only-alice", "cooldown-only-bob")
+        first = client.post(
+            "/api/battles/match",
+            json={"mode": "solo", "battle_type": "ranked"},
+            cookies=alice,
+        )
+        assert first.status_code == 200, first.text
+        before = client.get("/api/auth/me", cookies=alice).json()["user"]
+
+        blocked = client.post(
+            "/api/battles/match",
+            json={"mode": "solo", "battle_type": "ranked"},
+            cookies=alice,
+        )
+        assert blocked.status_code == 404, blocked.text
+        assert blocked.json()["detail"] == battle_service.NO_RANKED_OPPONENT_DETAIL
+        after = client.get("/api/auth/me", cookies=alice).json()["user"]
+        assert after["battle_chances"] == before["battle_chances"]
+
+
+def test_ranked_matchmaking_skips_recent_opponent_and_casual_does_not():
+    with TestClient(app) as client:
+        alice = _register(client, "cooldown-skip-alice", "跳过甲")
+        recent = _register(client, "cooldown-skip-recent", "跳过近")
+        fresh = _register(client, "cooldown-skip-fresh", "跳过新")
+        _prepare_solo_loadout(client, alice)
+        _prepare_solo_loadout(client, recent)
+        _prepare_solo_loadout(client, fresh)
+        _keep_only_solo_loadouts("cooldown-skip-alice", "cooldown-skip-recent", "cooldown-skip-fresh")
+        with SessionLocal() as db:
+            alice_user = db.scalar(select(User).where(User.login == "cooldown-skip-alice"))
+            recent_user = db.scalar(select(User).where(User.login == "cooldown-skip-recent"))
+            fresh_user = db.scalar(select(User).where(User.login == "cooldown-skip-fresh"))
+            assert alice_user is not None
+            assert recent_user is not None
+            assert fresh_user is not None
+            alice_user.solo_reality_elo = 1000
+            recent_user.solo_reality_elo = 1000
+            fresh_user.solo_reality_elo = 1400
+            db.add(
+                Battle(
+                    attacker_id=recent_user.id,
+                    defender_id=alice_user.id,
+                    mode="solo",
+                    battle_type="ranked",
+                    background_pool="现实",
+                    attacker_snapshot="{}",
+                    defender_snapshot="{}",
+                    environment="测试场",
+                    weather="晴",
+                    winner_user_id=recent_user.id,
+                    summary="最近交手",
+                )
+            )
+            db.commit()
+            loadout = db.scalar(select(Loadout).where(Loadout.user_id == alice_user.id, Loadout.mode == "solo"))
+            assert loadout is not None
+            defender, _ = battle_service.find_match(db, alice_user, "solo", loadout, battle_type="ranked")
+            assert defender.id == fresh_user.id
+            casual_defender, _ = battle_service.find_match(db, alice_user, "solo", loadout, battle_type="casual")
+            assert casual_defender.id == recent_user.id
+
+
+def test_ranked_draw_records_nullable_winner_and_half_score_elo(monkeypatch):
+    async def draw_judge(*_args, **_kwargs):
+        result = _battle_result("draw", "双方难分胜负。")
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=10)
+
+    monkeypatch.setattr(battle_service, "judge_battle", draw_judge)
+    with TestClient(app) as client:
+        alice = _register(client, "draw-alice", "平战甲")
+        bob = _register(client, "draw-bob", "平战乙")
+        _prepare_solo_loadout(client, alice)
+        _prepare_solo_loadout(client, bob)
+        _force_match(monkeypatch, "draw-bob")
+        with SessionLocal() as db:
+            attacker = db.scalar(select(User).where(User.login == "draw-alice"))
+            defender = db.scalar(select(User).where(User.login == "draw-bob"))
+            assert attacker is not None
+            assert defender is not None
+            attacker.solo_reality_elo = 900
+            defender.solo_reality_elo = 1100
+            db.commit()
+
+        response = client.post(
+            "/api/battles/match",
+            json={"mode": "solo", "battle_type": "ranked"},
+            cookies=alice,
+        )
+        assert response.status_code == 200, response.text
+        battle = response.json()
+        assert battle["winner_user_id"] is None
+        assert battle["trophy"]["status"] == "not_applicable"
+        assert battle["attacker_elo_before"] == 900
+        assert battle["defender_elo_before"] == 1100
+        assert battle["attacker_elo_after"] > battle["attacker_elo_before"]
+        assert battle["defender_elo_after"] < battle["defender_elo_before"]
+
+        messages = client.get("/api/messages", cookies=alice).json()
+        battle_message = next(item for item in messages if item["related_battle_id"] == battle["id"])
+        assert "结果：平局" in battle_message["body"]
+        with SessionLocal() as db:
+            row = db.get(Battle, battle["id"])
+            assert row is not None
+            assert row.winner_user_id is None
 
 
 def test_ranked_attacker_win_grants_trophy_beyond_storage_limit(monkeypatch):
@@ -2038,6 +2492,7 @@ def test_casual_battle_audits_llm_and_keeps_elo():
         bob = _register(client, "casual-bob", "休闲乙")
         _prepare_solo_loadout(client, alice)
         _prepare_solo_loadout(client, bob)
+        _keep_only_solo_loadouts("casual-alice", "casual-bob")
         before = client.get("/api/auth/me", cookies=alice).json()["user"]
 
         response = client.post(
@@ -2055,6 +2510,12 @@ def test_casual_battle_audits_llm_and_keeps_elo():
         assert equipment_snapshot["inferred_background"] in {"现实", "历史", "幻想", "神话"}
         assert equipment_snapshot["battle_pool"] in {"现实", "历史", "幻想", "神话"}
         assert "usability_note" in equipment_snapshot
+        history = client.get("/api/battles/mine", cookies=alice)
+        assert history.status_code == 200, history.text
+        history_item = history.json()[0]
+        assert history_item["attacker_nickname"] == "休闲甲"
+        assert history_item["defender_nickname"] == "休闲乙"
+        assert history_item["created_at"] == battle["created_at"]
         after = client.get("/api/auth/me", cookies=alice).json()["user"]
         assert after["elo_ratings"]["solo"]["现实"] == before["elo_ratings"]["solo"]["现实"]
 
@@ -2302,7 +2763,7 @@ def test_leaderboard_snapshot_and_season_archive():
         assert body["background"] == "现实"
         assert body["generated_at"]
         assert body["current_player"] is None
-        assert all(entry["wins"] + entry["losses"] > 0 for entry in body["entries"])
+        assert all(entry["wins"] + entry["draws"] + entry["losses"] > 0 for entry in body["entries"])
 
         mythic_board = client.get("/api/leaderboard/solo/snapshot?background=神话", cookies=player)
         assert mythic_board.status_code == 400
@@ -2310,7 +2771,7 @@ def test_leaderboard_snapshot_and_season_archive():
 
         refresh = client.post("/api/admin/leaderboard/solo/refresh", cookies=admin)
         assert refresh.status_code == 200, refresh.text
-        assert all(entry["wins"] + entry["losses"] > 0 for entry in refresh.json()["entries"])
+        assert all(entry["wins"] + entry["draws"] + entry["losses"] > 0 for entry in refresh.json()["entries"])
 
         old_starts, old_ends = month_bounds("1999-01")
         with SessionLocal() as db:
@@ -2374,11 +2835,11 @@ def test_solo_and_team_leaderboards_use_independent_elo_columns():
         team_entries = team.json()["entries"]
         assert [entry["nickname"] for entry in solo_entries[:2]] == ["榜单甲", "榜单丙"]
         assert [entry["elo"] for entry in solo_entries[:2]] == [9000, 8900]
-        assert all(entry["wins"] + entry["losses"] > 0 for entry in solo_entries)
+        assert all(entry["wins"] + entry["draws"] + entry["losses"] > 0 for entry in solo_entries)
         assert "榜单乙" not in {entry["nickname"] for entry in solo_entries}
         assert [entry["nickname"] for entry in team_entries[:2]] == ["榜单乙", "榜单丙"]
         assert [entry["elo"] for entry in team_entries[:2]] == [9100, 9000]
-        assert all(entry["wins"] + entry["losses"] > 0 for entry in team_entries)
+        assert all(entry["wins"] + entry["draws"] + entry["losses"] > 0 for entry in team_entries)
         assert "榜单甲" not in {entry["nickname"] for entry in team_entries}
         assert [entry["elo"] for entry in history.json()["entries"][:2]] == [9500, 9400]
 
@@ -2453,6 +2914,105 @@ def test_admin_recipe_management_updates_cache_and_requires_admin():
         assert restored.json()["success"] is True
         assert restored.json()["result"]["name"] == "烟"
 
+        water = _object_named(client, player, "水")
+        manual = client.post(
+            "/api/admin/recipes",
+            json={
+                "operation": "subtract",
+                "ingredient_a_id": water["id"],
+                "ingredient_b_id": fire["id"],
+                "result_object_id": wind["id"],
+            },
+            cookies=admin,
+        )
+        assert manual.status_code == 200, manual.text
+        assert manual.json()["operation"] == "subtract"
+        assert manual.json()["result"]["id"] == wind["id"]
+        key = recipe_cache_key("subtract", water["id"], fire["id"])
+        assert recipe_cache_snapshot()[key].result_object_id == wind["id"]
+        duplicate = client.post(
+            "/api/admin/recipes",
+            json={
+                "operation": "subtract",
+                "ingredient_a_id": water["id"],
+                "ingredient_b_id": fire["id"],
+                "result_object_id": wind["id"],
+            },
+            cookies=admin,
+        )
+        assert duplicate.status_code == 409
+
+        failed_manual = client.post(
+            "/api/admin/recipes",
+            json={
+                "operation": "subtract",
+                "ingredient_a_id": fire["id"],
+                "ingredient_b_id": water["id"],
+                "failed": True,
+                "failure_reason": "管理员手动标记失败",
+            },
+            cookies=admin,
+        )
+        assert failed_manual.status_code == 200, failed_manual.text
+        assert failed_manual.json()["failed"] is True
+
+
+def test_easter_egg_objects_require_manual_recipe_or_admin_grant(monkeypatch):
+    with TestClient(app) as client:
+        player = _register(client, "egg-player", "彩蛋玩家")
+        admin = _register(client, "egg-admin", "彩蛋管理员")
+        _make_admin("egg-admin")
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "egg-player"))
+            assert user is not None
+            egg = object_catalog.create_game_object(
+                db,
+                name=f"秘密钟{_unique_label()}",
+                emoji="🔔",
+                type="item",
+                description="测试彩蛋对象。",
+                source=EASTER_EGG_SOURCE,
+                source_key=f"easter_egg:test-{_unique_label()}",
+            )
+            assert set_object(db, user.id, egg.id)
+            db.add(PlayerDiscovery(user_id=user.id, object_id=egg.id, method="test"))
+            db.commit()
+            egg_id = egg.id
+
+        fire = _object_named(client, player, "火")
+        called = False
+
+        async def fail_if_called(*_args, **_kwargs):
+            nonlocal called
+            called = True
+            raise AssertionError("LLM should not be called for unopened easter egg recipes")
+
+        monkeypatch.setattr(craft_service, "generate_craft_result", fail_if_called)
+        blocked = client.post("/api/craft", json={"ingredient_ids": [egg_id, fire["id"]]}, cookies=player)
+        assert blocked.status_code == 200, blocked.text
+        assert blocked.json()["success"] is False
+        assert blocked.json()["failure_reason"] == EASTER_EGG_UNOPENED_REASON
+        assert called is False
+
+        with SessionLocal() as db:
+            recipe = db.scalar(select(Recipe).where(Recipe.ingredient_a_id == min(egg_id, fire["id"]), Recipe.ingredient_b_id == max(egg_id, fire["id"])))
+            assert recipe is not None
+            assert recipe.failed is True
+            recipe_id = recipe.id
+
+        water = _object_named(client, player, "水")
+        manual = client.patch(
+            f"/api/admin/recipes/{recipe_id}",
+            json={"result_object_id": water["id"]},
+            cookies=admin,
+        )
+        assert manual.status_code == 200, manual.text
+        assert manual.json()["failed"] is False
+        opened = client.post("/api/craft", json={"ingredient_ids": [egg_id, fire["id"]]}, cookies=player)
+        assert opened.status_code == 200, opened.text
+        assert opened.json()["success"] is True
+        assert opened.json()["result"]["id"] == water["id"]
+
 
 def test_redemption_code_management_and_redeem_failures():
     with TestClient(app) as client:
@@ -2513,6 +3073,7 @@ def test_redemption_code_management_and_redeem_failures():
         )
         assert stamina_purchase.status_code == 200, stamina_purchase.text
         assert stamina_purchase.json()["stamina"] == STAMINA_MAX
+        assert stamina_purchase.json()["stamina_reserve"] == 0
         assert stamina_purchase.json()["diamonds"] == 3800
 
         chance_purchase = client.post(
@@ -2868,6 +3429,199 @@ def test_admin_player_audit_and_consistency_reports():
             report = combined_consistency_report(db)
         assert report.ok, report.errors
         assert report.stats["users"] >= 1
+
+
+def test_admin_can_grant_existing_object_beyond_storage_limit(monkeypatch):
+    monkeypatch.setattr("backend.app.services.player_objects.PLAYER_OBJECT_STORAGE_LIMIT", 4)
+    with TestClient(app) as client:
+        player = _register(client, "grant-object-player", "发放玩家")
+        admin = _register(client, "grant-object-admin", "发放管理员")
+        _make_admin("grant-object-admin")
+        with SessionLocal() as db:
+            obj = object_catalog.create_game_object(
+                db,
+                name=f"后台发放物{_unique_label()}",
+                emoji="🎁",
+                type="item",
+                description="测试后台发放。",
+            )
+            db.commit()
+            object_id = obj.id
+
+        players = client.get("/api/admin/players?q=发放玩家", cookies=admin)
+        assert players.status_code == 200, players.text
+        player_id = players.json()["items"][0]["id"]
+        denied = client.post(
+            f"/api/admin/players/{player_id}/objects",
+            json={"object_id": object_id},
+            cookies=player,
+        )
+        assert denied.status_code == 403
+
+        granted = client.post(
+            f"/api/admin/players/{player_id}/objects",
+            json={"object_id": object_id, "note": "容量外补发"},
+            cookies=admin,
+        )
+        assert granted.status_code == 200, granted.text
+        assert granted.json()["granted"] is True
+        assert granted.json()["player"]["discovered_count"] == 5
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "grant-object-player"))
+            assert user is not None
+            assert has_object(db, user.id, object_id)
+            discovery = db.scalar(
+                select(PlayerDiscovery).where(
+                    PlayerDiscovery.user_id == user.id,
+                    PlayerDiscovery.object_id == object_id,
+                )
+            )
+            assert discovery is not None
+            assert discovery.method == "admin_grant"
+
+        repeated = client.post(
+            f"/api/admin/players/{player_id}/objects",
+            json={"object_id": object_id},
+            cookies=admin,
+        )
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["granted"] is False
+        assert repeated.json()["player"]["discovered_count"] == 5
+
+        audits = client.get("/api/admin/audits?action=grant_player_object", cookies=admin)
+        assert audits.status_code == 200, audits.text
+        assert len(audits.json()["items"]) >= 2
+
+
+def test_admin_overview_object_search_and_player_nickname_ops():
+    with TestClient(app) as client:
+        _register(client, "admin-ops-target", "后台目标")
+        _register(client, "admin-ops-inactive", "后台非活跃")
+        admin = _register(client, "admin-ops-admin", "后台操作员")
+        _make_admin("admin-ops-admin")
+
+        with SessionLocal() as db:
+            target = db.scalar(select(User).where(User.login == "admin-ops-target"))
+            inactive_user = db.scalar(select(User).where(User.login == "admin-ops-inactive"))
+            assert target is not None
+            assert inactive_user is not None
+            inactive_user.last_login_at = datetime.now(timezone.utc) - timedelta(days=2)
+            first_object = object_catalog.create_game_object(
+                db,
+                name=f"后台对象{_unique_label()}",
+                emoji="🛠️",
+                type="equipment",
+                description="后台测试装备。",
+                background="现实",
+                specialty="测试特长",
+                weakness="测试弱点",
+                first_discoverer_id=target.id,
+                first_discoverer_nickname=target.nickname,
+            )
+            assert set_object(db, target.id, first_object.id)
+            db.add(PlayerDiscovery(user_id=target.id, object_id=first_object.id, method="test"))
+            contest = DailyContest(
+                contest_date=date(2100 + uuid.uuid4().int % 1000, uuid.uuid4().int % 12 + 1, uuid.uuid4().int % 20 + 1),
+                title="后台日赛",
+                description="后台测试描述",
+                judging_goal="后台测试目标",
+                constraints_json="[]",
+            )
+            season = Season(
+                month=f"2099-{uuid.uuid4().int % 12 + 1:02d}",
+                starts_at=datetime(2099, 1, 1, tzinfo=timezone.utc),
+                ends_at=datetime(2099, 2, 1, tzinfo=timezone.utc),
+                status="active",
+            )
+            db.add_all([contest, season])
+            db.flush()
+            db.add(
+                DailyContestSubmission(
+                    contest_id=contest.id,
+                    user_id=target.id,
+                    user_nickname=target.nickname,
+                    object_id=first_object.id,
+                    object_snapshot_json="{}",
+                    eligible=True,
+                    entered_leaderboard=True,
+                    final_rank=1,
+                    judge_comment="测试",
+                    comparison_json="[]",
+                )
+            )
+            db.add(LeaderboardCache(season_id=season.id, mode="solo", background_pool="现实", entries_json="[]"))
+            db.add(
+                Recipe(
+                    operation="add",
+                    ingredient_a_id=first_object.id,
+                    ingredient_b_id=first_object.id,
+                    result_object_id=first_object.id,
+                )
+            )
+            db.commit()
+            target_id = target.id
+            object_id = first_object.id
+
+        overview = client.get("/api/admin/overview", cookies=admin)
+        assert overview.status_code == 200, overview.text
+        overview_body = overview.json()
+        assert overview_body["registered_player_count"] >= 2
+        assert overview_body["active_player_24h_count"] >= 1
+        assert overview_body["object_count"] >= 1
+        assert overview_body["recipe_count"] >= 1
+
+        object_by_name = client.get("/api/admin/objects?q=后台对象", cookies=admin)
+        assert object_by_name.status_code == 200, object_by_name.text
+        assert any(item["id"] == object_id for item in object_by_name.json()["items"])
+        object_by_id = client.get(f"/api/admin/objects?q={object_id}", cookies=admin)
+        assert object_by_id.status_code == 200, object_by_id.text
+        assert object_by_id.json()["items"][0]["id"] == object_id
+
+        edited = client.patch(
+            f"/api/admin/objects/{object_id}",
+            json={
+                "name": f"后台对象改名{_unique_label()}",
+                "emoji": "🔧",
+                "type": "equipment",
+                "description": "后台改过的装备。",
+                "background": "历史",
+                "specialty": "改过的特长",
+                "weakness": "改过的弱点",
+            },
+            cookies=admin,
+        )
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["background"] == "历史"
+
+        renamed = client.patch(
+            f"/api/admin/players/{target_id}/nickname",
+            json={"nickname": "后台新昵称"},
+            cookies=admin,
+        )
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["player"]["nickname"] == "后台新昵称"
+        duplicate = client.patch(
+            f"/api/admin/players/{target_id}/nickname",
+            json={"nickname": "后台操作员"},
+            cookies=admin,
+        )
+        assert duplicate.status_code == 409
+        sensitive = client.patch(
+            f"/api/admin/players/{target_id}/nickname",
+            json={"nickname": "色情玩家"},
+            cookies=admin,
+        )
+        assert sensitive.status_code == 400
+
+        with SessionLocal() as db:
+            obj = db.get(GameObject, object_id)
+            assert obj is not None
+            assert obj.first_discoverer_nickname == "后台新昵称"
+            submission = db.scalar(select(DailyContestSubmission).where(DailyContestSubmission.user_id == target_id))
+            assert submission is not None
+            assert submission.user_nickname == "后台新昵称"
+            assert db.scalar(select(LeaderboardCache)) is None
+            assert db.scalar(select(AdminAudit).where(AdminAudit.action == "update_player_nickname")) is not None
 
 
 def test_object_catalog_capacity_and_continuity_checks(monkeypatch):

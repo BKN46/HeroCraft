@@ -1,15 +1,29 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
+from datetime import timedelta
 from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
 from ..db import db_pool_snapshot, get_db, release_connection
-from ..models import AdminAudit, Battle, Friendship, GameObject, PlayerDiscovery, PlazaDisplay, Recipe, User, utcnow
+from ..models import (
+    AdminAudit,
+    Battle,
+    DailyContestSubmission,
+    Friendship,
+    GameObject,
+    LeaderboardCache,
+    PlayerDiscovery,
+    PlazaDisplay,
+    Recipe,
+    User,
+    utcnow,
+)
 from ..schemas import (
     AdminAuditListResponse,
     AdminAuditOut,
@@ -17,12 +31,19 @@ from ..schemas import (
     AdminDailyContestUpdateResponse,
     AdminAddDiamondsRequest,
     AdminMetricsResponse,
+    AdminGrantObjectRequest,
+    AdminGrantObjectResponse,
+    AdminObjectListResponse,
     AdminObjectUpdateRequest,
+    AdminOverviewResponse,
     AdminPlazaDisplayRemoveResponse,
     AdminPlayerActionResponse,
+    AdminPlayerBanRequest,
     AdminPlayerListResponse,
+    AdminPlayerNicknameRequest,
     AdminPlayerOut,
     AdminRecipeListResponse,
+    AdminRecipeCreateRequest,
     AdminRecipeOut,
     AdminRecipeUpdateRequest,
     AdminResetPasswordRequest,
@@ -34,12 +55,15 @@ from ..security import hash_password, require_admin
 from ..services.battle import elo_ratings_payload
 from ..services.craft import RecipeCacheValue, recipe_cache_key, set_recipe_cache_value
 from ..services.daily_contest import contest_payload, ensure_daily_contest, update_today_contest_theme
-from ..services.economy import STAMINA_MAX, settle_stamina, stamina_next_recovery_at
+from ..services.economy import STAMINA_MAX, STAMINA_RESERVE_MAX, settle_stamina, stamina_next_recovery_at, stamina_reserve_next_recovery_at
+from ..services.easter_eggs import EASTER_EGG_SOURCE, EASTER_EGG_UNOPENED_REASON
 from ..services.language import normalize_object_attrs, validate_failure_reason_language
 from ..services.llm import LLMObjectResult, generate_craft_result
 from ..services.metrics import snapshot as metrics_snapshot
+from ..services.nickname_review import NicknameReviewDecision, validate_player_nickname
 from ..services.object_bans import ensure_object_not_banned
 from ..services.object_catalog import ObjectCatalogFull, create_game_object
+from ..services.player_objects import grant_discovery
 from ..services.plaza import detach_plaza_display_uses
 from .objects import object_out
 
@@ -57,6 +81,12 @@ def _recipe_cache_set(recipe: Recipe) -> None:
             failure_reason=recipe.failure_reason,
         ),
     )
+
+
+def _recipe_key_values(operation: str, ingredient_a_id: int, ingredient_b_id: int) -> tuple[str, int, int]:
+    normalized_operation = operation if operation in {"add", "subtract"} else "add"
+    key = recipe_cache_key(normalized_operation, ingredient_a_id, ingredient_b_id)  # type: ignore[arg-type]
+    return key
 
 
 def _recipe_out(recipe: Recipe, ingredient_a: GameObject, ingredient_b: GameObject, result: GameObject | None) -> AdminRecipeOut:
@@ -118,6 +148,9 @@ def _player_out(db: Session, user: User) -> AdminPlayerOut:
         stamina=user.stamina,
         stamina_max=STAMINA_MAX,
         stamina_next_recovery_at=stamina_next_recovery_at(user),
+        stamina_reserve=user.stamina_reserve,
+        stamina_reserve_max=STAMINA_RESERVE_MAX,
+        stamina_reserve_next_recovery_at=stamina_reserve_next_recovery_at(user),
         diamonds=user.diamonds,
         discovered_count=discovered_count,
         battle_count=battle_count,
@@ -146,6 +179,27 @@ def _get_recipe_joined(db: Session, recipe_id: int) -> tuple[Recipe, GameObject,
     return recipe, a, b, result
 
 
+@router.get("/overview", response_model=AdminOverviewResponse)
+def overview(
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminOverviewResponse:
+    active_since = utcnow() - timedelta(hours=24)
+    return AdminOverviewResponse(
+        registered_player_count=db.scalar(select(func.count(User.id)).where(User.is_admin.is_(False))) or 0,
+        active_player_24h_count=db.scalar(
+            select(func.count(User.id)).where(
+                User.is_admin.is_(False),
+                User.last_login_at.is_not(None),
+                User.last_login_at >= active_since,
+            )
+        )
+        or 0,
+        object_count=db.scalar(select(func.count(GameObject.id))) or 0,
+        recipe_count=db.scalar(select(func.count(Recipe.id))) or 0,
+    )
+
+
 @router.get("/players", response_model=AdminPlayerListResponse)
 def list_players(
     q: str | None = None,
@@ -156,10 +210,18 @@ def list_players(
 ) -> AdminPlayerListResponse:
     query = select(User)
     count_query = select(func.count(User.id))
-    if q:
-        like = f"%{q.strip()}%"
-        query = query.where(or_(User.login.like(like), User.nickname.like(like)))
-        count_query = count_query.where(or_(User.login.like(like), User.nickname.like(like)))
+    if q and q.strip():
+        term = q.strip()
+        like = f"%{term}%"
+        conditions = [
+            User.login.like(like),
+            User.nickname.like(like),
+            User.last_login_ip.like(like),
+        ]
+        if term.isdigit():
+            conditions.append(User.id == int(term))
+        query = query.where(or_(*conditions))
+        count_query = count_query.where(or_(*conditions))
     users = db.scalars(query.order_by(User.id.desc()).offset(offset).limit(limit)).all()
     return AdminPlayerListResponse(
         items=[_player_out(db, user) for user in users],
@@ -212,6 +274,111 @@ def add_player_diamonds(
     return AdminPlayerActionResponse(player=_player_out(db, user))
 
 
+@router.patch("/players/{user_id}/ban", response_model=AdminPlayerActionResponse)
+def set_player_ban(
+    user_id: int,
+    payload: AdminPlayerBanRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminPlayerActionResponse:
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="玩家不存在")
+    if user.id == admin.id:
+        raise HTTPException(status_code=400, detail="不能封禁当前管理员账号")
+    if user.is_admin:
+        raise HTTPException(status_code=400, detail="不能封禁管理员账号")
+    before = user.is_banned
+    user.is_banned = payload.is_banned
+    note = payload.note.strip() if payload.note else None
+    _audit(
+        db,
+        admin,
+        "ban_player" if user.is_banned else "unban_player",
+        f"user:{user.id}",
+        {
+            "login": user.login,
+            "nickname": user.nickname,
+            "before": before,
+            "after": user.is_banned,
+            "note": note,
+        },
+    )
+    db.commit()
+    db.refresh(user)
+    return AdminPlayerActionResponse(player=_player_out(db, user))
+
+
+@router.patch("/players/{user_id}/nickname", response_model=AdminPlayerActionResponse)
+def update_player_nickname(
+    user_id: int,
+    payload: AdminPlayerNicknameRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminPlayerActionResponse:
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="玩家不存在")
+    try:
+        nickname = validate_player_nickname(payload.nickname)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    old_nickname = user.nickname
+    if old_nickname == nickname:
+        return AdminPlayerActionResponse(player=_player_out(db, user))
+    user.nickname = nickname
+    objects_updated = (
+        db.execute(
+            update(GameObject)
+            .where(GameObject.first_discoverer_id == user.id)
+            .values(first_discoverer_nickname=nickname)
+        ).rowcount
+        or 0
+    )
+    submissions_updated = (
+        db.execute(
+            update(DailyContestSubmission)
+            .where(DailyContestSubmission.user_id == user.id)
+            .values(user_nickname=nickname)
+        ).rowcount
+        or 0
+    )
+    leaderboard_caches = db.scalars(select(LeaderboardCache)).all()
+    for cache in leaderboard_caches:
+        db.delete(cache)
+    decision = NicknameReviewDecision(
+        user_id=user.id,
+        old_nickname=old_nickname,
+        categories=[],
+        reason="管理员手动修改昵称",
+        source="admin",
+    )
+    _audit(
+        db,
+        admin,
+        "update_player_nickname",
+        f"user:{user.id}",
+        {
+            "login": user.login,
+            "old_nickname": old_nickname,
+            "new_nickname": nickname,
+            "decision": asdict(decision),
+            "cleanup": {
+                "objects_first_discoverer_updated": int(objects_updated),
+                "daily_submissions_updated": int(submissions_updated),
+                "leaderboard_caches_cleared": len(leaderboard_caches),
+            },
+        },
+    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="昵称已存在") from exc
+    db.refresh(user)
+    return AdminPlayerActionResponse(player=_player_out(db, user))
+
+
 @router.post("/players/{user_id}/password/reset", response_model=AdminPlayerActionResponse)
 def reset_player_password(
     user_id: int,
@@ -233,6 +400,44 @@ def reset_player_password(
     db.commit()
     db.refresh(user)
     return AdminPlayerActionResponse(player=_player_out(db, user))
+
+
+@router.post("/players/{user_id}/objects", response_model=AdminGrantObjectResponse)
+def grant_player_object(
+    user_id: int,
+    payload: AdminGrantObjectRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminGrantObjectResponse:
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="玩家不存在")
+    obj = db.get(GameObject, payload.object_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="对象不存在")
+    ensure_object_not_banned(obj, "发放")
+    granted = grant_discovery(db, user, obj, "admin_grant", ignore_storage_limit=True)
+    note = payload.note.strip() if payload.note else None
+    _audit(
+        db,
+        admin,
+        "grant_player_object",
+        f"user:{user.id}",
+        {
+            "login": user.login,
+            "nickname": user.nickname,
+            "object_id": obj.id,
+            "object_name": obj.name,
+            "object_type": obj.type,
+            "object_source": obj.source,
+            "granted": granted,
+            "note": note,
+        },
+    )
+    db.commit()
+    db.refresh(user)
+    db.refresh(obj)
+    return AdminGrantObjectResponse(player=_player_out(db, user), object=object_out(obj), granted=granted)
 
 
 @router.get("/audits", response_model=AdminAuditListResponse)
@@ -396,6 +601,119 @@ def list_recipes(
     )
 
 
+@router.post("/recipes", response_model=AdminRecipeOut)
+def create_recipe(
+    payload: AdminRecipeCreateRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminRecipeOut:
+    operation, ingredient_a_id, ingredient_b_id = _recipe_key_values(
+        payload.operation,
+        payload.ingredient_a_id,
+        payload.ingredient_b_id,
+    )
+    ingredient_a = db.get(GameObject, ingredient_a_id)
+    ingredient_b = db.get(GameObject, ingredient_b_id)
+    if ingredient_a is None or ingredient_b is None:
+        raise HTTPException(status_code=404, detail="配方材料不存在")
+    ensure_object_not_banned(ingredient_a, "作为配方材料")
+    ensure_object_not_banned(ingredient_b, "作为配方材料")
+    existing = db.scalar(
+        select(Recipe).where(
+            Recipe.operation == operation,
+            Recipe.ingredient_a_id == ingredient_a_id,
+            Recipe.ingredient_b_id == ingredient_b_id,
+        )
+    )
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="该配方已存在")
+
+    result_obj: GameObject | None = None
+    failure_reason: str | None = None
+    if payload.failed:
+        if payload.result_object_id is not None:
+            raise HTTPException(status_code=400, detail="失败配方不能同时设置产物")
+        try:
+            failure_reason = validate_failure_reason_language(payload.failure_reason or "管理员手动标记失败")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="失败原因必须使用简体中文") from exc
+    else:
+        if payload.result_object_id is None:
+            raise HTTPException(status_code=400, detail="成功配方必须设置结果对象")
+        result_obj = db.get(GameObject, payload.result_object_id)
+        if result_obj is None:
+            raise HTTPException(status_code=404, detail="结果对象不存在")
+        ensure_object_not_banned(result_obj, "作为配方结果")
+
+    recipe = Recipe(
+        operation=operation,
+        ingredient_a_id=ingredient_a_id,
+        ingredient_b_id=ingredient_b_id,
+        result_object_id=result_obj.id if result_obj else None,
+        failed=payload.failed,
+        failure_reason=failure_reason,
+        llm_raw_response=None,
+        llm_latency_ms=None,
+    )
+    db.add(recipe)
+    db.flush()
+    _audit(
+        db,
+        admin,
+        "create_recipe",
+        f"recipe:{recipe.id}",
+        {
+            "operation": operation,
+            "ingredient_a_id": ingredient_a_id,
+            "ingredient_b_id": ingredient_b_id,
+            "result_object_id": recipe.result_object_id,
+            "failed": recipe.failed,
+            "failure_reason": recipe.failure_reason,
+        },
+    )
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="该配方已存在") from exc
+    _recipe_cache_set(recipe)
+    recipe, ingredient_a, ingredient_b, result = _get_recipe_joined(db, recipe.id)
+    return _recipe_out(recipe, ingredient_a, ingredient_b, result)
+
+
+@router.get("/objects", response_model=AdminObjectListResponse)
+def list_objects(
+    q: str | None = None,
+    type: ObjectType | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminObjectListResponse:
+    query = select(GameObject)
+    count_query = select(func.count(GameObject.id))
+    conditions = []
+    if q and q.strip():
+        term = q.strip()
+        like = f"%{term}%"
+        term_conditions = [GameObject.name.like(like)]
+        if term.isdigit():
+            term_conditions.append(GameObject.id == int(term))
+        conditions.append(or_(*term_conditions))
+    if type is not None:
+        conditions.append(GameObject.type == type)
+    for condition in conditions:
+        query = query.where(condition)
+        count_query = count_query.where(condition)
+    objects = db.scalars(query.order_by(GameObject.id.desc()).offset(offset).limit(limit)).all()
+    return AdminObjectListResponse(
+        items=[object_out(obj) for obj in objects],
+        total=db.scalar(count_query) or 0,
+        limit=limit,
+        offset=offset,
+    )
+
+
 @router.patch("/objects/{object_id}", response_model=GameObjectOut)
 def update_object(
     object_id: int,
@@ -442,7 +760,7 @@ def update_object(
             }
         )
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail="对象文本必须使用简体中文") from exc
+        raise HTTPException(status_code=400, detail="对象文本格式不符合要求") from exc
     if updates.get("ban_reason"):
         try:
             updates["ban_reason"] = validate_failure_reason_language(str(updates["ban_reason"]))
@@ -538,9 +856,12 @@ def update_recipe(
             recipe.failure_reason = validate_failure_reason_language(payload.failure_reason)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="失败原因必须使用简体中文") from exc
-    _recipe_cache_set(recipe)
+    if any(key in updates for key in ("failed", "result_object_id", "failure_reason")):
+        recipe.llm_raw_response = None
+        recipe.llm_latency_ms = None
     _audit(db, admin, "update_recipe", f"recipe:{recipe.id}", {"before": before, "after": updates})
     db.commit()
+    _recipe_cache_set(recipe)
     recipe, ingredient_a, ingredient_b, result = _get_recipe_joined(db, recipe_id)
     return _recipe_out(recipe, ingredient_a, ingredient_b, result)
 
@@ -548,6 +869,8 @@ def update_recipe(
 def _object_from_llm(db: Session, admin: User, result: LLMObjectResult) -> tuple[GameObject, bool]:
     existing = db.scalar(select(GameObject).where(GameObject.name == result.name, GameObject.type == result.type))
     if existing:
+        if existing.source == EASTER_EGG_SOURCE:
+            raise HTTPException(status_code=400, detail=EASTER_EGG_UNOPENED_REASON)
         ensure_object_not_banned(existing, "作为合成结果")
         return existing, False
     try:
@@ -561,6 +884,7 @@ def _object_from_llm(db: Session, admin: User, result: LLMObjectResult) -> tuple
             background=result.background,
             specialty=result.specialty,
             weakness=result.weakness,
+            source="llm",
             first_discoverer_id=admin.id,
             first_discoverer_nickname=admin.nickname,
         )

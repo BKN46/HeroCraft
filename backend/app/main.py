@@ -18,8 +18,9 @@ from .services.bootstrap import bootstrap_database
 from .services.craft import load_recipe_cache
 from .services.metrics import increment, observe
 from .services.runtime_logging import configure_logging, log_event, log_exception_event, sanitize_for_log
-from .services.seasons import ensure_current_season
+from .services.seasons import ensure_current_season, refresh_leaderboard
 from .services.tasks import create_task_manager
+from .services.battle import RANKED_BACKGROUNDS
 
 
 def create_app() -> FastAPI:
@@ -32,6 +33,9 @@ def create_app() -> FastAPI:
         with session_scope() as db:
             bootstrap_database(db)
             ensure_current_season(db)
+            for mode in ("solo", "team"):
+                for background_pool in RANKED_BACKGROUNDS:
+                    refresh_leaderboard(db, mode, background_pool)
             load_recipe_cache(db)
         if task_manager is not None:
             task_manager.start()

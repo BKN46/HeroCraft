@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, func, inspect, select
 from sqlalchemy.orm import sessionmaker
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -27,11 +27,26 @@ os.environ.setdefault(
 os.environ.setdefault("HEROCRAFT_LLM_MOCK", "true")
 
 from backend.app.db import Base  # noqa: E402
-from backend.app.models import AdminAudit, Battle, DailyContest, DailyContestSubmission, GameObject, LeaderboardCache, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerDiscovery, PlayerBitmap, PlazaDisplay, Recipe, Season, User  # noqa: E402
+from backend.app.models import AdminAudit, Battle, BattleBalanceAdjustment, DailyContest, DailyContestSubmission, GameObject, LeaderboardCache, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerDiscovery, PlayerBitmap, PlazaDisplay, Recipe, Season, User  # noqa: E402
+from backend.app.services import auto_balance as auto_balance_service  # noqa: E402
+from backend.app.services.easter_eggs import EASTER_EGG_SOURCE, load_easter_egg_objects  # noqa: E402
+from backend.app.services.auto_balance import (  # noqa: E402
+    AUTO_BALANCE_OBJECT_ADJUST_ACTION,
+    AUTO_BALANCE_SOFT_ADJUST_ACTION,
+    BalanceTargetStats,
+    active_balance_adjustments_for_member,
+    apply_balance_review,
+    collect_balance_stats,
+    config_target_key,
+    creature_target_key,
+    equipment_target_key,
+    stats_to_candidates,
+)
 from backend.app.services.battle import (  # noqa: E402
     BATTLE_BACKGROUND_CORRECTION_ACTION,
     correct_creature_background_for_battle,
     elo_delta,
+    elo_score_delta,
     equipment_effect_context,
     equipment_effectiveness_hint,
     infer_creature_background,
@@ -44,18 +59,23 @@ from backend.app.services.bitmap import MAX_OBJECT_ID, bitmap_difference_ids, di
 from backend.app.services import bootstrap as bootstrap_service  # noqa: E402
 from backend.app.services.client_ip import client_ip_from_headers_and_peer  # noqa: E402
 from backend.app.services import consistency as consistency_service  # noqa: E402
+from backend.app.services import seasons as seasons_service  # noqa: E402
 from backend.app.services.consistency import check_recipe_cache_consistency  # noqa: E402
 from backend.app.services.craft import RecipeCacheValue, load_recipe_cache, normalize_pair, recipe_cache, recipe_cache_key, recipe_cache_snapshot, set_recipe_cache_value  # noqa: E402
 from backend.app.services.equipment_enrichment import EQUIPMENT_ENRICHMENT_AUDIT_ACTION, apply_equipment_enrichment_result, loadout_equipment_ids, used_equipment_ids  # noqa: E402
-from backend.app.services.language import UNDISPLAYABLE_FAILURE_REASON, contains_china_sensitive_political_content, contains_disallowed_adult_content, normalize_emoji_text  # noqa: E402
+from backend.app.services.language import UNDISPLAYABLE_FAILURE_REASON, contains_china_sensitive_political_content, contains_disallowed_adult_content, normalize_emoji_text, normalize_object_attrs  # noqa: E402
 from backend.app.services.llm import (  # noqa: E402
+    LLMBalanceDecision,
+    LLMBalanceReviewResult,
     LLMBattleResult,
+    DailyContestJudgmentValidationError,
     LLMDailyContestJudgment,
     LLMDailyContestTheme,
     EquipmentEnrichmentItem,
     LLMEquipmentEnrichmentResult,
     LLMObjectCategoryResult,
     LLMObjectResult,
+    build_balance_review_prompt,
     build_battle_prompt,
     build_daily_contest_judgment_prompt,
     build_daily_contest_theme_prompt,
@@ -69,11 +89,18 @@ from backend.app.services import llm as llm_service  # noqa: E402
 from backend.app.services import runtime_logging  # noqa: E402
 from backend.app.services.runtime_logging import sanitize_for_log  # noqa: E402
 from backend.app.services.tasks import ScheduledJob, ScheduledTaskManager  # noqa: E402
-from backend.app.services.economy import STAMINA_MAX, settle_stamina, stamina_next_recovery_at  # noqa: E402
+from backend.app.services.economy import STAMINA_MAX, STAMINA_RESERVE_MAX, settle_stamina, spend_stamina_for_successful_craft, stamina_next_recovery_at, stamina_reserve_next_recovery_at  # noqa: E402
 from backend.app.services import nickname_review as nickname_review_service  # noqa: E402
 from backend.app.services.nickname_review import NICKNAME_REVIEW_ERROR, apply_nickname_review_decision, generate_safe_nickname, review_user_nickname, validate_player_nickname  # noqa: E402
 from backend.app.services.object_review import ObjectReviewDecision, apply_review_decision, rule_review_object  # noqa: E402
+from backend.app.services.object_auto_category import auto_category_cost  # noqa: E402
 from backend.app.services.plaza import plaza_craft_purchase_cost  # noqa: E402
+from backend.app.services.mythic_scale import (  # noqa: E402
+    MYTHIC_SCALE_PROMOTION_ACTION,
+    find_mythic_scale_for_object,
+    promote_mythic_scale_creature,
+)
+from tools import promote_mythic_scale_creatures as promote_mythic_tool  # noqa: E402
 
 
 def _memory_session():
@@ -82,12 +109,56 @@ def _memory_session():
     return sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)()
 
 
+def test_leaderboard_cache_reads_without_player_request_refresh(monkeypatch):
+    def fail_refresh(*_args, **_kwargs):
+        raise AssertionError("player leaderboard reads must not refresh cache")
+
+    monkeypatch.setattr(seasons_service, "refresh_leaderboard", fail_refresh)
+    db = _memory_session()
+    try:
+        season, cache = seasons_service.get_leaderboard_cache(db, "solo", "现实")
+        assert season.month == seasons_service.month_key()
+        assert cache.entries_json == "[]"
+
+        cache.entries_json = json.dumps(
+            [
+                {
+                    "rank": 1,
+                    "user_id": 7,
+                    "nickname": "缓存玩家",
+                    "elo": 1200,
+                    "wins": 1,
+                    "draws": 0,
+                    "losses": 0,
+                }
+            ],
+            ensure_ascii=False,
+        )
+        db.commit()
+
+        _season, cached_again = seasons_service.get_leaderboard_cache(db, "solo", "现实")
+        entries = seasons_service.cached_leaderboard_entries(cached_again)
+        assert entries[0]["nickname"] == "缓存玩家"
+        assert seasons_service.current_player_entry(entries, SimpleNamespace(id=7)) == entries[0]
+    finally:
+        db.close()
+
+
 def test_plaza_craft_purchase_cost_doubles_by_daily_purchase_order():
     assert plaza_craft_purchase_cost(0) == 1000
     assert plaza_craft_purchase_cost(1) == 2000
     assert plaza_craft_purchase_cost(2) == 4000
     assert plaza_craft_purchase_cost(0, 3) == 7000
     assert plaza_craft_purchase_cost(2, 2) == 12000
+
+
+def test_auto_category_cost_scales_by_evaluated_object_count():
+    assert auto_category_cost(0) == 1000
+    assert auto_category_cost(1999) == 1000
+    assert auto_category_cost(2000) == 2000
+    assert auto_category_cost(2999) == 2000
+    assert auto_category_cost(3000) == 3000
+    assert auto_category_cost(4000) == 4000
 
 
 def test_db_session_finalizer_rolls_back_before_close():
@@ -270,6 +341,24 @@ def test_llm_object_schema_enforces_game_requirements():
     ).validate_for_game()
     LLMObjectResult(
         success=True,
+        name="Dark Souls篝火",
+        emoji="🔥",
+        type="item",
+        description="出处：《Dark Souls》，游戏中的关键篝火意象。",
+        basis_category="幻想作品",
+        basis_note="出处：《Dark Souls》，该结果来自明确的游戏作品。",
+    ).validate_for_game()
+    LLMObjectResult(
+        success=True,
+        name="The Legend of Zelda",
+        emoji="🗡️",
+        type="concept",
+        description="出处：《The Legend of Zelda》，经典游戏系列标题。",
+        basis_category="幻想作品",
+        basis_note="出处：《The Legend of Zelda》，该结果来自明确的游戏作品。",
+    ).validate_for_game()
+    LLMObjectResult(
+        success=True,
         name="霍比特人",
         emoji="🧙",
         type="creature",
@@ -430,16 +519,18 @@ def test_llm_object_schema_enforces_game_requirements():
     )
     equipment.validate_for_game()
 
-    with pytest.raises(ValueError):
-        LLMObjectResult(
-            success=True,
-            name="Storm Blade",
-            emoji="🗡️",
-            type="equipment",
-            description="英文名测试",
-            basis_category="幻想作品",
-            basis_note="测试",
-        ).validate_for_game()
+    LLMObjectResult(
+        success=True,
+        name="fire sword之剑",
+        emoji="🗡️",
+        type="equipment",
+        description="带有火焰意象的幻想剑。",
+        background="幻想",
+        specialty="火焰斩击",
+        weakness="惧怕水与寒冷环境",
+        basis_category="抽象概念",
+        basis_note="测试用英文混合名称。",
+    ).validate_for_game()
 
     with pytest.raises(ValueError, match="equipment missing fields"):
         LLMObjectResult(
@@ -490,16 +581,18 @@ def test_llm_object_schema_enforces_game_requirements():
     unsourced_fantasy.validate_for_game()
     assert unsourced_fantasy.background == "幻想"
 
-    with pytest.raises(ValueError):
-        LLMObjectResult(
-            success=True,
-            name="火剑",
-            emoji="🗡️",
-            type="equipment",
-            description="A fire sword from nowhere.",
-            basis_category="幻想作品",
-            basis_note="测试",
-        ).validate_for_game()
+    LLMObjectResult(
+        success=True,
+        name="火剑",
+        emoji="🗡️",
+        type="equipment",
+        description="A fire sword from nowhere.",
+        background="幻想",
+        specialty="Burning strikes",
+        weakness="Weak against water and cold environments",
+        basis_category="幻想作品",
+        basis_note="Based on a generic fantasy fire sword.",
+    ).validate_for_game()
 
     with pytest.raises(ValueError):
         LLMObjectResult(success=False, failure_reason="No grounded result.").validate_for_game()
@@ -537,6 +630,27 @@ def test_llm_object_schema_enforces_game_requirements():
             basis_category="幻想作品",
             basis_note="测试",
         )
+
+
+def test_object_attr_normalization_allows_non_chinese_names():
+    attrs = normalize_object_attrs(
+        {"name": "Dune香料", "emoji": "✨", "type": "item", "description": "科幻作品中的香料意象。"}
+    )
+    assert attrs["name"] == "Dune香料"
+
+    standalone = normalize_object_attrs(
+        {"name": "Dark Souls", "emoji": "🔥", "type": "concept", "description": "经典游戏标题。"}
+    )
+    assert standalone["name"] == "Dark Souls"
+
+    mixed = normalize_object_attrs(
+        {"name": "fire sword之剑", "emoji": "🗡️", "type": "equipment", "description": "A generic fire sword."}
+    )
+    assert mixed["name"] == "fire sword之剑"
+    assert mixed["description"] == "A generic fire sword."
+
+    with pytest.raises(ValueError):
+        normalize_object_attrs({"name": "坏\ufffd名", "emoji": "✨", "type": "item"})
 
 
 def test_object_review_rules_detect_adult_and_china_political_content():
@@ -844,6 +958,10 @@ def test_craft_prompt_requires_simplified_chinese():
     add_prompt = _craft_prompt(water, fire, "add")
     subtract_prompt = _craft_prompt(water, fire, "subtract")
     assert "简体中文" in add_prompt
+    assert "强烈建议" in add_prompt
+    assert "英文专有名词" in add_prompt
+    assert "Dark Souls篝火" in add_prompt
+    assert "不要只因为名称无法自然中文化而返回失败" in add_prompt
     assert "绝对不要使用繁体中文" in add_prompt
     assert "游戏、歌曲、电影、电视剧、书籍" in add_prompt
     assert "科学术语、工程系统、医学概念" in add_prompt
@@ -860,6 +978,7 @@ def test_craft_prompt_requires_simplified_chinese():
     assert "真实当代政治人物" in add_prompt
     assert "出处：《作品名》" in add_prompt
     assert "避免过度合成超级对象" in add_prompt
+    assert "宇宙法则、因果命运、创世灭世、无限全能尺度" in add_prompt
     assert "鬼/幽灵" in add_prompt
     assert "始龙/祖龙" in add_prompt
     assert "简体中文" in subtract_prompt
@@ -870,6 +989,77 @@ def test_craft_prompt_requires_simplified_chinese():
     assert "background 只能填写" in enrichment_prompt
     assert "反物质" in enrichment_prompt
     assert "不得让它绝对无敌" in enrichment_prompt
+
+
+def test_fantasy_creature_with_mythic_scale_logic_is_rejected():
+    result = LLMObjectResult(
+        success=True,
+        name="天道真身",
+        emoji="☯️",
+        type="creature",
+        description="掌控一切宇宙法则的存在，能够重塑天地秩序。",
+        character_summary="宇宙法则具现化存在。",
+        background="幻想",
+        specialty="掌控一切宇宙法则",
+        weakness="法则冲突时会迟滞",
+        basis_category="幻想作品",
+        basis_note="测试用幻想设定。",
+    )
+    with pytest.raises(ValueError, match="background=神话"):
+        result.validate_for_game()
+
+
+def test_mythic_scale_creature_passes_when_background_is_mythic():
+    result = LLMObjectResult(
+        success=True,
+        name="天道法则主宰",
+        emoji="☯️",
+        type="creature",
+        description="掌控一切宇宙法则的存在，能够重塑天地秩序。",
+        character_summary="宇宙法则具现化存在。",
+        background="神话",
+        specialty="掌控一切宇宙法则",
+        weakness="法则冲突时会迟滞",
+        basis_category="神话传统",
+        basis_note="测试用神话级尺度设定。",
+    )
+    result.validate_for_game()
+
+
+def test_mythic_scale_detection_does_not_promote_ordinary_fantasy_creatures():
+    dragon = GameObject(
+        name="火焰龙",
+        emoji="🐉",
+        type="creature",
+        description="栖息在火山中的幻想巨龙。",
+        character_summary="喷吐火焰的巨龙。",
+        background="幻想",
+        specialty="喷吐火焰",
+        weakness="畏惧寒冰",
+    )
+    ghost = GameObject(
+        name="幽灵",
+        emoji="👻",
+        type="creature",
+        description="古堡中的灵体。",
+        character_summary="飘忽不定的灵体。",
+        background="幻想",
+        specialty="穿墙与惊吓",
+        weakness="惧怕强光",
+    )
+    mech = GameObject(
+        name="合体机甲",
+        emoji="🤖",
+        type="creature",
+        description="由多台机器人合体的幻想机甲。",
+        character_summary="需要驾驶员协作的机甲。",
+        background="幻想",
+        specialty="装甲格斗",
+        weakness="合体过程容易被打断",
+    )
+    assert find_mythic_scale_for_object(dragon) is None
+    assert find_mythic_scale_for_object(ghost) is None
+    assert find_mythic_scale_for_object(mech) is None
 
 
 def test_llm_craft_final_failure_log_omits_traceback(monkeypatch, caplog):
@@ -917,11 +1107,159 @@ def test_llm_battle_schema_limits_summary_length():
     result = LLMBattleResult(environment="测试战场", weather="晴朗", winner="attacker", battle_summary="短战报")
     assert result.winner == "attacker"
     assert result.environment == "测试战场"
+    draw = LLMBattleResult(environment="测试战场", weather="晴朗", winner="draw", battle_summary="平局战报")
+    assert draw.winner == "draw"
     LLMBattleResult(environment="测试战场", weather="晴朗", winner="attacker", battle_summary="长" * 500)
     with pytest.raises(ValidationError):
         LLMBattleResult(environment="测试战场", weather="晴朗", winner="defender", battle_summary="长" * 501)
     with pytest.raises(ValidationError):
         LLMBattleResult(environment="Arena", weather="Sunny", winner="attacker", battle_summary="短战报")
+
+
+def test_llm_battle_retries_wrong_schema_without_success(monkeypatch, caplog):
+    class WrongSchemaBattleResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{"message": {"content": json.dumps({"success": False})}}]}
+
+    class WrongSchemaBattleClient:
+        attempts = 0
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            type(self).attempts += 1
+            return WrongSchemaBattleResponse()
+
+    monkeypatch.setattr(
+        llm_service,
+        "settings",
+        SimpleNamespace(
+            llm_mock=False,
+            deepseek_base_url="https://example.test",
+            deepseek_api_key="test-key",
+            llm_model="test-model",
+        ),
+    )
+    monkeypatch.setattr(llm_service.httpx, "AsyncClient", WrongSchemaBattleClient)
+    attacker = {"members": [{"character": {"name": "水元素", "background": "现实"}}], "battle_pool": "现实"}
+    defender = {"members": [{"character": {"name": "火元素", "background": "现实"}}], "battle_pool": "现实"}
+
+    with caplog.at_level(logging.WARNING, logger="herocraft"):
+        with pytest.raises(RuntimeError):
+            asyncio.run(llm_service.judge_battle(attacker, defender))
+
+    assert WrongSchemaBattleClient.attempts == 3
+    attempt_logs = [record for record in caplog.records if '"event": "llm.battle_attempt_failed"' in record.message]
+    assert len(attempt_logs) == 3
+    failure_logs = [record for record in caplog.records if '"event": "llm.battle_failed"' in record.message]
+    assert len(failure_logs) == 1
+    payload = json.loads(failure_logs[0].message)
+    assert payload["error_type"] == "ValidationError"
+    assert "environment: Field required" in payload["failure_reason"]
+    assert "weather: Field required" in payload["failure_reason"]
+    assert failure_logs[0].exc_info is None
+    assert "Traceback" not in failure_logs[0].message
+
+
+def test_daily_contest_judgment_allows_english_proper_nouns_in_chinese_text():
+    judgment = LLMDailyContestJudgment(
+        eligible=True,
+        ranked_submission_ids=[-1],
+        candidate_rank=1,
+        judge_comment="iPhone符合主题，作为随身电子设备可进入比较。",
+        comparison=["iPhone比NASA定制设备更贴近日常携带场景。", "OpenAI终端不是普通消费用品。"],
+    )
+
+    judgment.validate_for_game(-1, set())
+
+    assert judgment.judge_comment == "iPhone符合主题，作为随身电子设备可进入比较。"
+    assert judgment.comparison == ["iPhone比NASA定制设备更贴近日常携带场景。", "OpenAI终端不是普通消费用品。"]
+
+
+def test_daily_contest_judgment_still_rejects_plain_english_sentence():
+    judgment = LLMDailyContestJudgment(
+        eligible=True,
+        ranked_submission_ids=[-1],
+        candidate_rank=1,
+        judge_comment="This is a good phone.",
+        comparison=["候选对象完成比较。"],
+    )
+
+    with pytest.raises(ValueError, match="judge_comment must use Simplified Chinese"):
+        judgment.validate_for_game(-1, set())
+
+
+def test_daily_contest_judgment_validation_failure_exposes_public_reason(monkeypatch):
+    class InvalidJudgmentResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "eligible": True,
+                                    "ranked_submission_ids": [-1],
+                                    "candidate_rank": 1,
+                                    "judge_comment": "plain English",
+                                    "comparison": ["候选对象完成比较。"],
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            }
+
+    class InvalidJudgmentClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            return InvalidJudgmentResponse()
+
+    monkeypatch.setattr(
+        llm_service,
+        "settings",
+        SimpleNamespace(
+            llm_mock=False,
+            deepseek_base_url="https://example.test",
+            deepseek_api_key="test-key",
+            llm_model="test-model",
+        ),
+    )
+    monkeypatch.setattr(llm_service.httpx, "AsyncClient", InvalidJudgmentClient)
+
+    with pytest.raises(DailyContestJudgmentValidationError) as exc_info:
+        asyncio.run(
+            llm_service.judge_daily_contest_submission(
+                {"title": "测试主题", "description": "测试描述", "judging_goal": "测试目标", "constraints": ["测试限制"]},
+                {"submission_id": -1, "object": {"name": "测试对象"}},
+                [],
+            )
+        )
+
+    assert "judge_comment" in exc_info.value.public_reason
+    assert "简体中文" in exc_info.value.public_reason
 
 
 def test_equipment_background_inference_and_effect_context():
@@ -1041,6 +1379,118 @@ def test_battle_background_review_corrects_obviously_misclassified_creatures():
         db.close()
 
 
+def test_battle_background_review_promotes_mythic_scale_creatures():
+    db = _memory_session()
+    try:
+        mythic_scale = GameObject(
+            name="法则主宰",
+            emoji="☯️",
+            type="creature",
+            description="能够重塑宇宙法则并逆转因果的存在。",
+            character_summary="宇宙法则级存在。",
+            background="幻想",
+            specialty="掌控一切宇宙法则",
+            weakness="法则冲突会削弱力量",
+        )
+        db.add(mythic_scale)
+        db.flush()
+
+        assert infer_creature_background(mythic_scale) == "神话"
+        assert correct_creature_background_for_battle(db, mythic_scale) == "神话"
+        assert mythic_scale.background == "神话"
+    finally:
+        db.close()
+
+
+def test_promote_mythic_scale_creature_updates_only_background_and_audits():
+    db = _memory_session()
+    try:
+        obj = GameObject(
+            name="天道真身",
+            emoji="☯️",
+            type="creature",
+            description="掌控一切宇宙法则的存在。",
+            character_summary="宇宙法则具现化存在。",
+            background="幻想",
+            specialty="掌控一切宇宙法则",
+            weakness="法则冲突会削弱力量",
+        )
+        db.add(obj)
+        db.flush()
+        finding = find_mythic_scale_for_object(obj)
+        assert finding is not None
+
+        promote_mythic_scale_creature(db, obj, finding)
+        db.flush()
+
+        assert obj.background == "神话"
+        assert obj.name == "天道真身"
+        assert obj.specialty == "掌控一切宇宙法则"
+        audit = db.scalar(select(AdminAudit).where(AdminAudit.action == MYTHIC_SCALE_PROMOTION_ACTION))
+        assert audit is not None
+        assert audit.target == f"object:{obj.id}"
+        assert "old_background" in audit.detail_json
+    finally:
+        db.close()
+
+
+def test_promote_mythic_scale_tool_dry_run_and_apply(monkeypatch, tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'tool.db'}", future=True)
+    Base.metadata.create_all(bind=engine)
+    TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    with TestingSessionLocal() as db:
+        db.add(
+            GameObject(
+                name="测试法则主宰",
+                emoji="☯️",
+                type="creature",
+                description="掌控一切宇宙法则的存在。",
+                character_summary="宇宙法则具现化存在。",
+                background="幻想",
+                specialty="掌控一切宇宙法则",
+                weakness="法则冲突会削弱力量",
+            )
+        )
+        db.commit()
+
+    monkeypatch.setattr(promote_mythic_tool, "SessionLocal", TestingSessionLocal)
+    monkeypatch.setattr(promote_mythic_tool, "backup_database", lambda: tmp_path / "backup.db")
+
+    dry_output = tmp_path / "dry.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["promote_mythic_scale_creatures.py", "--output-json", str(dry_output)],
+    )
+    assert promote_mythic_tool.main() == 0
+    dry_report = json.loads(dry_output.read_text(encoding="utf-8"))
+    assert dry_report["dry_run"] is True
+    assert dry_report["matched_count"] == 1
+    assert dry_report["changed_count"] == 0
+    with TestingSessionLocal() as db:
+        obj = db.scalar(select(GameObject).where(GameObject.name == "测试法则主宰"))
+        assert obj.background == "幻想"
+        assert db.scalar(select(AdminAudit).where(AdminAudit.action == MYTHIC_SCALE_PROMOTION_ACTION)) is None
+
+    apply_output = tmp_path / "apply.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["promote_mythic_scale_creatures.py", "--apply", "--output-json", str(apply_output)],
+    )
+    assert promote_mythic_tool.main() == 0
+    apply_report = json.loads(apply_output.read_text(encoding="utf-8"))
+    assert apply_report["dry_run"] is False
+    assert apply_report["matched_count"] == 1
+    assert apply_report["changed_count"] == 1
+    assert apply_report["backup_path"].endswith("backup.db")
+    with TestingSessionLocal() as db:
+        obj = db.scalar(select(GameObject).where(GameObject.name == "测试法则主宰"))
+        assert obj.background == "神话"
+        audit = db.scalar(select(AdminAudit).where(AdminAudit.action == MYTHIC_SCALE_PROMOTION_ACTION))
+        assert audit is not None
+
+
 def test_battle_prompt_includes_equipment_adaptation_rules():
     prompt = build_battle_prompt(
         {"mode": "solo", "battle_pool": "历史", "members": []},
@@ -1058,6 +1508,415 @@ def test_battle_prompt_includes_equipment_adaptation_rules():
     assert "不能凭魔法、神力、因果律、传说设定" in prompt
     assert "中国近现代政治史" in prompt
     assert "500" in prompt
+
+
+def _auto_balance_snapshot(
+    *,
+    character_id: int,
+    character_name: str,
+    equipment_ids: list[int] | None = None,
+) -> dict:
+    equipment_ids = equipment_ids or []
+    return {
+        "mode": "solo",
+        "battle_pool": "幻想",
+        "members": [
+            {
+                "character": {
+                    "id": character_id,
+                    "name": character_name,
+                    "type": "creature",
+                    "background": "幻想",
+                    "description": f"{character_name}描述",
+                    "character_summary": f"{character_name}摘要",
+                    "specialty": "稳定输出",
+                    "weakness": "害怕克制",
+                },
+                "equipment": [
+                    {
+                        "id": equipment_id,
+                        "name": f"测试装备{equipment_id}",
+                        "type": "equipment",
+                        "background": "幻想",
+                        "description": f"测试装备{equipment_id}描述",
+                        "specialty": "强化输出",
+                        "weakness": "需要维护",
+                    }
+                    for equipment_id in equipment_ids
+                ],
+            }
+        ],
+    }
+
+
+def _auto_balance_battle(
+    *,
+    attacker_won: bool,
+    defender_id: int,
+    battle_type: str = "ranked",
+    with_elo: bool = True,
+    attacker_character_id: int = 1,
+    draw: bool = False,
+) -> Battle:
+    return Battle(
+        attacker_id=1,
+        defender_id=defender_id,
+        mode="solo",
+        battle_type=battle_type,
+        background_pool="幻想",
+        attacker_snapshot=json.dumps(
+            _auto_balance_snapshot(
+                character_id=attacker_character_id,
+                character_name=f"高胜率生物{attacker_character_id}",
+                equipment_ids=[10, 11],
+            ),
+            ensure_ascii=False,
+        ),
+        defender_snapshot=json.dumps(
+            _auto_balance_snapshot(
+                character_id=100 + defender_id,
+                character_name=f"防守生物{defender_id}",
+                equipment_ids=[20 + defender_id],
+            ),
+            ensure_ascii=False,
+        ),
+        environment="测试场",
+        weather="晴朗",
+        winner_user_id=None if draw else 1 if attacker_won else defender_id,
+        summary="测试战报",
+        attacker_elo_before=1000 if with_elo else None,
+        attacker_elo_after=1010 if with_elo else None,
+        defender_elo_before=1000 if with_elo else None,
+        defender_elo_after=990 if with_elo else None,
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+
+def test_auto_balance_stats_filter_ranked_elo_and_strict_win_rate():
+    assert config_target_key(1, [11, 10, 10]) == "config:1|10,11"
+    battles = [
+        _auto_balance_battle(attacker_won=index < 7, defender_id=2 + index % 4)
+        for index in range(8)
+    ]
+    battles.extend(
+        [
+            _auto_balance_battle(
+                attacker_won=True,
+                defender_id=30 + index,
+                battle_type="casual",
+                attacker_character_id=90,
+            )
+            for index in range(8)
+        ]
+    )
+    battles.extend(
+        [
+            _auto_balance_battle(
+                attacker_won=True,
+                defender_id=40 + index,
+                with_elo=False,
+                attacker_character_id=91,
+            )
+            for index in range(8)
+        ]
+    )
+    battles.extend(
+        [
+            _auto_balance_battle(
+                attacker_won=False,
+                defender_id=50 + index,
+                attacker_character_id=92,
+                draw=True,
+            )
+            for index in range(8)
+        ]
+    )
+    stats = collect_balance_stats(battles)
+    candidates = stats_to_candidates(
+        stats,
+        min_appearances=8,
+        min_distinct_opponents=4,
+        win_rate_threshold=0.75,
+        max_candidates=30,
+    )
+    keys = {item["target_key"] for item in candidates}
+    assert creature_target_key(1) in keys
+    assert equipment_target_key(10) in keys
+    assert equipment_target_key(11) in keys
+    assert config_target_key(1, [10, 11]) in keys
+    assert creature_target_key(90) not in keys
+    assert creature_target_key(91) not in keys
+    assert creature_target_key(92) not in keys
+
+    exactly_threshold = BalanceTargetStats(
+        target_key=creature_target_key(200),
+        target_type="creature",
+        name="阈值生物",
+        detail={},
+    )
+    for index in range(4):
+        exactly_threshold.record(won=index < 3, opponent_id=index + 1, mode="solo", background_pool="幻想")
+    assert stats_to_candidates(
+        {exactly_threshold.target_key: exactly_threshold},
+        min_appearances=4,
+        min_distinct_opponents=4,
+        win_rate_threshold=0.75,
+        max_candidates=30,
+    ) == []
+
+    low_sample = BalanceTargetStats(
+        target_key=creature_target_key(201),
+        target_type="creature",
+        name="低样本生物",
+        detail={},
+    )
+    for index in range(3):
+        low_sample.record(won=True, opponent_id=index + 1, mode="solo", background_pool="幻想")
+    assert stats_to_candidates(
+        {low_sample.target_key: low_sample},
+        min_appearances=4,
+        min_distinct_opponents=3,
+        win_rate_threshold=0.75,
+        max_candidates=30,
+    ) == []
+
+
+def test_balance_review_validation_rejects_unknown_config_object_adjust_and_non_chinese():
+    candidates = [
+        {
+            "target_key": creature_target_key(1),
+            "target_type": "creature",
+            "name": "测试生物",
+            "appearances": 8,
+            "wins": 7,
+            "win_rate": 0.875,
+            "distinct_opponents": 4,
+        },
+        {
+            "target_key": config_target_key(1, [10]),
+            "target_type": "config",
+            "name": "测试配置",
+            "appearances": 8,
+            "wins": 7,
+            "win_rate": 0.875,
+            "distinct_opponents": 4,
+        },
+    ]
+    valid = LLMBalanceReviewResult(
+        decisions=[
+            LLMBalanceDecision(
+                target_key=creature_target_key(1),
+                decision="soft_adjust",
+                reason="最近排位表现明显偏高。",
+                adjustment_note="需要满足场景条件才能完整发挥。",
+            ),
+            LLMBalanceDecision(
+                target_key=config_target_key(1, [10]),
+                decision="soft_adjust",
+                reason="组合胜率明显偏高。",
+                adjustment_note="该组合遇到克制环境时效果折损。",
+            ),
+        ]
+    )
+    valid.validate_for_candidates(candidates)
+
+    with pytest.raises(ValidationError):
+        LLMBalanceReviewResult(decisions=[{"target_key": creature_target_key(1), "decision": "soft_adjust"}])
+    with pytest.raises(ValueError):
+        LLMBalanceReviewResult(
+            decisions=[
+                LLMBalanceDecision(
+                    target_key="creature:999",
+                    decision="ignore",
+                    reason="未知目标。",
+                ),
+                valid.decisions[1],
+            ]
+        ).validate_for_candidates(candidates)
+    with pytest.raises(ValueError):
+        LLMBalanceReviewResult(
+            decisions=[
+                valid.decisions[0],
+                LLMBalanceDecision(
+                    target_key=config_target_key(1, [10]),
+                    decision="object_adjust",
+                    reason="配置不能直接改对象。",
+                    adjustment_note="配置需要折损。",
+                    new_specialty="条件化发挥",
+                    new_weakness="遭遇克制会下降",
+                ),
+            ]
+        ).validate_for_candidates(candidates)
+    with pytest.raises(ValueError):
+        LLMBalanceReviewResult(
+            decisions=[
+                LLMBalanceDecision(
+                    target_key=creature_target_key(1),
+                    decision="soft_adjust",
+                    reason="Bad balance reason",
+                    adjustment_note="需要满足场景条件才能完整发挥。",
+                ),
+                valid.decisions[1],
+            ]
+        ).validate_for_candidates(candidates)
+
+    prompt = build_balance_review_prompt(candidates)
+    assert "配置目标不能返回 object_adjust" in prompt
+    assert creature_target_key(1) in prompt
+
+
+def test_active_balance_adjustment_enters_snapshot_and_battle_prompt():
+    db = _memory_session()
+    try:
+        character = GameObject(
+            id=300,
+            name="测试龙",
+            emoji="🐉",
+            type="creature",
+            description="测试龙描述",
+            character_summary="测试龙",
+            background="幻想",
+            specialty="喷吐火焰",
+            weakness="害怕冰霜",
+        )
+        equipment = GameObject(
+            id=301,
+            name="测试剑",
+            emoji="🗡️",
+            type="equipment",
+            description="测试剑描述",
+            background="幻想",
+            specialty="强化斩击",
+            weakness="需要维护",
+        )
+        db.add_all([character, equipment])
+        active = BattleBalanceAdjustment(
+            target_type="config",
+            target_key=config_target_key(character.id, [equipment.id]),
+            status="active",
+            last_decision="soft_adjust",
+            adjustment_note="该组合需要充足准备时间，遭遇高速压制时效果折损。",
+            reason="最近排位胜率偏高。",
+            hit_count=1,
+            last_stats_json="{}",
+            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        )
+        expired = BattleBalanceAdjustment(
+            target_type="equipment",
+            target_key=equipment_target_key(equipment.id),
+            status="active",
+            last_decision="soft_adjust",
+            adjustment_note="过期备注不应生效。",
+            reason="过期。",
+            hit_count=1,
+            last_stats_json="{}",
+            expires_at=datetime.now(timezone.utc) - timedelta(hours=1),
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        )
+        db.add_all([active, expired])
+        db.flush()
+        loadout = Loadout(
+            user_id=1,
+            mode="solo",
+            data_json=json.dumps({"members": [{"character_id": character.id, "equipment_ids": [equipment.id]}]}),
+        )
+        db.add(loadout)
+
+        adjustments = active_balance_adjustments_for_member(db, character.id, [equipment.id])
+        assert [item["target_key"] for item in adjustments] == [config_target_key(character.id, [equipment.id])]
+
+        snapshot = loadout_to_snapshot(db, loadout, "幻想")
+        member = snapshot["members"][0]
+        assert member["balance_adjustments"][0]["adjustment_note"] == active.adjustment_note
+        prompt = build_battle_prompt(snapshot, {"mode": "solo", "battle_pool": "幻想", "members": []})
+        assert "balance_adjustments" in prompt
+        assert "当前版本的平衡约束" in prompt
+        assert active.adjustment_note in prompt
+    finally:
+        db.close()
+
+
+def test_auto_balance_object_adjustment_requires_repeated_flags_and_audits():
+    db = _memory_session()
+    now = datetime.now(timezone.utc)
+    try:
+        obj = GameObject(
+            id=401,
+            name="连续命中生物",
+            emoji="🐲",
+            type="creature",
+            description="连续命中生物描述",
+            character_summary="连续命中",
+            background="幻想",
+            specialty="旧特长",
+            weakness="旧弱点",
+        )
+        db.add(obj)
+        db.add(
+            BattleBalanceAdjustment(
+                target_type="creature",
+                target_key=creature_target_key(obj.id),
+                status="active",
+                last_decision="soft_adjust",
+                adjustment_note="旧备注。",
+                reason="旧理由。",
+                hit_count=2,
+                last_stats_json="{}",
+                last_flagged_at=now - timedelta(hours=6),
+                expires_at=now + timedelta(hours=1),
+                created_at=now - timedelta(hours=12),
+                updated_at=now - timedelta(hours=6),
+            )
+        )
+        db.flush()
+        candidate = {
+            "target_key": creature_target_key(obj.id),
+            "target_type": "creature",
+            "name": obj.name,
+            "appearances": 8,
+            "wins": 7,
+            "losses": 1,
+            "win_rate": 0.875,
+            "distinct_opponents": 4,
+        }
+        result = LLMBalanceReviewResult(
+            decisions=[
+                LLMBalanceDecision(
+                    target_key=creature_target_key(obj.id),
+                    decision="object_adjust",
+                    reason="连续多个窗口胜率偏高。",
+                    adjustment_note="该生物需要明确环境和资源条件才能完整发挥。",
+                    new_specialty="需要合适环境与资源配合才能发挥主要优势",
+                    new_weakness="遭遇针对性克制或资源不足时表现明显下降",
+                )
+            ]
+        )
+        counts = apply_balance_review(
+            db,
+            candidates=[candidate],
+            result=result,
+            raw_response=result.model_dump_json(),
+            window_start=now - timedelta(hours=6),
+            window_end=now,
+            now=now,
+        )
+        db.commit()
+
+        assert counts["soft_adjusted"] == 1
+        assert counts["object_adjusted"] == 1
+        assert obj.specialty == "需要合适环境与资源配合才能发挥主要优势"
+        assert obj.weakness == "遭遇针对性克制或资源不足时表现明显下降"
+        row = db.scalar(select(BattleBalanceAdjustment).where(BattleBalanceAdjustment.target_key == creature_target_key(obj.id)))
+        assert row is not None
+        assert row.hit_count == 3
+        assert row.object_adjusted_at is not None
+        assert db.scalar(select(AdminAudit).where(AdminAudit.action == AUTO_BALANCE_SOFT_ADJUST_ACTION)) is not None
+        assert db.scalar(select(AdminAudit).where(AdminAudit.action == AUTO_BALANCE_OBJECT_ADJUST_ACTION)) is not None
+    finally:
+        db.close()
 
 
 def test_mock_craft_generates_natural_result_then_classifies():
@@ -1267,6 +2126,12 @@ def test_elo_delta_rewards_lower_rated_winner_more():
     assert 1 <= favorite < even < underdog
 
 
+def test_elo_score_delta_handles_draw_expectation():
+    assert elo_score_delta(1000, 1000, 0.5) == 0
+    assert elo_score_delta(900, 1100, 0.5) > 0
+    assert elo_score_delta(1100, 900, 0.5) < 0
+
+
 def test_daily_counter_reset_only_when_date_changes():
     yesterday = date.today() - timedelta(days=1)
     user = User(
@@ -1327,6 +2192,69 @@ def test_stamina_recovers_one_point_every_three_minutes_up_to_cap():
     assert user.stamina == STAMINA_MAX
     assert user.stamina_updated_at == now
     assert stamina_next_recovery_at(user, now) is None
+
+
+def test_full_stamina_recovers_reserve_one_point_every_ten_minutes():
+    now = datetime(2026, 6, 30, 12, 0, tzinfo=timezone.utc)
+    user = User(
+        login="stamina-reserve",
+        nickname="体力储备",
+        password_hash="x",
+        stamina=STAMINA_MAX,
+        stamina_reserve=3,
+        stamina_updated_at=now - timedelta(minutes=25),
+    )
+    settle_stamina(user, now)
+    assert user.stamina == STAMINA_MAX
+    assert user.stamina_reserve == 5
+    assert user.stamina_updated_at == now - timedelta(minutes=5)
+    assert stamina_next_recovery_at(user, now) is None
+    assert stamina_reserve_next_recovery_at(user, now) == now + timedelta(minutes=5)
+
+
+def test_stamina_recovery_spills_into_reserve_after_reaching_cap():
+    now = datetime(2026, 6, 30, 12, 0, tzinfo=timezone.utc)
+    user = User(
+        login="stamina-spill",
+        nickname="体力溢出",
+        password_hash="x",
+        stamina=28,
+        stamina_reserve=0,
+        stamina_updated_at=now - timedelta(minutes=29),
+    )
+    settle_stamina(user, now)
+    assert user.stamina == STAMINA_MAX
+    assert user.stamina_reserve == 2
+    assert user.stamina_updated_at == now - timedelta(minutes=3)
+    assert stamina_reserve_next_recovery_at(user, now) == now + timedelta(minutes=7)
+
+
+def test_stamina_reserve_is_capped_and_consumed_after_normal_stamina():
+    now = datetime(2026, 6, 30, 12, 0, tzinfo=timezone.utc)
+    user = User(
+        login="stamina-reserve-cap",
+        nickname="储备上限",
+        password_hash="x",
+        stamina=STAMINA_MAX,
+        stamina_reserve=STAMINA_RESERVE_MAX - 1,
+        stamina_updated_at=now - timedelta(minutes=30),
+    )
+    settle_stamina(user, now)
+    assert user.stamina_reserve == STAMINA_RESERVE_MAX
+    assert user.stamina_updated_at == now
+    assert stamina_reserve_next_recovery_at(user, now) is None
+
+    user.stamina = 1
+    user.stamina_reserve = 2
+    user.stamina_updated_at = datetime.now(timezone.utc)
+    spend_stamina_for_successful_craft(user)
+    assert user.stamina == 0
+    assert user.stamina_reserve == 2
+
+    user.stamina_updated_at = datetime.now(timezone.utc)
+    spend_stamina_for_successful_craft(user)
+    assert user.stamina == 0
+    assert user.stamina_reserve == 1
 
 
 def test_bitmap_discovered_ids_and_invalid_ids():
@@ -1513,10 +2441,17 @@ def test_daily_contest_llm_schema_and_prompt_require_structured_chinese():
     assert "雾" in judgment_prompt
     assert "符合资格的对象 type 只能是 item 或 equipment" in judgment_prompt
     assert "幻想设定" in judgment_prompt
+    assert "日常用品只指普通生活" in judgment_prompt
+    assert "大型交通工具" in judgment_prompt
+    assert "粗暴定语累加对象" in judgment_prompt
+    assert "黑洞" in judgment_prompt
+    assert "无限自复制" in judgment_prompt
     assert "中国近现代政治史" in judgment_prompt
     theme_prompt = build_daily_contest_theme_prompt("2026-07-01")
     assert "幻想设定" in theme_prompt
     assert "自然现象" in theme_prompt
+    assert "不要把大型交通工具" in theme_prompt
+    assert "诱导玩家把黑洞" in theme_prompt
     assert "中国近现代政治史" in theme_prompt
 
 
@@ -1542,3 +2477,79 @@ def test_mock_object_category_uses_only_category_requirement_and_names():
     result = _mock_object_category_result("水系", "和水有关", ["水", "火", "蒸汽"])
     result.validate_for_batch(3)
     assert result.matched_indexes == [0, 2]
+
+
+def test_load_easter_egg_objects_creates_updates_and_audits_only_changes(tmp_path):
+    db = _memory_session()
+    path = tmp_path / "eggs.json"
+    try:
+        path.write_text(
+            json.dumps(
+                [
+                    {
+                        "key": "hidden-bell",
+                        "name": "暗号铃",
+                        "emoji": "🔔",
+                        "type": "item",
+                        "description": "只有手工配方会唤醒的铃。",
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        result = load_easter_egg_objects(db, path)
+        db.commit()
+        assert result == {"created": 1, "updated": 0, "unchanged": 0}
+        obj = db.scalar(select(GameObject).where(GameObject.name == "暗号铃"))
+        assert obj is not None
+        assert obj.source == EASTER_EGG_SOURCE
+        assert obj.source_key == "easter_egg:hidden-bell"
+        assert obj.first_discoverer_id is None
+        assert db.scalar(select(func.count(AdminAudit.id)).where(AdminAudit.action == "load_easter_egg_object")) == 1
+
+        assert load_easter_egg_objects(db, path) == {"created": 0, "updated": 0, "unchanged": 1}
+        db.commit()
+        assert db.scalar(select(func.count(AdminAudit.id)).where(AdminAudit.action == "load_easter_egg_object")) == 1
+
+        path.write_text(
+            json.dumps(
+                [
+                    {
+                        "key": "hidden-bell",
+                        "name": "暗号铃",
+                        "emoji": "🛎️",
+                        "type": "item",
+                        "description": "更新后的彩蛋铃。",
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        assert load_easter_egg_objects(db, path) == {"created": 0, "updated": 1, "unchanged": 0}
+        db.commit()
+        db.refresh(obj)
+        assert obj.emoji == "🛎️"
+        assert obj.description == "更新后的彩蛋铃。"
+        assert db.scalar(select(func.count(AdminAudit.id)).where(AdminAudit.action == "load_easter_egg_object")) == 2
+    finally:
+        db.close()
+
+
+def test_load_easter_egg_objects_rejects_invalid_json_shape(tmp_path):
+    db = _memory_session()
+    path = tmp_path / "bad-eggs.json"
+    try:
+        path.write_text(json.dumps({"key": "not-list"}, ensure_ascii=False), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_easter_egg_objects(db, path)
+
+        path.write_text(
+            json.dumps([{"key": "bad-creature", "name": "缺字段生物", "emoji": "🐉", "type": "creature"}], ensure_ascii=False),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            load_easter_egg_objects(db, path)
+    finally:
+        db.close()

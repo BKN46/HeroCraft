@@ -5,6 +5,7 @@ import { cacheRecipe, deleteCachedObject, exportDiscovery, readCachedRecipe, rea
 import {
   categoryFilterToTabId,
   categoryTabIdToFilter,
+  autoCategoryCost,
   createObjectGroup,
   filterObjects,
   isObjectUsable,
@@ -170,7 +171,8 @@ export function CraftPanel({
   const selectedBannedObject = slots.map(slotObject).find((item): item is GameObject => Boolean(item?.is_banned));
   const plazaSlotCount = slots.filter((slot) => slot?.source.kind === "plaza").length;
   const hasPlazaSlot = plazaSlotCount > 0;
-  const craftDisabled = !slots[0] || !slots[1] || busy || user.stamina <= 0 || Boolean(selectedBannedObject);
+  const availableStamina = user.stamina + user.stamina_reserve;
+  const craftDisabled = !slots[0] || !slots[1] || busy || availableStamina <= 0 || Boolean(selectedBannedObject);
 
   useEffect(() => {
     activeRef.current = active;
@@ -506,6 +508,8 @@ export function CraftPanel({
     () => selectedObjects.filter((object) => !isProtectedInitialObject(object)),
     [selectedObjects]
   );
+  const autoCategoryEvaluatedCount = useMemo(() => objects.filter(isObjectUsable).length, [objects]);
+  const autoCategoryCostDiamonds = autoCategoryCost(autoCategoryEvaluatedCount);
 
   async function openDetail(object: GameObject) {
     const requestId = detailRequestId.current + 1;
@@ -851,7 +855,7 @@ export function CraftPanel({
       setAutoCategoryError("分类要求不能超过 50 个字符");
       return;
     }
-    if (user.diamonds < 1000) {
+    if (user.diamonds < autoCategoryCostDiamonds) {
       setAutoCategoryError("钻石不足");
       return;
     }
@@ -993,7 +997,7 @@ export function CraftPanel({
       setManualResultActive(true);
       return;
     }
-    if (user.stamina <= 0) {
+    if (availableStamina <= 0) {
       setResultText("体力不足");
       setResultKind("failed");
       setManualResultActive(true);
@@ -1238,7 +1242,7 @@ export function CraftPanel({
             </button>
             <button className={busy ? "combine-button busy" : "combine-button"} onClick={craft} disabled={craftDisabled}>
               {busy ? <LoaderCircle size={20} className="spin-icon" /> : <FlaskConical size={20} />}
-              {busy ? `${craftActionLabel}中` : selectedBannedObject ? "对象封禁" : user.stamina <= 0 ? "体力不足" : craftActionLabel}
+              {busy ? `${craftActionLabel}中` : selectedBannedObject ? "对象封禁" : availableStamina <= 0 ? "体力不足" : craftActionLabel}
             </button>
             <button
               className="icon-button"
@@ -1639,16 +1643,21 @@ export function CraftPanel({
               />
             </label>
             <div className="sync-confirm-stats auto-category-stats">
-              <span>消耗 <strong>1000</strong> 钻石</span>
+              <span>预计消耗 <strong>{autoCategoryCostDiamonds}</strong> 钻石</span>
+              <span>对象 <strong>{autoCategoryEvaluatedCount}</strong> 个</span>
               <span>当前 <strong>{user.diamonds}</strong> 钻石</span>
             </div>
-            {user.diamonds < 1000 && <p className="form-error">钻石不足，无法使用 AI 分类。</p>}
+            {user.diamonds < autoCategoryCostDiamonds && <p className="form-error">钻石不足，无法使用 AI 分类。</p>}
             {autoCategoryError && <p className="form-error">{autoCategoryError}</p>}
             <div className="confirm-dialog-actions">
               <button className="text-button" onClick={closeAutoCategoryDialog} disabled={autoCategorizing}>
                 取消
               </button>
-              <button className="primary-button" onClick={() => void submitAutoCategory()} disabled={autoCategorizing || user.diamonds < 1000}>
+              <button
+                className="primary-button"
+                onClick={() => void submitAutoCategory()}
+                disabled={autoCategorizing || user.diamonds < autoCategoryCostDiamonds}
+              >
                 {autoCategorizing ? <LoaderCircle size={18} className="spin-icon" /> : <Sparkles size={18} />}
                 {autoCategorizing ? "分类中" : "开始分类"}
               </button>

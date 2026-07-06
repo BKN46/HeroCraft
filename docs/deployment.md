@@ -118,14 +118,20 @@ HEROCRAFT_LLM_MODEL=deepseek-v4-pro
 HEROCRAFT_ADMIN_LOGIN=admin
 HEROCRAFT_ADMIN_PASSWORD=<bootstrap-password>
 HEROCRAFT_ADMIN_NICKNAME=管理员
+HEROCRAFT_RANKED_REMATCH_COOLDOWN_SECONDS=1800
 HEROCRAFT_DB_POOL_SIZE=40
 HEROCRAFT_DB_MAX_OVERFLOW=40
 HEROCRAFT_DB_POOL_TIMEOUT=20
 HEROCRAFT_DB_POOL_RECYCLE=1800
 HEROCRAFT_DB_IDLE_TX_TIMEOUT_MS=60000
 HEROCRAFT_DB_STATEMENT_TIMEOUT_MS=30000
+HEROCRAFT_EASTER_EGG_OBJECTS_PATH=/ssd/herocraft/backend/app/data/easter_egg_objects.json
 VITE_API_BASE_URL=/api
 ```
+
+后台调度器默认启用；其中自动平衡任务默认每 6 小时分析过去 6 小时排位战斗。需要暂停时设置 `HEROCRAFT_AUTO_BALANCE_ENABLED=false`，需要调整节奏时使用 `HEROCRAFT_AUTO_BALANCE_INTERVAL_SECONDS` 和 `HEROCRAFT_AUTO_BALANCE_WINDOW_SECONDS`。竞技重复对手冷却默认 1800 秒，可通过 `HEROCRAFT_RANKED_REMATCH_COOLDOWN_SECONDS` 调整；该冷却不影响休闲战斗。
+
+彩蛋对象 JSON 默认读取仓库内 `backend/app/data/easter_egg_objects.json`，生产也可以把 `HEROCRAFT_EASTER_EGG_OBJECTS_PATH` 指到受运维管理的外部文件。后端启动时会按该文件覆盖 `source=easter_egg` 对象字段。
 
 不要把生产 `.env` 提交到仓库。`HEROCRAFT_SECRET_KEY` 更换会让旧登录 cookie 失效。`HEROCRAFT_DB_*` 连接池和 Postgres 超时参数只影响 PostgreSQL 部署；SQLite 保持原有连接行为。
 

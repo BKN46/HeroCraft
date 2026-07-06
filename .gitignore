@@ -15,6 +15,8 @@ venv/
 # Local databases and generated runtime data
 data/
 backend/data/
+!backend/app/data/
+!backend/app/data/easter_egg_objects.json
 backend/.venv/
 tools/output/
 

@@ -8,9 +8,15 @@ import type {
   DailyContestSubmitResponse,
   DailyContestTodayResponse,
   AdminDailyContestUpdateResponse,
+  AdminObjectListResponse,
+  AdminObjectUpdatePayload,
+  AdminOverview,
+  AdminGrantObjectResponse,
   AdminPlayerActionResponse,
   Friend,
   AdminRecipeListResponse,
+  AdminRecipe,
+  AdminRecipeCreatePayload,
   AdminCodeBatch,
   AdminAuditListResponse,
   AdminMetrics,
@@ -139,6 +145,10 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ old_password, new_password })
     }, options),
+  resetObjects: (options?: ApiRequestOptions) =>
+    request<{ user: User }>("/auth/reset-objects", {
+      method: "POST"
+    }, options),
   objects: (params = "", options?: ApiRequestOptions) => request<ObjectListResponse>(`/objects/mine${params}`, {}, options),
   objectDetail: (objectId: number, options?: ApiRequestOptions) => request<ObjectDetail>(`/objects/${objectId}`, {}, options),
   objectCategories: (options?: ApiRequestOptions) => request<ObjectCategory[]>("/object-categories", {}, options),
@@ -262,19 +272,30 @@ export const api = {
       body: JSON.stringify({ batch, count, reward_diamonds, note })
     }, options),
   adminCodeBatches: (options?: ApiRequestOptions) => request<AdminCodeBatch[]>("/admin/codes/batches", {}, options),
+  adminOverview: (options?: ApiRequestOptions) => request<AdminOverview>("/admin/overview", {}, options),
   adminRecipes: (params = "", options?: ApiRequestOptions) => request<AdminRecipeListResponse>(`/admin/recipes${params}`, {}, options),
+  adminCreateRecipe: (payload: AdminRecipeCreatePayload, options?: ApiRequestOptions) =>
+    request<AdminRecipe>(`/admin/recipes`, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }, options),
+  adminUpdateRecipe: (recipeId: number, payload: { result_object_id?: number | null; failed?: boolean; failure_reason?: string | null }, options?: ApiRequestOptions) =>
+    request<AdminRecipe>(`/admin/recipes/${recipeId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload)
+    }, options),
   adminFailRecipe: (recipeId: number, failure_reason: string, options?: ApiRequestOptions) =>
-    request(`/admin/recipes/${recipeId}`, {
+    request<AdminRecipe>(`/admin/recipes/${recipeId}`, {
       method: "PATCH",
       body: JSON.stringify({ failed: true, failure_reason })
     }, options),
   adminRegenerateRecipe: (recipeId: number, options?: ApiRequestOptions) =>
-    request(`/admin/recipes/${recipeId}/regenerate`, {
+    request<{ recipe: AdminRecipe; first_discovery: boolean }>(`/admin/recipes/${recipeId}/regenerate`, {
       method: "POST"
     }, options),
   adminUpdateObject: (
     objectId: number,
-    payload: { is_banned?: boolean; ban_reason?: string | null },
+    payload: AdminObjectUpdatePayload,
     options?: ApiRequestOptions
   ) =>
     request<GameObject>(`/admin/objects/${objectId}`, {
@@ -290,10 +311,26 @@ export const api = {
       body: JSON.stringify(payload)
     }, options),
   adminPlayers: (params = "", options?: ApiRequestOptions) => request<AdminPlayerListResponse>(`/admin/players${params}`, {}, options),
+  adminObjects: (params = "", options?: ApiRequestOptions) => request<AdminObjectListResponse>(`/admin/objects${params}`, {}, options),
   adminAddPlayerDiamonds: (userId: number, amount: number, note?: string, options?: ApiRequestOptions) =>
     request<AdminPlayerActionResponse>(`/admin/players/${userId}/diamonds`, {
       method: "POST",
       body: JSON.stringify({ amount, note })
+    }, options),
+  adminGrantPlayerObject: (userId: number, object_id: number, note?: string, options?: ApiRequestOptions) =>
+    request<AdminGrantObjectResponse>(`/admin/players/${userId}/objects`, {
+      method: "POST",
+      body: JSON.stringify({ object_id, note })
+    }, options),
+  adminSetPlayerBan: (userId: number, is_banned: boolean, note?: string, options?: ApiRequestOptions) =>
+    request<AdminPlayerActionResponse>(`/admin/players/${userId}/ban`, {
+      method: "PATCH",
+      body: JSON.stringify({ is_banned, note })
+    }, options),
+  adminUpdatePlayerNickname: (userId: number, nickname: string, options?: ApiRequestOptions) =>
+    request<AdminPlayerActionResponse>(`/admin/players/${userId}/nickname`, {
+      method: "PATCH",
+      body: JSON.stringify({ nickname })
     }, options),
   adminResetPlayerPassword: (userId: number, new_password: string, options?: ApiRequestOptions) =>
     request<AdminPlayerActionResponse>(`/admin/players/${userId}/password/reset`, {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  autoCategoryCost,
   categoryFilterToTabId,
   createObjectGroup,
   expectedLoadoutMembers,
@@ -125,6 +126,17 @@ describe("filterObjects", () => {
         currentUserId: 42
       }).map((item) => item.id)
     ).toEqual([2]);
+  });
+});
+
+describe("autoCategoryCost", () => {
+  it("prices auto classification by evaluated object count tiers", () => {
+    expect(autoCategoryCost(0)).toBe(1000);
+    expect(autoCategoryCost(1999)).toBe(1000);
+    expect(autoCategoryCost(2000)).toBe(2000);
+    expect(autoCategoryCost(2999)).toBe(2000);
+    expect(autoCategoryCost(3000)).toBe(3000);
+    expect(autoCategoryCost(4000)).toBe(4000);
   });
 });
 

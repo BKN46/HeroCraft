@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from ..config import settings
 from ..db import session_scope
+from .auto_balance import run_auto_balance_once
 from .consistency import combined_consistency_report
 from .metrics import increment
 from .runtime_logging import log_event, log_exception_event
@@ -55,6 +56,13 @@ def consistency_check_job() -> None:
             errors=report.errors[:5],
             warnings=report.warnings[:5],
         )
+
+
+def auto_balance_job() -> None:
+    if not settings.auto_balance_enabled:
+        log_event(logging.INFO, "task.auto_balance_skipped", reason="disabled")
+        return
+    run_auto_balance_once()
 
 
 @dataclass(frozen=True)
@@ -128,6 +136,11 @@ def create_task_manager() -> ScheduledTaskManager:
                 name="consistency_check",
                 interval_seconds=settings.consistency_check_interval_seconds,
                 callback=consistency_check_job,
+            ),
+            ScheduledJob(
+                name="auto_balance",
+                interval_seconds=settings.auto_balance_interval_seconds,
+                callback=auto_balance_job,
             ),
         ]
     )

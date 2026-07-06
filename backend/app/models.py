@@ -54,8 +54,10 @@ class User(Base):
     battle_chances: Mapped[int] = mapped_column(Integer, default=5)
     battle_chances_date: Mapped[date] = mapped_column(Date, default=date.today)
     stamina: Mapped[int] = mapped_column(Integer, default=30)
+    stamina_reserve: Mapped[int] = mapped_column(Integer, default=0)
     stamina_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     diamonds: Mapped[int] = mapped_column(Integer, default=0)
+    object_storage_bonus: Mapped[int] = mapped_column(Integer, default=0)
     sync_count: Mapped[int] = mapped_column(Integer, default=0)
     sync_count_date: Mapped[date] = mapped_column(Date, default=date.today)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -69,6 +71,8 @@ class GameObject(Base):
     __table_args__ = (
         UniqueConstraint("name", "type", name="uq_object_name_type"),
         Index("ix_objects_type_name", "type", "name"),
+        Index("ix_objects_source", "source"),
+        Index("ix_objects_source_key_unique", "source_key", unique=True),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -80,6 +84,8 @@ class GameObject(Base):
     background: Mapped[str | None] = mapped_column(String(20), nullable=True)
     specialty: Mapped[str | None] = mapped_column(String(120), nullable=True)
     weakness: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    source: Mapped[str] = mapped_column(String(24), default="llm")
+    source_key: Mapped[str | None] = mapped_column(String(120), nullable=True)
     is_banned: Mapped[bool] = mapped_column(Boolean, default=False)
     ban_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     banned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -243,7 +249,7 @@ class Battle(Base):
     defender_snapshot: Mapped[str] = mapped_column(Text)
     environment: Mapped[str] = mapped_column(String(80))
     weather: Mapped[str] = mapped_column(String(80))
-    winner_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    winner_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
     summary: Mapped[str] = mapped_column(String(500))
     attacker_elo_before: Mapped[int | None] = mapped_column(Integer, nullable=True)
     attacker_elo_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -255,6 +261,33 @@ class Battle(Base):
     trophy_object_id: Mapped[int | None] = mapped_column(ForeignKey("objects.id"), nullable=True)
     trophy_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class BattleBalanceAdjustment(Base):
+    __tablename__ = "battle_balance_adjustments"
+    __table_args__ = (
+        UniqueConstraint("target_key", name="uq_battle_balance_adjustments_target_key"),
+        Index("ix_battle_balance_adjustments_status_expires", "status", "expires_at"),
+        Index("ix_battle_balance_adjustments_target_type", "target_type"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    target_type: Mapped[str] = mapped_column(String(16))
+    target_key: Mapped[str] = mapped_column(String(160), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    last_decision: Mapped[str] = mapped_column(String(24), default="soft_adjust")
+    adjustment_note: Mapped[str] = mapped_column(Text)
+    reason: Mapped[str] = mapped_column(Text)
+    hit_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_stats_json: Mapped[str] = mapped_column(Text, default="{}")
+    llm_raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_window_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source_window_end: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_flagged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    object_adjusted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class Season(Base):

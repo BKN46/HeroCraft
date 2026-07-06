@@ -8,6 +8,7 @@ import {
   listCachedObjects,
   localRecipeKey,
   readCachedRecipe,
+  replaceCachedObjects,
   readMeta,
   readObjectFavorites,
   writeMeta,
@@ -173,6 +174,20 @@ describe("IndexedDB object cache", () => {
     await deleteCachedObject(stormBlade.id);
 
     expect(await listCachedObjects()).toEqual([water]);
+  });
+
+  it("replaces the whole cached object set", async () => {
+    await cacheObjects([stormBlade, water]);
+    await replaceCachedObjects([water]);
+
+    expect(await listCachedObjects()).toEqual([water]);
+  });
+
+  it("clears cached objects when replacing with an empty set", async () => {
+    await cacheObjects([stormBlade, water]);
+    await replaceCachedObjects([]);
+
+    expect(await listCachedObjects()).toEqual([]);
   });
 
   it("allows empty cache writes without creating rows", async () => {

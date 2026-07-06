@@ -48,6 +48,7 @@ http://localhost:8000/docs
 - 每 10 分钟刷新 Solo/小队排行榜缓存。
 - 每小时执行当前赛季维护，归档旧 active 赛季并在需要时重置 ELO。
 - 每 30 分钟执行 bitmap/发现事件与 recipe cache/SQLite 一致性检查。
+- 每 6 小时分析过去 6 小时有 ELO 的排位战斗，筛选高胜率生物、装备和生物+装备配置，并通过 LLM 写入可过期平衡备注或重复命中后的对象字段收紧。
 
 可通过环境变量调整：
 
@@ -56,6 +57,18 @@ HEROCRAFT_BACKGROUND_TASKS_ENABLED=true
 HEROCRAFT_LEADERBOARD_REFRESH_INTERVAL_SECONDS=600
 HEROCRAFT_SEASON_MAINTENANCE_INTERVAL_SECONDS=3600
 HEROCRAFT_CONSISTENCY_CHECK_INTERVAL_SECONDS=1800
+HEROCRAFT_RANKED_REMATCH_COOLDOWN_SECONDS=1800
+HEROCRAFT_AUTO_BALANCE_ENABLED=true
+HEROCRAFT_AUTO_BALANCE_INTERVAL_SECONDS=21600
+HEROCRAFT_AUTO_BALANCE_WINDOW_SECONDS=21600
+HEROCRAFT_AUTO_BALANCE_MIN_APPEARANCES=8
+HEROCRAFT_AUTO_BALANCE_MIN_DISTINCT_OPPONENTS=4
+HEROCRAFT_AUTO_BALANCE_WIN_RATE_THRESHOLD=0.75
+HEROCRAFT_AUTO_BALANCE_MAX_CANDIDATES=30
+HEROCRAFT_AUTO_BALANCE_MAX_ADJUSTMENTS=10
+HEROCRAFT_AUTO_BALANCE_NOTE_TTL_SECONDS=259200
+HEROCRAFT_AUTO_BALANCE_ESCALATION_FLAGS=3
+HEROCRAFT_AUTO_BALANCE_OBJECT_COOLDOWN_SECONDS=604800
 HEROCRAFT_LOG_LEVEL=INFO
 ```
 
@@ -180,6 +193,14 @@ python tools/review_objects.py --dry-run --no-llm --output-json tools/output/obj
 
 如果要补 LLM 复核，使用 `--limit`/`--offset` 分片在低峰期跑，并保留每片报告。
 
+## 日赛运营
+
+日赛投稿资格与排序由 LLM 评审。当前 prompt 会把“日常用品”按普通生活语境审慎处理，并要求拒绝缺少自洽依据的粗暴定语累加对象；不要额外用本地词表批量封禁对象，除非对象本身命中内容安全或运营明确要全局封禁。
+
+日赛评审若因 LLM 返回内容未通过 schema 或简体中文等 validation 校验而失败，玩家提交接口会返回 502，并在 `detail` 中展示校验原因；这类失败不写提交记录、不消耗今日日赛次数。评审说明仍要求以简体中文为主，但允许 `iPhone`、`NASA`、`OpenAI` 这类对象名、品牌、作品名、角色名、地点名或术语缩写保留英文原文。
+
+如果今日主题或榜单已经被不合理对象污染，优先使用后台“日赛主题”表单保存一个新主题。该接口为 `PATCH /api/admin/daily-contest/today`，保存后会清空今日所有提交和前五榜单，所有玩家日赛提交次数自然恢复为 3 次，并写入 `update_daily_contest` 审计。
+
 装备词条补齐工具会为既有 `equipment` 补充 `background`、`specialty`、`weakness`。默认 scope 为已使用装备，即当前阵容装备和历史战斗快照中出现过的装备；其余旧装备会在未来参战前由战斗预检懒加载补齐。工具使用当前 LLM/mock 配置，正式写入前默认自动备份数据库，写入 `equipment_enrichment` 审计。
 
 预演报告：
@@ -198,6 +219,25 @@ python backend/scripts/check_consistency.py
 ```
 
 如果已经人工备份过，可加 `--skip-backup`；如需分片可加 `--limit`/`--offset`，如需覆盖已有运营编辑字段才使用 `--overwrite`。测试或 CI 可用 `HEROCRAFT_LLM_MOCK=true` 走确定性 mock 补齐。
+
+神话级尺度归池工具会扫描未封禁、`background=幻想` 的生物对象，若其文本呈现宇宙/法则/因果/命运/创灭等尺度并带绝对掌控、重塑、逆转、斩断、凌驾等表达，则提升到 `background=神话`。工具不改名称、描述、特长、弱点、发现记录、配方、分类、阵容或战斗历史，正式写入前默认自动备份数据库，写入 `promote_mythic_scale_creature_background` 审计。
+
+预演报告：
+
+```bash
+cd /ssd/herocraft
+python tools/promote_mythic_scale_creatures.py --output-json tools/output/mythic_scale_promote_latest.json
+```
+
+正式归池：
+
+```bash
+cd /ssd/herocraft
+python tools/promote_mythic_scale_creatures.py --apply --output-json tools/output/mythic_scale_promote_latest.json
+python backend/scripts/check_consistency.py
+```
+
+如果已经人工备份过，可加 `--skip-backup`；如需分片可加 `--limit`/`--offset`。审计查询 action 为 `promote_mythic_scale_creature_background`。
 
 玩家昵称审查工具会扫描 `users.nickname`，复用当前色情/性化内容与中国政治敏感内容规则。命中后会把昵称改成随机安全昵称，并同步对象首发现者、日赛提交等公开展示快照；私信、战斗摘要、审计详情等自由文本不做替换。正式执行前默认自动备份数据库。
 
@@ -226,22 +266,27 @@ python tools/object_cluster_map.py \
 当前 smoke 测试覆盖：
 
 - 注册后获得水、火、土、风。
+- 账号对象进度重置会回到水、火、土、风，清空分类/偏好/广场展示/阵容，并保留体力、对战次数、ELO、钻石和同步次数。
 - 注册会初始化最后登录时间，登录会刷新最后登录时间，管理员玩家摘要可查看该字段。
 - A+B 与 B+A 命中同一合成结果。
 - 缓存命中不重新生成新对象。
 - 合成出装备与生物后保存 Solo 阵容。
-- 两个玩家异步竞技战斗并更新 ELO。
+- 两个玩家异步竞技战斗并更新 ELO；竞技匹配短时间内不重复同模式同背景池对手，休闲匹配不受该冷却影响。
 - 当前赛季榜单快照、管理员手动刷新、旧赛季归档与 ELO 重置。
-- 管理员合成数据库浏览、标记失败、重新生成并同步缓存。
+- 管理员运营概览、合成数据库搜索、对象搜索/手动编辑、配方标记失败、重新生成并同步缓存。
+- 彩蛋对象从 `backend/app/data/easter_egg_objects.json` 启动加载，也可通过 `HEROCRAFT_EASTER_EGG_OBJECTS_PATH` 指向外部 JSON；JSON 是彩蛋事实源，重启会覆盖同 key 或同名同类型对象字段。彩蛋只通过管理员手工配方或后台发放进入玩家资产。
+- 管理员可手动新增/修改配方并立即同步 recipe cache；可给玩家发放已有未封禁对象，发放会写 bitmap、发现记录 `admin_grant` 和审计，且不受对象库容量上限限制。
 - 管理员可撤下广场展示，撤下会写入审计日志且不删除历史广场合成记录。
 - 对象内容审查工具可封禁并清理色情/性化和中国政治敏感对象，同时保持全局对象 ID 连续。
 - 兑换码批次备注、查询、单码/整批禁用、重复/过期兑换失败。
 - 好友切磋、战斗详情权限、消息已读、未发现对象反作弊校验。
-- 管理员玩家搜索、审计日志查询、一致性检查和 SQLite 备份脚本。
+- 管理员玩家搜索、封禁/解封、改昵称、审计日志查询、一致性检查和 SQLite 备份脚本。
 - 管理员运行指标快照，包括 HTTP 状态段、LLM 调用、合成缓存、战斗计数和 DB 连接池状态。
 - 战斗前会检查封禁对象，并对明显低估的生物背景执行自动纠偏，写入 `battle_background_correction` 审计；参战旧装备如果缺背景/特长/弱点，会先补齐并写入 `equipment_enrichment` 审计，再进入战斗快照与降权判定。
+- 幻想生物若呈现宇宙法则、因果命运、创世灭世、无限全能等神话级尺度，会在生成校验或战斗前纠偏中归入神话池；历史数据可用神话级尺度归池工具批量处理。
+- 自动平衡任务会把 active 且未过期的 `battle_balance_adjustments` 注入后续战斗 snapshot，LLM 判斗必须按当前版本平衡约束处理。
 - 战斗环境/天气由战斗 LLM 按双方阵容画风生成；mock 模式使用确定性环境/天气。
-- 休闲战斗不改变 ELO，战斗 LLM 判定失败会回滚次数扣减与战斗写入；战斗前背景纠偏属于审查结果，会保留审计和对象背景更新。
+- 休闲战斗不改变 ELO，战斗 LLM 判定失败会回滚次数扣减与战斗写入；战斗可判平局，平局 `winner_user_id` 为空，竞技平局按 0.5 分结算 ELO 且不发战利品；战斗前背景纠偏属于审查结果，会保留审计和对象背景更新。
 - 同一玩家参与的战斗写入会按用户 ID 加锁串行化，防止并发发起时重复消耗或 ELO 覆盖。
 - 对象 ID 必须保持 1 到 2,000,000 范围内连续；一致性检查发现 ID 缺口或越界会失败。
 - 并发相同合成只允许一次 LLM 生成；SQLite 提交成功后才刷新内存配方缓存。
@@ -255,8 +300,34 @@ python tools/object_cluster_map.py \
 - 运营查询相关模型索引声明。
 - 每日战斗/同步次数重置。
 - bitmap set/has、重复设置、发现 ID 解析和范围校验。
-- 前端 IndexedDB 对象缓存、meta 读写和发现数据导出。
+- 前端 IndexedDB 对象缓存、全量替换、meta 读写和发现数据导出。
 - 前端对象类型/名称筛选与 Solo/小队阵容合法性规则。
+
+## 自动平衡排障
+
+自动平衡只统计有 ELO 的排位战斗；休闲、好友、神话池无 ELO 战斗不会进入候选。LLM 失败会写 `auto_balance_review_failed` 审计并跳过本轮，不影响战斗服务。
+
+```sql
+-- 查看当前生效的平衡备注
+select target_type, target_key, last_decision, hit_count, expires_at, adjustment_note
+from battle_balance_adjustments
+where status = 'active' and expires_at > now()
+order by updated_at desc;
+
+-- 查看自动平衡审计
+select action, target, detail_json, created_at
+from admin_audits
+where action in ('auto_balance_soft_adjust', 'auto_balance_object_adjust', 'auto_balance_review_failed')
+order by created_at desc
+limit 50;
+
+-- 手动停用某个目标的软约束
+update battle_balance_adjustments
+set status = 'disabled', updated_at = now()
+where target_key = 'creature:123';
+```
+
+对象字段自动收紧只会改 `objects.specialty` 和 `objects.weakness`。如需回滚，从 `auto_balance_object_adjust` 审计的 `old_specialty`/`old_weakness` 恢复对应对象，并将该 `target_key` 的 `status` 改为 `disabled` 或把 `expires_at` 调到过去。
 
 ## 数据库连接池排障
 

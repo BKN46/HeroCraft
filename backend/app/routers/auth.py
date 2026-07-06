@@ -13,10 +13,10 @@ from ..schemas import AuthRequest, AuthResponse, ChangePasswordRequest, Register
 from ..security import clear_auth_cookie, get_current_user, hash_password, set_auth_cookie, verify_password
 from ..services.bootstrap import grant_initial_objects
 from ..services.battle import elo_ratings_payload, reset_daily_counters
-from ..services.economy import STAMINA_MAX, settle_stamina, stamina_next_recovery_at
+from ..services.economy import STAMINA_MAX, STAMINA_RESERVE_MAX, settle_stamina, stamina_next_recovery_at, stamina_reserve_next_recovery_at
 from ..services.client_ip import client_ip_from_request
 from ..services.nickname_review import validate_player_nickname
-from ..services.player_objects import PLAYER_OBJECT_STORAGE_LIMIT, player_object_count
+from ..services.player_objects import object_storage_limit, player_object_count, reset_player_objects
 from .objects import SYNC_DAILY_LIMIT
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -40,9 +40,12 @@ def user_public(db: Session, user: User) -> UserPublic:
         stamina=user.stamina,
         stamina_max=STAMINA_MAX,
         stamina_next_recovery_at=stamina_next_recovery_at(user),
+        stamina_reserve=user.stamina_reserve,
+        stamina_reserve_max=STAMINA_RESERVE_MAX,
+        stamina_reserve_next_recovery_at=stamina_reserve_next_recovery_at(user),
         diamonds=user.diamonds,
         object_storage_count=player_object_count(db, user.id),
-        object_storage_limit=PLAYER_OBJECT_STORAGE_LIMIT,
+        object_storage_limit=object_storage_limit(user),
         created_at=user.created_at,
         last_login_at=user.last_login_at,
     )
@@ -70,6 +73,7 @@ def register(
         password_hash=hash_password(payload.password),
         battle_chances_date=date.today(),
         stamina=STAMINA_MAX,
+        stamina_reserve=0,
         stamina_updated_at=now,
         diamonds=0,
         sync_count_date=date.today(),
@@ -98,6 +102,9 @@ def login(
     user = db.scalar(select(User).where(User.login == payload.login.lower()))
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登录名或密码错误")
+    if user.is_banned:
+        clear_auth_cookie(response)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="账号已被限制")
     user.last_login_at = utcnow()
     login_ip = client_ip_from_request(request)
     if login_ip is not None:
@@ -149,3 +156,10 @@ def change_password(
     user.password_hash = hash_password(payload.new_password)
     db.commit()
     return {"ok": True}
+
+
+@router.post("/reset-objects", response_model=AuthResponse)
+def reset_objects(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> AuthResponse:
+    reset_player_objects(db, user)
+    db.commit()
+    return AuthResponse(user=user_public(db, user))

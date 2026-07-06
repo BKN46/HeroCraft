@@ -88,7 +88,7 @@ export function ObjectGrid({
     }
     return nextItems;
   }, [displayItems, objects, showDictionaryGroups]);
-  const virtualized = objects.length >= VIRTUAL_LIST_THRESHOLD && !reorderMode;
+  const virtualized = objects.length >= VIRTUAL_LIST_THRESHOLD;
 
   useEffect(() => {
     if (!virtualized) return;

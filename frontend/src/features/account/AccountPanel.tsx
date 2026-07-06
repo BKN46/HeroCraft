@@ -1,4 +1,4 @@
-import { KeyRound, Save } from "lucide-react";
+import { KeyRound, RotateCcw, Save } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { api } from "../../api";
 import { DESKTOP_OBJECT_CARD_SCALE_STORAGE_KEY, MAX_OBJECT_CARD_SCALE, MIN_OBJECT_CARD_SCALE, MOBILE_OBJECT_CARD_SCALE_STORAGE_KEY, clamp, eloPairText, errorText, rankedBackgrounds } from "../../shared/common";
@@ -11,6 +11,7 @@ export function AccountPanel({
   onMobileObjectCardScaleChanged,
   onDesktopObjectCardScaleChanged,
   onUserChanged,
+  onObjectsReset,
   onToast
 }: {
   user: User;
@@ -19,6 +20,7 @@ export function AccountPanel({
   onMobileObjectCardScaleChanged: (scale: number) => void;
   onDesktopObjectCardScaleChanged: (scale: number) => void;
   onUserChanged: (user: User) => void;
+  onObjectsReset: (user: User) => Promise<void> | void;
   onToast: (message: string) => void;
 }) {
   const [nickname, setNickname] = useState(user.nickname);
@@ -27,8 +29,10 @@ export function AccountPanel({
   const [confirmPassword, setConfirmPassword] = useState("");
   const [profileError, setProfileError] = useState("");
   const [passwordError, setPasswordError] = useState("");
+  const [resetError, setResetError] = useState("");
   const [profileLoading, setProfileLoading] = useState(false);
   const [passwordLoading, setPasswordLoading] = useState(false);
+  const [resetLoading, setResetLoading] = useState(false);
 
   useEffect(() => {
     setNickname(user.nickname);
@@ -70,6 +74,22 @@ export function AccountPanel({
     }
   }
 
+  async function resetObjectProgress() {
+    setResetError("");
+    const confirmed = window.confirm("重置对象进度后仅保留水、火、土、风，阵容、分类和广场展示也会清空。体力、对战次数、ELO和钻石不变。确定继续？");
+    if (!confirmed) return;
+    setResetLoading(true);
+    try {
+      const response = await api.resetObjects();
+      await onObjectsReset(response.user);
+      onToast("对象进度已重置");
+    } catch (err) {
+      setResetError(errorText(err));
+    } finally {
+      setResetLoading(false);
+    }
+  }
+
   function changeObjectCardScale(storageKey: string, onChanged: (scale: number) => void, rawValue: string) {
     const nextScale = clamp(Number(rawValue) / 100, MIN_OBJECT_CARD_SCALE, MAX_OBJECT_CARD_SCALE);
     onChanged(nextScale);
@@ -108,7 +128,7 @@ export function AccountPanel({
               <span key={background}>{eloPairText(user, background)}</span>
             ))}
             <span>钻石 {user.diamonds}</span>
-            <span>体力 {user.stamina}/{user.stamina_max}</span>
+            <span>体力 {user.stamina}/{user.stamina_max} · 储备 {user.stamina_reserve}/{user.stamina_reserve_max}</span>
             <span>战斗次数 {user.battle_chances}</span>
           </div>
           {profileError && <p className="form-error">{profileError}</p>}
@@ -200,8 +220,19 @@ export function AccountPanel({
             重置显示偏好
           </button>
         </section>
+
+        <section className="account-panel">
+          <h3>对象进度</h3>
+          <div className="account-stat-row">
+            <span>仓库 {user.object_storage_count}/{user.object_storage_limit}</span>
+          </div>
+          {resetError && <p className="form-error">{resetError}</p>}
+          <button className="danger-button" onClick={() => void resetObjectProgress()} disabled={resetLoading}>
+            <RotateCcw size={18} />
+            {resetLoading ? "重置中" : "重置对象进度"}
+          </button>
+        </section>
       </div>
     </section>
   );
 }
-

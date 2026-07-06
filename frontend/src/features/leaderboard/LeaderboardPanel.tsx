@@ -75,7 +75,7 @@ export function LeaderboardPanel() {
       <div className="action-row">
         <button className="icon-text-button" onClick={() => void reload()} disabled={loading}>
           <RefreshCcw size={16} className={loading ? "spin-icon" : ""} />
-          {loading ? "刷新中" : "刷新"}
+          {loading ? "读取中" : "重新读取"}
         </button>
         {generatedAt && <span className="muted">更新：{new Date(generatedAt).toLocaleString()}</span>}
       </div>
@@ -83,7 +83,7 @@ export function LeaderboardPanel() {
       {currentRank && (
         <div className="current-rank">
           <strong>我的{background}排名 #{currentRank.rank || "-"}</strong>
-          <span>{currentRank.elo} · {currentRank.wins}胜 {currentRank.losses}负</span>
+          <span>{currentRank.elo} · {currentRank.wins}胜 {currentRank.draws}平 {currentRank.losses}负</span>
         </div>
       )}
       {loading && <LoadingState label="刷新榜单" />}
@@ -94,11 +94,10 @@ export function LeaderboardPanel() {
             <strong>{entry.rank}</strong>
             <span>{entry.nickname}</span>
             <em>{entry.elo}</em>
-            <small>{entry.wins}胜 {entry.losses}负</small>
+            <small>{entry.wins}胜 {entry.draws}平 {entry.losses}负</small>
           </div>
         ))}
       </div>
     </section>
   );
 }
-

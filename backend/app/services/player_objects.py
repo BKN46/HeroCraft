@@ -4,14 +4,37 @@ import json
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
-from ..models import GameObject, Loadout, ObjectCategoryAssignment, PlayerDiscovery, PlazaDisplay, User
+from ..models import (
+    GameObject,
+    Loadout,
+    ObjectCategory,
+    ObjectCategoryAssignment,
+    PlayerBitmap,
+    PlayerDiscovery,
+    PlayerObjectPreference,
+    PlazaCraftUse,
+    PlazaDisplay,
+    User,
+)
 from .bitmap import has_object, set_object, unset_object
+from .bootstrap import grant_initial_objects
 
 PLAYER_OBJECT_STORAGE_LIMIT = 2000
+PLAYER_OBJECT_STORAGE_MAX_LIMIT = 5000
+OBJECT_STORAGE_PURCHASE_UNIT = 100
+OBJECT_STORAGE_PURCHASE_COST_DIAMONDS = 100
 PROTECTED_INITIAL_OBJECT_NAMES = {"水", "火", "土", "风"}
+
+
+def object_storage_bonus(user: User) -> int:
+    return max(0, int(getattr(user, "object_storage_bonus", 0) or 0))
+
+
+def object_storage_limit(user: User) -> int:
+    return PLAYER_OBJECT_STORAGE_LIMIT + object_storage_bonus(user)
 
 
 def player_object_count(db: Session, user_id: int) -> int:
@@ -25,8 +48,23 @@ def player_has_object(db: Session, user_id: int, object_id: int) -> bool:
 def ensure_can_add_discovery(db: Session, user: User, object_id: int | None = None) -> None:
     if object_id is not None and player_has_object(db, user.id, object_id):
         return
-    if player_object_count(db, user.id) >= PLAYER_OBJECT_STORAGE_LIMIT:
+    if player_object_count(db, user.id) >= object_storage_limit(user):
         raise HTTPException(status_code=400, detail="对象库空间已满，请销毁对象后再合成")
+
+
+def purchase_object_storage_capacity(user: User, amount: int) -> int:
+    if amount <= 0:
+        raise HTTPException(status_code=400, detail="兑换数量必须大于 0")
+    added_capacity = amount * OBJECT_STORAGE_PURCHASE_UNIT
+    next_limit = object_storage_limit(user) + added_capacity
+    if next_limit > PLAYER_OBJECT_STORAGE_MAX_LIMIT:
+        raise HTTPException(status_code=400, detail=f"对象库上限最高为 {PLAYER_OBJECT_STORAGE_MAX_LIMIT}")
+    cost = amount * OBJECT_STORAGE_PURCHASE_COST_DIAMONDS
+    if user.diamonds < cost:
+        raise HTTPException(status_code=400, detail="钻石不足")
+    user.diamonds -= cost
+    user.object_storage_bonus = object_storage_bonus(user) + added_capacity
+    return cost
 
 
 def grant_discovery(
@@ -136,3 +174,19 @@ def destroy_player_object(db: Session, user: User, object_id: int) -> tuple[int,
     changed_loadouts = cleanup_loadouts_for_removed_object(db, user.id, obj)
     db.flush()
     return player_object_count(db, user.id), changed_loadouts
+
+
+def reset_player_objects(db: Session, user: User) -> int:
+    db.execute(delete(ObjectCategoryAssignment).where(ObjectCategoryAssignment.user_id == user.id))
+    db.execute(delete(ObjectCategory).where(ObjectCategory.user_id == user.id))
+    db.execute(delete(PlayerObjectPreference).where(PlayerObjectPreference.user_id == user.id))
+    display_ids = select(PlazaDisplay.id).where(PlazaDisplay.user_id == user.id)
+    db.execute(update(PlazaCraftUse).where(PlazaCraftUse.plaza_display_id.in_(display_ids)).values(plaza_display_id=None))
+    db.execute(delete(PlazaDisplay).where(PlazaDisplay.user_id == user.id))
+    db.execute(delete(Loadout).where(Loadout.user_id == user.id))
+    db.execute(delete(PlayerDiscovery).where(PlayerDiscovery.user_id == user.id))
+    db.execute(delete(PlayerBitmap).where(PlayerBitmap.user_id == user.id))
+    db.flush()
+    grant_initial_objects(db, user)
+    db.flush()
+    return player_object_count(db, user.id)

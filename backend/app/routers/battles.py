@@ -19,7 +19,7 @@ from ..schemas import (
 )
 from ..security import get_current_user, require_admin
 from ..services.battle import RANKED_BACKGROUNDS, are_friends, run_battle_transaction
-from ..services.seasons import current_player_entry, ensure_current_season, get_leaderboard_cache, refresh_leaderboard
+from ..services.seasons import cached_leaderboard_entries, current_player_entry, ensure_current_season, get_leaderboard_cache, refresh_leaderboard
 
 router = APIRouter(tags=["battles"])
 
@@ -57,14 +57,26 @@ def battle_trophy_payload(battle: Battle) -> dict:
     }
 
 
-def battle_out(battle: Battle) -> BattleOut:
+def battle_participant_nicknames(db: Session, battles: list[Battle]) -> dict[int, str]:
+    user_ids = {item.attacker_id for item in battles} | {item.defender_id for item in battles}
+    if not user_ids:
+        return {}
+    rows = db.execute(select(User.id, User.nickname).where(User.id.in_(user_ids))).all()
+    return {int(user_id): nickname for user_id, nickname in rows}
+
+
+def battle_out(db: Session, battle: Battle, participant_nicknames: dict[int, str] | None = None) -> BattleOut:
+    if participant_nicknames is None:
+        participant_nicknames = battle_participant_nicknames(db, [battle])
     return BattleOut(
         id=battle.id,
         mode=battle.mode,  # type: ignore[arg-type]
         battle_type=battle.battle_type,  # type: ignore[arg-type]
         background_pool=battle.background_pool,  # type: ignore[arg-type]
         attacker_id=battle.attacker_id,
+        attacker_nickname=participant_nicknames.get(battle.attacker_id, f"玩家#{battle.attacker_id}"),
         defender_id=battle.defender_id,
+        defender_nickname=participant_nicknames.get(battle.defender_id, f"玩家#{battle.defender_id}"),
         winner_user_id=battle.winner_user_id,
         environment=battle.environment,
         weather=battle.weather,
@@ -89,7 +101,7 @@ async def start_match(
     db: Session = Depends(get_db),
 ) -> BattleOut:
     battle = await run_battle_transaction(db, user, payload.mode, payload.battle_type)
-    return battle_out(battle)
+    return battle_out(db, battle)
 
 
 @router.post("/battles/friend", response_model=BattleOut)
@@ -102,7 +114,7 @@ async def friend_challenge(
     if not friend or not are_friends(db, user.id, friend.id):
         raise HTTPException(status_code=404, detail="好友不存在")
     battle = await run_battle_transaction(db, user, payload.mode, "friend", defender=friend)
-    return battle_out(battle)
+    return battle_out(db, battle)
 
 
 @router.get("/battles/mine", response_model=list[BattleOut])
@@ -117,7 +129,8 @@ def my_battles(
         .order_by(Battle.id.desc())
         .limit(limit)
     ).all()
-    return [battle_out(item) for item in battles]
+    participant_nicknames = battle_participant_nicknames(db, list(battles))
+    return [battle_out(db, item, participant_nicknames) for item in battles]
 
 
 @router.get("/battles/{battle_id}", response_model=BattleOut)
@@ -129,7 +142,7 @@ def battle_detail(
     battle = db.get(Battle, battle_id)
     if not battle or (battle.attacker_id != user.id and battle.defender_id != user.id):
         raise HTTPException(status_code=404, detail="战斗不存在")
-    return battle_out(battle)
+    return battle_out(db, battle)
 
 
 @router.get("/leaderboard/{mode}", response_model=list[LeaderboardEntry])
@@ -141,7 +154,7 @@ def leaderboard(
     background_pool = validate_leaderboard_scope(mode, background)
     _, cache = get_leaderboard_cache(db, mode, background_pool)
     db.commit()
-    return [LeaderboardEntry(**entry) for entry in json.loads(cache.entries_json)]
+    return [LeaderboardEntry(**entry) for entry in cached_leaderboard_entries(cache)]
 
 
 @router.get("/leaderboard/{mode}/snapshot", response_model=LeaderboardResponse)
@@ -153,14 +166,16 @@ def leaderboard_snapshot(
 ) -> LeaderboardResponse:
     background_pool = validate_leaderboard_scope(mode, background)
     season, cache = get_leaderboard_cache(db, mode, background_pool)
-    current = current_player_entry(db, user, mode, background_pool, season)
+    cached_entries = cached_leaderboard_entries(cache)
+    entries = [LeaderboardEntry(**entry) for entry in cached_entries]
+    current = current_player_entry(cached_entries, user)
     db.commit()
     return LeaderboardResponse(
         mode=mode,  # type: ignore[arg-type]
         background=background_pool,  # type: ignore[arg-type]
         season_month=season.month,
         generated_at=cache.generated_at,
-        entries=[LeaderboardEntry(**entry) for entry in json.loads(cache.entries_json)],
+        entries=entries,
         current_player=LeaderboardEntry(**current) if current else None,
     )
 

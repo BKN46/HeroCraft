@@ -30,7 +30,7 @@ from backend.app.models import (  # noqa: E402
     Recipe,
     User,
 )
-from backend.app.services.battle import BACKGROUND_LEVELS, elo_delta, get_ranked_elo, reset_user_elo, set_ranked_elo  # noqa: E402
+from backend.app.services.battle import BACKGROUND_LEVELS, elo_delta, elo_score_delta, get_ranked_elo, reset_user_elo, set_ranked_elo  # noqa: E402
 from backend.app.services.bitmap import set_object  # noqa: E402
 from backend.app.services.craft import load_recipe_cache  # noqa: E402
 
@@ -317,8 +317,10 @@ def _recalculate_elo(db: Session) -> None:
             continue
         battle.attacker_elo_before = attacker_elo
         battle.defender_elo_before = defender_elo
-        winner = attacker if battle.winner_user_id == attacker.id else defender
-        if winner.id == attacker.id:
+        if battle.winner_user_id is None:
+            attacker_elo += elo_score_delta(battle.attacker_elo_before, battle.defender_elo_before, 0.5)
+            defender_elo += elo_score_delta(battle.defender_elo_before, battle.attacker_elo_before, 0.5)
+        elif battle.winner_user_id == attacker.id:
             delta = elo_delta(attacker_elo, defender_elo)
             attacker_elo += delta
             defender_elo -= delta

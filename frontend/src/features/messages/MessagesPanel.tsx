@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { api } from "../../api";
 import { EmptyState, LoadingState, errorText } from "../../shared/common";
 import type { Battle, Message } from "../../types";
-import { BattleSnapshotView, BattleTrophyNotice } from "../battle/BattlePanel";
+import { BattleSnapshotView, BattleTrophyNotice, battleResultLabel } from "../battle/BattlePanel";
 
 export function MessagesPanel() {
   const [messages, setMessages] = useState<Message[]>([]);
@@ -65,7 +65,7 @@ export function MessagesPanel() {
       </div>
       {selectedBattle && (
         <article className="battle-result">
-          <h3>战斗 #{selectedBattle.id}</h3>
+          <h3>战斗 #{selectedBattle.id} · {battleResultLabel(selectedBattle)}</h3>
           <p>{selectedBattle.environment} · {selectedBattle.weather}</p>
           <p>{selectedBattle.summary}</p>
           {selectedBattle.llm_latency_ms != null && <p className="muted">判定耗时 {selectedBattle.llm_latency_ms}ms</p>}
@@ -79,4 +79,3 @@ export function MessagesPanel() {
     </section>
   );
 }
-

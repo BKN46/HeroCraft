@@ -7,6 +7,7 @@ from ..config import settings
 from ..models import GameObject, PlayerDiscovery, User
 from ..security import hash_password
 from .bitmap import set_object
+from .easter_eggs import load_easter_egg_objects
 from .object_catalog import create_game_object
 
 
@@ -40,8 +41,11 @@ def bootstrap_database(db: Session) -> None:
             select(GameObject).where(GameObject.name == item["name"], GameObject.type == item["type"])
         )
         if not existing:
-            create_game_object(db, **item)
+            create_game_object(db, **item, source="system")
+        elif existing.source != "system":
+            existing.source = "system"
     db.flush()
+    load_easter_egg_objects(db)
 
     if settings.admin_password:
         admin = db.scalar(select(User).where(User.login == settings.admin_login))
@@ -62,7 +66,12 @@ def bootstrap_database(db: Session) -> None:
 
 
 def grant_initial_objects(db: Session, user: User) -> None:
-    objects = db.scalars(select(GameObject).where(GameObject.name.in_([item["name"] for item in INITIAL_OBJECTS]))).all()
+    objects = db.scalars(
+        select(GameObject).where(
+            GameObject.type == "element",
+            GameObject.name.in_([item["name"] for item in INITIAL_OBJECTS]),
+        )
+    ).all()
     for obj in objects:
         if set_object(db, user.id, obj.id):
             db.add(PlayerDiscovery(user_id=user.id, object_id=obj.id, method="initial"))

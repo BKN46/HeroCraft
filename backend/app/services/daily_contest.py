@@ -17,6 +17,7 @@ from ..models import DailyContest, DailyContestSubmission, GameObject, User, utc
 from .battle import object_snapshot
 from .bitmap import has_object
 from .llm import (
+    DailyContestJudgmentValidationError,
     LLMDailyContestJudgment,
     LLMDailyContestTheme,
     generate_daily_contest_theme,
@@ -152,6 +153,42 @@ def user_submission_count(db: Session, contest_id: int, user_id: int) -> int:
             DailyContestSubmission.user_id == user_id,
         )
     ) or 0
+
+
+def object_submission_exists(db: Session, contest_id: int, object_id: int) -> bool:
+    return (
+        db.scalar(
+            select(DailyContestSubmission.id)
+            .where(
+                DailyContestSubmission.contest_id == contest_id,
+                DailyContestSubmission.object_id == object_id,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _snapshot_name_matches(snapshot_json: str, object_name: str) -> bool:
+    try:
+        snapshot = json.loads(snapshot_json)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(snapshot, dict):
+        return False
+    return str(snapshot.get("name") or "").strip() == object_name.strip()
+
+
+def object_name_submission_exists(db: Session, contest_id: int, object_name: str) -> bool:
+    normalized_name = object_name.strip()
+    if not normalized_name:
+        return False
+    submissions = db.scalars(
+        select(DailyContestSubmission.object_snapshot_json).where(
+            DailyContestSubmission.contest_id == contest_id,
+        )
+    ).all()
+    return any(_snapshot_name_matches(snapshot_json, normalized_name) for snapshot_json in submissions)
 
 
 def my_submissions(db: Session, contest_id: int, user_id: int) -> list[DailyContestSubmission]:
@@ -292,6 +329,8 @@ async def submit_daily_contest_object(db: Session, user: User, object_id: int) -
             if contest is None:
                 raise HTTPException(status_code=404, detail="日赛不存在")
             db.refresh(contest)
+            if object_submission_exists(db, contest.id, object_id) or object_name_submission_exists(db, contest.id, obj.name):
+                raise HTTPException(status_code=409, detail="这个对象今天已经提交过日赛")
             submitted = user_submission_count(db, contest.id, user_id)
             if submitted >= DAILY_CONTEST_SUBMISSION_LIMIT:
                 raise HTTPException(status_code=429, detail="今日日赛提交次数已用完")
@@ -311,6 +350,11 @@ async def submit_daily_contest_object(db: Session, user: User, object_id: int) -
                     candidate_payload,
                     leaderboard_prompt,
                 )
+            except DailyContestJudgmentValidationError as exc:
+                db.rollback()
+                increment("daily_contest.submit.validation_errors")
+                log_exception_event("daily_contest.judgment_validation_failed", exc, contest_id=contest_id, object_id=object_id)
+                raise HTTPException(status_code=502, detail=f"日赛评审结果校验失败：{exc.public_reason}") from exc
             except RuntimeError as exc:
                 db.rollback()
                 increment("daily_contest.submit.errors")

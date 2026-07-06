@@ -1,4 +1,5 @@
 export type ObjectType = "element" | "item" | "equipment" | "creature" | "concept";
+export type ObjectSource = "system" | "llm" | "easter_egg";
 export type BattleMode = "solo" | "team";
 export type BattleType = "ranked" | "casual" | "friend";
 export type CraftOperation = "add" | "subtract";
@@ -22,6 +23,9 @@ export interface User {
   stamina: number;
   stamina_max: number;
   stamina_next_recovery_at?: string | null;
+  stamina_reserve: number;
+  stamina_reserve_max: number;
+  stamina_reserve_next_recovery_at?: string | null;
   diamonds: number;
   object_storage_count: number;
   object_storage_limit: number;
@@ -39,6 +43,7 @@ export interface GameObject {
   background?: string | null;
   specialty?: string | null;
   weakness?: string | null;
+  source?: ObjectSource;
   is_banned: boolean;
   ban_reason?: string | null;
   banned_at?: string | null;
@@ -167,7 +172,7 @@ export interface PlazaDisplayListResponse {
   offset: number;
 }
 
-export type WalletExchangeTarget = "stamina" | "battle_chance" | "plaza_craft";
+export type WalletExchangeTarget = "stamina" | "battle_chance" | "plaza_craft" | "object_storage";
 
 export interface WalletExchangeResponse {
   target: WalletExchangeTarget;
@@ -177,7 +182,12 @@ export interface WalletExchangeResponse {
   stamina: number;
   stamina_max: number;
   stamina_next_recovery_at?: string | null;
+  stamina_reserve: number;
+  stamina_reserve_max: number;
+  stamina_reserve_next_recovery_at?: string | null;
   battle_chances: number;
+  object_storage_count: number;
+  object_storage_limit: number;
   plaza_craft_daily_limit: number;
   plaza_craft_used_today: number;
   plaza_craft_remaining_today: number;
@@ -222,8 +232,10 @@ export interface Battle {
   battle_type: BattleType;
   background_pool?: string | null;
   attacker_id: number;
+  attacker_nickname: string;
   defender_id: number;
-  winner_user_id: number;
+  defender_nickname: string;
+  winner_user_id: number | null;
   environment: string;
   weather: string;
   summary: string;
@@ -254,6 +266,7 @@ export interface LeaderboardEntry {
   nickname: string;
   elo: number;
   wins: number;
+  draws: number;
   losses: number;
 }
 
@@ -356,6 +369,42 @@ export interface AdminRecipeListResponse {
   offset: number;
 }
 
+export type AdminRecipeCreatePayload = {
+  operation: CraftOperation;
+  ingredient_a_id: number;
+  ingredient_b_id: number;
+  result_object_id?: number | null;
+  failed?: boolean;
+  failure_reason?: string | null;
+};
+
+export interface AdminOverview {
+  registered_player_count: number;
+  active_player_24h_count: number;
+  object_count: number;
+  recipe_count: number;
+}
+
+export interface AdminObjectListResponse {
+  items: GameObject[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export type AdminObjectUpdatePayload = Partial<{
+  name: string;
+  emoji: string;
+  type: ObjectType;
+  description: string | null;
+  character_summary: string | null;
+  background: string | null;
+  specialty: string | null;
+  weakness: string | null;
+  is_banned: boolean;
+  ban_reason: string | null;
+}>;
+
 export interface AdminCode {
   id: number;
   batch: string;
@@ -401,6 +450,9 @@ export interface AdminPlayer {
   stamina: number;
   stamina_max: number;
   stamina_next_recovery_at?: string | null;
+  stamina_reserve: number;
+  stamina_reserve_max: number;
+  stamina_reserve_next_recovery_at?: string | null;
   diamonds: number;
   discovered_count: number;
   battle_count: number;
@@ -420,6 +472,12 @@ export interface AdminPlayerListResponse {
 
 export interface AdminPlayerActionResponse {
   player: AdminPlayer;
+}
+
+export interface AdminGrantObjectResponse {
+  player: AdminPlayer;
+  object: GameObject;
+  granted: boolean;
 }
 
 export interface AdminAudit {

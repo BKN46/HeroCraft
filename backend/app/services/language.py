@@ -9,8 +9,15 @@ from opencc import OpenCC
 
 _OPENCC = OpenCC("t2s")
 _CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
-_LATIN_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+#-]*")
+_LATIN_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+#&'’/-]*")
+_LATIN_PHRASE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .:+#&'’!?,/-]*")
 _ACRONYM_RE = re.compile(r"[A-Z0-9.+#-]+")
+_ENGLISH_PROPER_NOUN_RE = re.compile(
+    r"(?:[A-Z][A-Za-z0-9]*(?:[.+#&'’/-][A-Za-z0-9]+)*|[a-z]+[A-Z][A-Za-z0-9]*(?:[.+#&'’/-][A-Za-z0-9]+)*)"
+)
+_ENGLISH_TITLE_CONNECTORS = frozenset(
+    {"a", "an", "and", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "vs", "with"}
+)
 _SOURCE_TITLE_RE = re.compile(r"《[^《》]{1,80}》")
 _SOURCE_PREFIX_TITLE_RE = re.compile(r"(?:出处|来源|作品|出自)[:：]\s*[A-Za-z0-9][A-Za-z0-9 .:+#&'’!?,/-]{0,80}")
 TEXT_FIELDS = ("name", "description", "character_summary", "specialty", "weakness", "basis_note", "failure_reason")
@@ -145,6 +152,37 @@ def _is_allowed_acronym(token: str) -> bool:
     return any("A" <= char <= "Z" for char in compact)
 
 
+def _is_allowed_english_proper_noun(token: str) -> bool:
+    compact = token.replace(" ", "")
+    if not 2 <= len(compact) <= 40:
+        return False
+    if _is_allowed_acronym(compact):
+        return True
+    if not any(("A" <= char <= "Z") or ("a" <= char <= "z") for char in compact):
+        return False
+    if compact.islower() or compact.isupper():
+        return False
+    return bool(_ENGLISH_PROPER_NOUN_RE.fullmatch(compact))
+
+
+def _is_allowed_english_proper_noun_phrase(value: str) -> bool:
+    text = re.sub(r"\s+", " ", value.strip(" .:+#&'’!?,/-"))
+    if not 2 <= len(text) <= 80:
+        return False
+    tokens = [match.group(0) for match in _LATIN_TOKEN_RE.finditer(text)]
+    if not tokens:
+        return False
+    meaningful_tokens = 0
+    for index, token in enumerate(tokens):
+        if _is_allowed_acronym(token) or _is_allowed_english_proper_noun(token):
+            meaningful_tokens += 1
+            continue
+        if 0 < index < len(tokens) - 1 and token.lower() in _ENGLISH_TITLE_CONNECTORS:
+            continue
+        return False
+    return meaningful_tokens > 0
+
+
 def contains_chinese(value: str) -> bool:
     return bool(_CJK_RE.search(value))
 
@@ -158,12 +196,24 @@ def _strip_allowed_source_titles(value: str) -> str:
     return _SOURCE_PREFIX_TITLE_RE.sub("出处：作品", stripped)
 
 
-def contains_disallowed_latin(value: str, *, allow_source_titles: bool = False) -> bool:
+def contains_disallowed_latin(
+    value: str,
+    *,
+    allow_source_titles: bool = False,
+    allow_english_proper_nouns: bool = False,
+) -> bool:
     checked = _strip_allowed_source_titles(value) if allow_source_titles else value
-    for match in _LATIN_TOKEN_RE.finditer(checked):
-        token = match.group(0)
-        if any(("A" <= char <= "Z") or ("a" <= char <= "z") for char in token) and not _is_allowed_acronym(token):
-            return True
+    for match in _LATIN_PHRASE_RE.finditer(checked):
+        phrase = match.group(0)
+        has_alpha = any(("A" <= char <= "Z") or ("a" <= char <= "z") for char in phrase)
+        if not has_alpha:
+            continue
+        compact = phrase.replace(" ", "")
+        if _is_allowed_acronym(compact):
+            continue
+        if allow_english_proper_nouns and _is_allowed_english_proper_noun_phrase(phrase):
+            continue
+        return True
     return False
 
 
@@ -200,6 +250,7 @@ def is_simplified_chinese_text(
     *,
     allow_acronym_only: bool = False,
     allow_source_titles: bool = False,
+    allow_english_proper_nouns: bool = False,
 ) -> bool:
     if value is None:
         return True
@@ -210,11 +261,17 @@ def is_simplified_chinese_text(
         return False
     if contains_invalid_text_controls(text):
         return False
-    if contains_disallowed_latin(text, allow_source_titles=allow_source_titles):
+    if contains_disallowed_latin(
+        text,
+        allow_source_titles=allow_source_titles,
+        allow_english_proper_nouns=allow_english_proper_nouns,
+    ):
         return False
     if contains_chinese(text):
         return True
-    return allow_acronym_only and _is_allowed_acronym(text)
+    if allow_acronym_only and _is_allowed_acronym(text):
+        return True
+    return allow_english_proper_nouns and _is_allowed_english_proper_noun_phrase(text)
 
 
 def validate_simplified_chinese_text(
@@ -224,6 +281,7 @@ def validate_simplified_chinese_text(
     required: bool = False,
     allow_acronym_only: bool = False,
     allow_source_titles: bool = False,
+    allow_english_proper_nouns: bool = False,
 ) -> str | None:
     text = to_simplified_text(value)
     if text in (None, ""):
@@ -234,8 +292,31 @@ def validate_simplified_chinese_text(
         text,
         allow_acronym_only=allow_acronym_only,
         allow_source_titles=allow_source_titles,
+        allow_english_proper_nouns=allow_english_proper_nouns,
     ):
         raise ValueError(f"{field_name} must use Simplified Chinese")
+    return text
+
+
+def validate_object_name_text(value: str | None, field_name: str = "name", *, required: bool = True) -> str | None:
+    text = to_simplified_text(value)
+    if text in (None, ""):
+        if required:
+            raise ValueError(f"{field_name} must not be empty")
+        return text
+    if contains_invalid_text_controls(text):
+        raise ValueError(f"{field_name} contains invalid text controls")
+    return text
+
+
+def validate_display_text(value: str | None, field_name: str, *, required: bool = False) -> str | None:
+    text = to_simplified_text(value)
+    if text in (None, ""):
+        if required:
+            raise ValueError(f"{field_name} must not be empty")
+        return text
+    if contains_invalid_text_controls(text):
+        raise ValueError(f"{field_name} contains invalid text controls")
     return text
 
 
@@ -304,12 +385,15 @@ def normalize_object_attrs(attrs: dict[str, Any], *, strict: bool = True) -> dic
         normalized["emoji"] = normalize_emoji_text(normalized["emoji"])
     if strict:
         if "name" in normalized:
-            validate_simplified_chinese_text(normalized.get("name"), "name", required=True, allow_acronym_only=True)
+            normalized["name"] = validate_object_name_text(
+                normalized.get("name"),
+                "name",
+                required=True,
+            )
         for field in ("description", "character_summary", "specialty", "weakness"):
             if normalized.get(field) not in (None, ""):
-                validate_simplified_chinese_text(
+                normalized[field] = validate_display_text(
                     normalized.get(field),
                     field,
-                    allow_source_titles=field == "description",
                 )
     return normalized

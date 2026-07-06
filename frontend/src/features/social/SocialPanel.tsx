@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { api } from "../../api";
 import { EmptyState, LoadingState, eloPairText, errorText } from "../../shared/common";
 import type { BattleMode, Friend } from "../../types";
+import { battleResultLabel } from "../battle/BattlePanel";
 
 export function SocialPanel({ onToast }: { onToast: (message: string) => void }) {
   const [q, setQ] = useState("");
@@ -48,7 +49,7 @@ export function SocialPanel({ onToast }: { onToast: (message: string) => void })
     setAction(`challenge-${friend.id}-${mode}`);
     try {
       const battle = await api.friendBattle(friend.id, mode);
-      onToast(`切磋完成：${battle.summary}`);
+      onToast(`切磋${battleResultLabel(battle)}：${battle.summary}`);
     } catch (err) {
       onToast(errorText(err));
     } finally {
@@ -171,4 +172,3 @@ export function SocialPanel({ onToast }: { onToast: (message: string) => void })
     </section>
   );
 }
-

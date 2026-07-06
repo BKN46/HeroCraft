@@ -10,9 +10,6 @@ from ..models import Battle, LeaderboardCache, Season, SeasonStanding, User, utc
 from .battle import ELO_FIELDS, RANKED_BACKGROUNDS, get_ranked_elo, reset_user_elo
 
 
-LEADERBOARD_TTL_SECONDS = 600
-
-
 def month_key(moment: datetime | None = None) -> str:
     current = moment or datetime.now(timezone.utc)
     return f"{current.year:04d}-{current.month:02d}"
@@ -26,12 +23,6 @@ def month_bounds(month: str) -> tuple[datetime, datetime]:
     else:
         ends_at = datetime(year, month_num + 1, 1, tzinfo=timezone.utc)
     return starts_at, ends_at
-
-
-def _utc(moment: datetime) -> datetime:
-    if moment.tzinfo is None:
-        return moment.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc)
 
 
 def ensure_current_season(db: Session) -> Season:
@@ -72,8 +63,8 @@ def archive_season(db: Session, season: Season) -> None:
             users = db.scalars(select(User).order_by(elo_col.desc(), User.id.asc())).all()
             rank = 1
             for user in users:
-                wins, losses = _battle_counts(db, user, mode, season, background_pool)
-                if wins + losses == 0:
+                wins, draws, losses = _battle_counts(db, user, mode, season, background_pool)
+                if wins + draws + losses == 0:
                     continue
                 final_elo = get_ranked_elo(user, mode, background_pool) or 1000
                 existing = db.scalar(
@@ -120,7 +111,7 @@ def _elo_column(mode: str, background_pool: str):
     return getattr(User, field)
 
 
-def _battle_counts(db: Session, user: User, mode: str, season: Season, background_pool: str) -> tuple[int, int]:
+def _battle_counts(db: Session, user: User, mode: str, season: Season, background_pool: str) -> tuple[int, int, int]:
     base = and_(
         Battle.mode == mode,
         Battle.battle_type == "ranked",
@@ -130,11 +121,12 @@ def _battle_counts(db: Session, user: User, mode: str, season: Season, backgroun
         or_(Battle.attacker_id == user.id, Battle.defender_id == user.id),
     )
     wins = db.scalar(select(func.count(Battle.id)).where(base, Battle.winner_user_id == user.id)) or 0
+    draws = db.scalar(select(func.count(Battle.id)).where(base, Battle.winner_user_id.is_(None))) or 0
     losses = (
-        db.scalar(select(func.count(Battle.id)).where(base, Battle.winner_user_id != user.id))
+        db.scalar(select(func.count(Battle.id)).where(base, Battle.winner_user_id.is_not(None), Battle.winner_user_id != user.id))
         or 0
     )
-    return wins, losses
+    return wins, draws, losses
 
 
 def build_leaderboard_entries(db: Session, mode: str, background_pool: str, season: Season, limit: int = 100) -> list[dict]:
@@ -142,8 +134,8 @@ def build_leaderboard_entries(db: Session, mode: str, background_pool: str, seas
     users = db.scalars(select(User).order_by(elo_col.desc(), User.id.asc())).all()
     entries: list[dict] = []
     for user in users:
-        wins, losses = _battle_counts(db, user, mode, season, background_pool)
-        if wins + losses == 0:
+        wins, draws, losses = _battle_counts(db, user, mode, season, background_pool)
+        if wins + draws + losses == 0:
             continue
         entries.append(
             {
@@ -152,6 +144,7 @@ def build_leaderboard_entries(db: Session, mode: str, background_pool: str, seas
                 "nickname": user.nickname,
                 "elo": get_ranked_elo(user, mode, background_pool) or 1000,
                 "wins": wins,
+                "draws": draws,
                 "losses": losses,
             }
         )
@@ -188,38 +181,25 @@ def get_leaderboard_cache(db: Session, mode: str, background_pool: str) -> tuple
             LeaderboardCache.background_pool == background_pool,
         )
     )
-    now = utcnow()
-    contains_unranked_players = False
-    if cache is not None:
-        try:
-            contains_unranked_players = any((entry.get("wins", 0) + entry.get("losses", 0)) == 0 for entry in json.loads(cache.entries_json))
-        except (TypeError, ValueError, json.JSONDecodeError):
-            contains_unranked_players = True
-    if (
-        cache is None
-        or contains_unranked_players
-        or (now - _utc(cache.generated_at)).total_seconds() >= LEADERBOARD_TTL_SECONDS
-    ):
-        cache = refresh_leaderboard(db, mode, background_pool)
+    if cache is None:
+        cache = LeaderboardCache(season_id=season.id, mode=mode, background_pool=background_pool, entries_json="[]")
+        db.add(cache)
+        db.flush()
     return season, cache
 
 
-def current_player_entry(db: Session, user: User, mode: str, background_pool: str, season: Season) -> dict | None:
-    elo_col = _elo_column(mode, background_pool)
-    users = db.scalars(select(User).order_by(elo_col.desc(), User.id.asc())).all()
-    rank = 1
-    for candidate in users:
-        wins, losses = _battle_counts(db, candidate, mode, season, background_pool)
-        if wins + losses == 0:
-            continue
-        if candidate.id == user.id:
-            return {
-                "rank": rank,
-                "user_id": candidate.id,
-                "nickname": candidate.nickname,
-                "elo": get_ranked_elo(candidate, mode, background_pool) or 1000,
-                "wins": wins,
-                "losses": losses,
-            }
-        rank += 1
+def cached_leaderboard_entries(cache: LeaderboardCache) -> list[dict]:
+    try:
+        entries = json.loads(cache.entries_json)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return []
+    if not isinstance(entries, list):
+        return []
+    return [entry for entry in entries if isinstance(entry, dict)]
+
+
+def current_player_entry(entries: list[dict], user: User) -> dict | None:
+    for entry in entries:
+        if entry.get("user_id") == user.id:
+            return entry
     return None

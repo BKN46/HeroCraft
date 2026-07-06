@@ -1,8 +1,12 @@
-import { FlaskConical, Gamepad2, Gem, Gift, RefreshCcw } from "lucide-react";
+import { Boxes, FlaskConical, Gamepad2, Gem, Gift, RefreshCcw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api";
 import { EmptyState, LoadingState, errorText } from "../../shared/common";
 import type { AdminCodeBatch, PlazaStatus, User, WalletExchangeTarget } from "../../types";
+
+const OBJECT_STORAGE_PURCHASE_UNIT = 100;
+const OBJECT_STORAGE_PURCHASE_COST = 100;
+const OBJECT_STORAGE_MAX_LIMIT = 5000;
 
 export function RedeemPanel({
   isAdmin,
@@ -14,7 +18,22 @@ export function RedeemPanel({
   isAdmin: boolean;
   onToast: (message: string) => void;
   onUserChanged: () => Promise<void>;
-  onWalletChanged: (patch: Pick<User, "diamonds" | "stamina" | "stamina_max" | "battle_chances"> & { stamina_next_recovery_at?: string | null }) => void;
+  onWalletChanged: (
+    patch: Pick<
+      User,
+      | "diamonds"
+      | "stamina"
+      | "stamina_max"
+      | "stamina_reserve"
+      | "stamina_reserve_max"
+      | "battle_chances"
+      | "object_storage_count"
+      | "object_storage_limit"
+    > & {
+      stamina_next_recovery_at?: string | null;
+      stamina_reserve_next_recovery_at?: string | null;
+    }
+  ) => void;
   currentUser: User;
 }) {
   const [code, setCode] = useState("");
@@ -23,6 +42,7 @@ export function RedeemPanel({
   const [reward, setReward] = useState(3000);
   const [staminaAmount, setStaminaAmount] = useState(1);
   const [chanceAmount, setChanceAmount] = useState(1);
+  const [storageAmount, setStorageAmount] = useState(1);
   const [note, setNote] = useState("");
   const [created, setCreated] = useState<string[]>([]);
   const [batches, setBatches] = useState<AdminCodeBatch[]>([]);
@@ -69,7 +89,12 @@ export function RedeemPanel({
         stamina: result.stamina,
         stamina_max: result.stamina_max,
         stamina_next_recovery_at: result.stamina_next_recovery_at,
-        battle_chances: result.battle_chances
+        stamina_reserve: result.stamina_reserve,
+        stamina_reserve_max: result.stamina_reserve_max,
+        stamina_reserve_next_recovery_at: result.stamina_reserve_next_recovery_at,
+        battle_chances: result.battle_chances,
+        object_storage_count: result.object_storage_count,
+        object_storage_limit: result.object_storage_limit
       });
       if (target === "plaza_craft") {
         setPlazaStatus((current) => ({
@@ -85,7 +110,14 @@ export function RedeemPanel({
         }));
       }
       void onUserChanged().catch(() => undefined);
-      const toast = target === "stamina" ? "体力兑换完成" : target === "battle_chance" ? "挑战次数兑换完成" : "广场合成次数兑换完成";
+      const toast =
+        target === "stamina"
+          ? "体力兑换完成"
+          : target === "battle_chance"
+            ? "挑战次数兑换完成"
+            : target === "object_storage"
+              ? "对象库容量兑换完成"
+              : "广场合成次数兑换完成";
       onToast(toast);
     } catch (err) {
       onToast(errorText(err));
@@ -129,10 +161,19 @@ export function RedeemPanel({
 
   const staminaCost = staminaAmount * 100;
   const chanceCost = chanceAmount * 1000;
+  const storageAdded = storageAmount * OBJECT_STORAGE_PURCHASE_UNIT;
+  const storageCost = storageAmount * OBJECT_STORAGE_PURCHASE_COST;
+  const storageMaxAmount = Math.max(
+    0,
+    Math.floor((OBJECT_STORAGE_MAX_LIMIT - currentUser.object_storage_limit) / OBJECT_STORAGE_PURCHASE_UNIT)
+  );
   const plazaCost = plazaStatus?.next_purchase_cost ?? 1000;
   const staminaWouldExceed = currentUser.stamina + staminaAmount > currentUser.stamina_max;
+  const storageWouldExceed = currentUser.object_storage_limit + storageAdded > OBJECT_STORAGE_MAX_LIMIT;
   const staminaExchangeDisabled = !!exchanging || staminaAmount <= 0 || staminaWouldExceed || currentUser.diamonds < staminaCost;
   const chanceExchangeDisabled = !!exchanging || chanceAmount <= 0 || currentUser.diamonds < chanceCost;
+  const storageExchangeDisabled =
+    !!exchanging || storageAmount <= 0 || storageWouldExceed || currentUser.diamonds < storageCost;
   const plazaExchangeDisabled = !!exchanging || plazaLoading || !plazaStatus?.unlocked || currentUser.diamonds < plazaCost;
   const plazaProgressText = plazaStatus
     ? plazaStatus.unlocked
@@ -166,14 +207,16 @@ export function RedeemPanel({
         <div className="wallet-stats">
           <span><strong>{currentUser.diamonds}</strong> 钻石</span>
           <span><strong>{currentUser.stamina}/{currentUser.stamina_max}</strong> 体力</span>
+          <span><strong>{currentUser.stamina_reserve}/{currentUser.stamina_reserve_max}</strong> 休息储备</span>
           <span><strong>{currentUser.battle_chances}</strong> 挑战次数</span>
+          <span><strong>{currentUser.object_storage_count}/{currentUser.object_storage_limit}</strong> 对象库</span>
           <span><strong>{plazaStatus ? plazaStatus.remaining_today : "--"}</strong> 广场合成</span>
         </div>
         <div className="wallet-exchange-grid">
           <article className="wallet-exchange-card">
             <div>
               <h4><FlaskConical size={17} /> 购买体力</h4>
-              <p>每 100 钻石兑换 1 点体力，体力不能超过上限 {currentUser.stamina_max}。</p>
+              <p>每 100 钻石兑换 1 点普通体力，不能超过上限 {currentUser.stamina_max}，不会补充休息储备。</p>
             </div>
             <label>
               兑换数量
@@ -226,6 +269,35 @@ export function RedeemPanel({
                 disabled={plazaExchangeDisabled}
               >
                 {exchanging === "plaza_craft" ? "兑换中" : plazaStatus && !plazaStatus.unlocked ? "未解锁" : "兑换 1 次"}
+              </button>
+            </div>
+          </article>
+          <article className="wallet-exchange-card">
+            <div>
+              <h4><Boxes size={17} /> 购买对象库容量</h4>
+              <p>每 100 钻石增加 100 个对象上限，最高 {OBJECT_STORAGE_MAX_LIMIT}。</p>
+            </div>
+            <label>
+              兑换数量
+              <input
+                type="number"
+                min={1}
+                max={Math.max(1, storageMaxAmount)}
+                value={storageAmount}
+                onChange={(event) => setStorageAmount(Number(event.target.value))}
+              />
+            </label>
+            <div className="wallet-exchange-status">
+              <span>当前 {currentUser.object_storage_count}/{currentUser.object_storage_limit} · 增加 {storageAdded}</span>
+            </div>
+            <div className="wallet-exchange-footer">
+              <span>消耗 {storageCost} 钻石</span>
+              <button
+                className="icon-text-button"
+                onClick={() => exchange("object_storage", storageAmount)}
+                disabled={storageExchangeDisabled}
+              >
+                {exchanging === "object_storage" ? "兑换中" : storageWouldExceed ? "已达上限" : "兑换容量"}
               </button>
             </div>
           </article>

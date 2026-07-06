@@ -1,0 +1,24 @@
+[
+  {
+    "key": "bkn-author",
+    "name": "BKN",
+    "emoji": "👨‍💻",
+    "type": "creature",
+    "description": "程序员，HeroCraft 的作者，把合成、对象库和异步战斗揉进一个在线游戏。",
+    "character_summary": "HeroCraft 作者，擅长把想法落成可玩的系统。",
+    "background": "现实",
+    "specialty": "工程实现、系统排障与把复杂规则整理成可玩体验",
+    "weakness": "需要咖啡、睡眠和稳定网络，容易被需求变更打断"
+  },
+  {
+    "key": "gemen-hamster",
+    "name": "哥们",
+    "emoji": "🐹",
+    "type": "creature",
+    "description": "波利纹金丝熊叙利亚仓鼠，BKN 的宠物，负责在桌边巡视和用腮帮子储存快乐。",
+    "character_summary": "BKN 的宠物仓鼠，圆滚滚的现实系小伙伴。",
+    "background": "现实",
+    "specialty": "快速巡视、囤积零食和用存在感缓解调试压力",
+    "weakness": "体型小，依赖照料，遇到高处和陌生环境会紧张"
+  }
+]

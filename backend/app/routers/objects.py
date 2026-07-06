@@ -32,7 +32,7 @@ from ..security import get_current_user
 from ..services.bitmap import discovered_ids_from_bitmap, has_object
 from ..services.battle import reset_daily_counters
 from ..services.object_auto_category import auto_classify_objects
-from ..services.player_objects import PLAYER_OBJECT_STORAGE_LIMIT, destroy_player_object
+from ..services.player_objects import destroy_player_object, object_storage_limit
 
 router = APIRouter(tags=["objects"])
 SYNC_DAILY_LIMIT = 2
@@ -57,6 +57,7 @@ def object_out(
         background=obj.background,
         specialty=obj.specialty,
         weakness=obj.weakness,
+        source=obj.source if obj.source in {"system", "llm", "easter_egg"} else "llm",
         is_banned=obj.is_banned,
         ban_reason=obj.ban_reason,
         banned_at=obj.banned_at,
@@ -520,7 +521,7 @@ def destroy_object(
         ok=True,
         destroyed_object_id=object_id,
         object_storage_count=storage_count,
-        object_storage_limit=PLAYER_OBJECT_STORAGE_LIMIT,
+        object_storage_limit=object_storage_limit(user),
     )
 
 

@@ -1,6 +1,6 @@
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { api, type ApiRequestOptions, isAbortError, setRecoverableErrorHandler, setUnauthorizedHandler } from "./api";
-import { cacheObjects, listCachedObjects } from "./db";
+import { listCachedObjects, replaceCachedObjects } from "./db";
 import { normalizeGameObject, sortObjectsByEmoji } from "./gameRules";
 import type { GameObject, Loadout, ObjectCategory, ObjectListResponse, User } from "./types";
 
@@ -96,7 +96,7 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
 
   const replaceObjects = useCallback(async (nextObjects: GameObject[]) => {
     const sorted = sortObjectsByEmoji(nextObjects.map(normalizeGameObject));
-    await cacheObjects(sorted);
+    await replaceCachedObjects(sorted);
     setObjects(sorted);
   }, []);
 

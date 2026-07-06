@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DEFAULT_OBJECT_CARD_SCALE, initialStoredScale, initialStoredWidth } from "./common";
+import { DEFAULT_OBJECT_CARD_SCALE, formatUtc8DateTime, initialStoredScale, initialStoredWidth } from "./common";
 
 function stubLocalStorage(values: Record<string, string | null>) {
   vi.stubGlobal("window", {
@@ -34,5 +34,10 @@ describe("stored display preferences", () => {
 
     expect(initialStoredScale("small_scale")).toBe(0.7);
     expect(initialStoredScale("large_scale")).toBe(1.5);
+  });
+
+  it("formats backend timestamps in UTC+8", () => {
+    expect(formatUtc8DateTime("2026-07-04T00:05:00Z")).toBe("2026-07-04 08:05");
+    expect(formatUtc8DateTime("2026-07-04T00:05:00")).toBe("2026-07-04 08:05");
   });
 });

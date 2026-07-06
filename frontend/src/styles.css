@@ -323,6 +323,16 @@ textarea:disabled {
   text-overflow: ellipsis;
 }
 
+.stamina-values {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.stamina-reserve-mobile {
+  display: none;
+}
+
 .stamina-pill small {
   padding-left: 6px;
   border-left: 1px solid rgba(122, 79, 18, 0.24);
@@ -647,9 +657,10 @@ textarea:disabled {
   display: flex;
   align-items: flex-end;
   gap: 2px;
-  margin: 0 0 10px;
+  margin: 0 0 2px;
   padding: 0 8px;
   overflow-x: auto;
+  overflow-y: clip;
   border-bottom: 1px solid #cbd5c3;
 }
 
@@ -1427,7 +1438,7 @@ textarea:disabled {
   padding-left: 18px;
   position: sticky;
   top: 90px;
-  max-height: calc(100vh - 112px);
+  max-height: calc(100dvh - 112px);
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   gap: 12px;
@@ -1729,7 +1740,7 @@ textarea:disabled {
 .plaza-picker-grid {
   --object-card-height: 72px;
   grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
-  max-height: 236px;
+  max-height: 120px;
   overflow: auto;
   padding-right: 2px;
 }
@@ -2036,6 +2047,12 @@ textarea:disabled {
   color: #41652b;
   font-size: 0.82rem;
   font-weight: 700;
+}
+
+.battle-history-meta,
+.battle-result-meta {
+  color: #647064;
+  font-size: 0.84rem;
 }
 
 .battle-history-row small {
@@ -2619,6 +2636,10 @@ textarea:disabled {
   gap: 10px;
 }
 
+.admin-overview-grid {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+
 .admin-subsection {
   display: grid;
   gap: 10px;
@@ -2665,7 +2686,7 @@ textarea:disabled {
 .admin-player-actions {
   grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: minmax(120px, 160px) auto minmax(150px, 200px) auto;
+  grid-template-columns: minmax(140px, 1fr) auto minmax(120px, 160px) auto minmax(150px, 200px) auto auto;
   gap: 8px;
   align-items: end;
 }
@@ -2726,6 +2747,87 @@ textarea:disabled {
   flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
+}
+
+.admin-object-manager {
+  display: grid;
+  grid-template-columns: minmax(220px, 0.8fr) minmax(320px, 1.2fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.admin-object-search-results {
+  display: grid;
+  gap: 8px;
+}
+
+.admin-object-result {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  gap: 4px 8px;
+  align-items: center;
+  width: 100%;
+  min-height: 62px;
+  padding: 10px;
+  border: 1px solid #d7decc;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #1c2430;
+  text-align: left;
+}
+
+.admin-object-result:hover,
+.admin-object-result.active {
+  border-color: #7a9c6e;
+  background: #f4f8ef;
+}
+
+.admin-object-result.banned {
+  border-color: #e6b2a7;
+  background: #fff6f3;
+}
+
+.admin-object-result span {
+  grid-row: span 2;
+  font-size: 1.4rem;
+}
+
+.admin-object-result small {
+  color: #647064;
+}
+
+.admin-object-editor {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid #d7decc;
+  border-radius: 8px;
+  background: #ffffff;
+}
+
+.admin-object-editor label,
+.admin-checkbox-row {
+  display: grid;
+  gap: 5px;
+  color: #647064;
+  font-size: 0.84rem;
+}
+
+.admin-object-editor .wide,
+.admin-object-editor .primary-button {
+  grid-column: 1 / -1;
+}
+
+.admin-object-editor textarea {
+  min-height: 86px;
+  resize: vertical;
+}
+
+.admin-checkbox-row {
+  grid-template-columns: auto 1fr;
+  align-items: center;
+  justify-content: start;
 }
 
 .code-batch-list {
@@ -2991,7 +3093,7 @@ textarea:disabled {
   }
 
   .stamina-pill {
-    max-width: 72px;
+    max-width: none;
     min-width: 0;
     overflow: hidden;
   }
@@ -3003,9 +3105,27 @@ textarea:disabled {
     height: 14px;
   }
 
-  .stamina-pill span {
+  .stamina-pill .stamina-values {
+    display: grid;
+    gap: 2px;
+    line-height: 1;
+    text-align: left;
+  }
+
+  .stamina-pill .stamina-values span {
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .stamina-reserve-desktop {
+    display: none;
+  }
+
+  .stamina-reserve-mobile {
+    display: inline;
+    color: #6c6f5c;
+    font-size: 0.82em;
+    font-weight: 600;
   }
 
   .stamina-pill small {
@@ -3051,7 +3171,7 @@ textarea:disabled {
   }
 
   .workspace {
-    padding: 12px 10px calc(78px + env(safe-area-inset-bottom));
+    padding: 0px 10px calc(78px + env(safe-area-inset-bottom));
   }
 
   .tool-layout,
@@ -3065,7 +3185,7 @@ textarea:disabled {
   }
 
   .mobile-feature-page {
-    min-height: calc(100vh - 144px);
+    min-height: calc(100dvh - 144px);
     align-content: start;
   }
 
@@ -3079,9 +3199,9 @@ textarea:disabled {
 
   .craft-sticky-panel {
     position: sticky;
-    top: 56px;
+    top: 46px;
     z-index: 4;
-    margin: -2px -2px 10px;
+    margin: -2px -2px 5px;
     display: grid;
     gap: 6px;
     padding: 6px 2px 6px;
@@ -3271,13 +3391,22 @@ textarea:disabled {
   }
 
   .category-tab-bar {
-    margin-bottom: 8px;
+    margin-bottom: 2px;
     padding-inline: 4px;
   }
 
   .category-tab {
     max-width: 148px;
     padding-inline: 11px;
+  }
+
+  .category-tab {
+    min-height: 24px;
+    font-size: 10px;
+  }
+
+  .category-tab.active {
+    min-height: 28px;
   }
 
   .view-mode-tabs {
@@ -3311,7 +3440,7 @@ textarea:disabled {
   }
 
   .object-virtual-list {
-    height: min(58vh, 520px);
+    height: calc(100dvh - 300px);
   }
 
   .daily-theme-panel,
@@ -3369,9 +3498,14 @@ textarea:disabled {
 
   .admin-filter-row,
   .recipe-admin-row,
+  .admin-object-manager,
   .admin-player-row,
   .audit-row,
   .code-batch-row {
+    grid-template-columns: 1fr;
+  }
+
+  .admin-object-editor {
     grid-template-columns: 1fr;
   }
 
@@ -3405,7 +3539,7 @@ textarea:disabled {
   }
 
   .stamina-pill {
-    max-width: 64px;
+    max-width: none;
   }
 
   .chance-pill svg {
@@ -3437,6 +3571,6 @@ textarea:disabled {
   }
 
   .object-virtual-list {
-    height: 430px;
+    height: calc(100dvh - 300px);
   }
 }
