@@ -2,6 +2,7 @@ export type ObjectType = "element" | "item" | "equipment" | "creature" | "concep
 export type ObjectSource = "system" | "llm" | "easter_egg";
 export type BattleMode = "solo" | "team";
 export type BattleType = "ranked" | "casual" | "friend";
+export type BattlePaymentMethod = "chance" | "diamonds";
 export type CraftOperation = "add" | "subtract";
 export type CraftIngredientSourceType = "owned" | "plaza";
 export type PlazaSortMode = "hot" | "recent";
@@ -27,8 +28,10 @@ export interface User {
   stamina_reserve_max: number;
   stamina_reserve_next_recovery_at?: string | null;
   diamonds: number;
+  wish_points: number;
   object_storage_count: number;
   object_storage_limit: number;
+  craft_category_inheritance_enabled: boolean;
   created_at: string;
   last_login_at?: string | null;
 }
@@ -84,8 +87,17 @@ export interface ObjectListResponse {
 export interface ObjectDestroyResponse {
   ok: boolean;
   destroyed_object_id: number;
+  wish_points: number;
   object_storage_count: number;
   object_storage_limit: number;
+}
+
+export interface WishLampResponse {
+  object: GameObject;
+  cost_wish_points: number;
+  wish_points: number;
+  first_discovery: boolean;
+  twist_note: string;
 }
 
 export interface ObjectPreferences {
@@ -230,6 +242,9 @@ export interface Battle {
   id: number;
   mode: BattleMode;
   battle_type: BattleType;
+  payment_method: BattlePaymentMethod;
+  diamond_cost: number;
+  llm_total_tokens: number;
   background_pool?: string | null;
   attacker_id: number;
   attacker_nickname: string;
@@ -392,6 +407,36 @@ export interface AdminObjectListResponse {
   offset: number;
 }
 
+export interface AdminCraftPathStep {
+  step: number;
+  recipe_id: number;
+  operation: CraftOperation;
+  ingredient_a: GameObject;
+  ingredient_b: GameObject;
+  result: GameObject;
+}
+
+export interface AdminCraftPathTreeNode {
+  object: GameObject;
+  recipe_id?: number | null;
+  operation?: CraftOperation | null;
+  ingredient_a?: AdminCraftPathTreeNode | null;
+  ingredient_b?: AdminCraftPathTreeNode | null;
+  is_base: boolean;
+}
+
+export interface AdminCraftPathResponse {
+  target: GameObject;
+  reachable: boolean;
+  elapsed_ms: number;
+  tree_step_count: number;
+  unique_step_count: number;
+  scanned_recipe_count: number;
+  base_object_ids: number[];
+  steps: AdminCraftPathStep[];
+  tree?: AdminCraftPathTreeNode | null;
+}
+
 export type AdminObjectUpdatePayload = Partial<{
   name: string;
   emoji: string;
@@ -454,6 +499,7 @@ export interface AdminPlayer {
   stamina_reserve_max: number;
   stamina_reserve_next_recovery_at?: string | null;
   diamonds: number;
+  wish_points: number;
   discovered_count: number;
   battle_count: number;
   friend_count: number;

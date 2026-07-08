@@ -29,9 +29,11 @@ export function AccountPanel({
   const [confirmPassword, setConfirmPassword] = useState("");
   const [profileError, setProfileError] = useState("");
   const [passwordError, setPasswordError] = useState("");
+  const [gamePreferenceError, setGamePreferenceError] = useState("");
   const [resetError, setResetError] = useState("");
   const [profileLoading, setProfileLoading] = useState(false);
   const [passwordLoading, setPasswordLoading] = useState(false);
+  const [gamePreferenceLoading, setGamePreferenceLoading] = useState(false);
   const [resetLoading, setResetLoading] = useState(false);
 
   useEffect(() => {
@@ -100,6 +102,20 @@ export function AccountPanel({
     }
   }
 
+  async function toggleCraftCategoryInheritance(enabled: boolean) {
+    setGamePreferenceError("");
+    setGamePreferenceLoading(true);
+    try {
+      const response = await api.updateProfile({ craft_category_inheritance_enabled: enabled });
+      onUserChanged(response.user);
+      onToast("游戏偏好已保存");
+    } catch (err) {
+      setGamePreferenceError(errorText(err));
+    } finally {
+      setGamePreferenceLoading(false);
+    }
+  }
+
   return (
     <section className="panel-column">
       <div className="section-heading">
@@ -128,6 +144,7 @@ export function AccountPanel({
               <span key={background}>{eloPairText(user, background)}</span>
             ))}
             <span>钻石 {user.diamonds}</span>
+            <span>许愿值 {user.wish_points}</span>
             <span>体力 {user.stamina}/{user.stamina_max} · 储备 {user.stamina_reserve}/{user.stamina_reserve_max}</span>
             <span>战斗次数 {user.battle_chances}</span>
           </div>
@@ -219,6 +236,21 @@ export function AccountPanel({
           >
             重置显示偏好
           </button>
+        </section>
+
+        <section className="account-panel game-preferences-panel">
+          <h3>游戏偏好</h3>
+          <label className="checkbox-control">
+            <input
+              type="checkbox"
+              checked={user.craft_category_inheritance_enabled !== false}
+              disabled={gamePreferenceLoading}
+              onChange={(event) => void toggleCraftCategoryInheritance(event.target.checked)}
+            />
+            <span>合成结果自动继承材料共同分类</span>
+          </label>
+          <p className="muted">两个材料同属某分类时，成功产物会自动加入该分类。</p>
+          {gamePreferenceError && <p className="form-error">{gamePreferenceError}</p>}
         </section>
 
         <section className="account-panel">

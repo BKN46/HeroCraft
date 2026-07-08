@@ -58,11 +58,29 @@ def _player_object_names(db: Session, user_id: int) -> list[tuple[int, str]]:
     ]
 
 
-async def _classify_object_names(category_name: str, requirement: str, objects: list[tuple[int, str]]) -> set[int]:
+async def _classify_object_names(
+    category_name: str,
+    requirement: str,
+    objects: list[tuple[int, str]],
+    *,
+    user_id: int,
+    evaluated_count: int,
+) -> set[int]:
     matched_ids: set[int] = set()
-    for batch in _chunked(objects, AUTO_CATEGORY_BATCH_SIZE):
+    for batch_index, batch in enumerate(_chunked(objects, AUTO_CATEGORY_BATCH_SIZE), start=1):
         names = [name for _object_id, name in batch]
-        timed = await generate_object_category_matches(category_name, requirement, names)
+        timed = await generate_object_category_matches(
+            category_name,
+            requirement,
+            names,
+            user_id=user_id,
+            source="player",
+            context={
+                "batch_index": batch_index,
+                "batch_size": len(batch),
+                "evaluated_count": evaluated_count,
+            },
+        )
         result = timed.data
         assert isinstance(result, LLMObjectCategoryResult)
         for matched_index in result.matched_indexes:
@@ -113,7 +131,13 @@ async def auto_classify_objects(db: Session, user: User, category_name: str, req
             raise HTTPException(status_code=400, detail="钻石不足")
         try:
             release_connection(db, commit=False)
-            matched_ids = await _classify_object_names(category_name, requirement, objects)
+            matched_ids = await _classify_object_names(
+                category_name,
+                requirement,
+                objects,
+                user_id=user_id,
+                evaluated_count=evaluated_count,
+            )
         except (RuntimeError, ValueError) as exc:
             increment("object_category.auto.errors")
             log_exception_event(

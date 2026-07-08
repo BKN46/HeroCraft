@@ -1,11 +1,19 @@
-import { Search, Trash2, Users, X } from "lucide-react";
+import { Gem, Search, Trash2, Users, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api";
 import { EmptyState, LoadingState, eloPairText, errorText } from "../../shared/common";
-import type { BattleMode, Friend } from "../../types";
+import type { BattleMode, BattlePaymentMethod, Friend, User } from "../../types";
 import { battleResultLabel } from "../battle/BattlePanel";
 
-export function SocialPanel({ onToast }: { onToast: (message: string) => void }) {
+export function SocialPanel({
+  currentUser,
+  onToast,
+  onUserChanged
+}: {
+  currentUser: User;
+  onToast: (message: string) => void;
+  onUserChanged: () => Promise<void>;
+}) {
   const [q, setQ] = useState("");
   const [results, setResults] = useState<Array<{ id: number; nickname: string }>>([]);
   const [friends, setFriends] = useState<Friend[]>([]);
@@ -45,11 +53,19 @@ export function SocialPanel({ onToast }: { onToast: (message: string) => void })
     }
   }
 
-  async function challenge(friend: Friend, mode: BattleMode) {
-    setAction(`challenge-${friend.id}-${mode}`);
+  async function challenge(friend: Friend, mode: BattleMode, paymentMethod: BattlePaymentMethod = "chance") {
+    const actionKey = `challenge-${friend.id}-${mode}-${paymentMethod}`;
+    setAction(actionKey);
     try {
-      const battle = await api.friendBattle(friend.id, mode);
-      onToast(`切磋${battleResultLabel(battle)}：${battle.summary}`);
+      const battle = await api.friendBattle(friend.id, mode, paymentMethod);
+      await onUserChanged().catch(() => undefined);
+      if (paymentMethod === "diamonds") {
+        onToast(
+          `钻石切磋${battleResultLabel(battle)}：${battle.summary}（${battle.llm_total_tokens.toLocaleString()} tokens，${battle.diamond_cost} 钻石）`
+        );
+      } else {
+        onToast(`切磋${battleResultLabel(battle)}：${battle.summary}`);
+      }
     } catch (err) {
       onToast(errorText(err));
     } finally {
@@ -115,10 +131,28 @@ export function SocialPanel({ onToast }: { onToast: (message: string) => void })
               <small>{eloPairText(friend, "现实")}</small>
               <div className="friend-actions">
                 <button className="icon-text-button" onClick={() => challenge(friend, "solo")} disabled={!!action}>
-                  {action === `challenge-${friend.id}-solo` ? "切磋中" : "Solo"}
+                  {action === `challenge-${friend.id}-solo-chance` ? "切磋中" : "Solo"}
                 </button>
                 <button className="icon-text-button" onClick={() => challenge(friend, "team")} disabled={!!action}>
-                  {action === `challenge-${friend.id}-team` ? "切磋中" : "小队"}
+                  {action === `challenge-${friend.id}-team-chance` ? "切磋中" : "小队"}
+                </button>
+                <button
+                  className="icon-text-button"
+                  onClick={() => challenge(friend, "solo", "diamonds")}
+                  disabled={!!action || currentUser.diamonds < 100}
+                  title={currentUser.diamonds < 100 ? "至少需要100钻石" : "使用钻石挑战 Solo"}
+                >
+                  <Gem size={15} />
+                  {action === `challenge-${friend.id}-solo-diamonds` ? "切磋中" : "钻石Solo"}
+                </button>
+                <button
+                  className="icon-text-button"
+                  onClick={() => challenge(friend, "team", "diamonds")}
+                  disabled={!!action || currentUser.diamonds < 100}
+                  title={currentUser.diamonds < 100 ? "至少需要100钻石" : "使用钻石挑战小队"}
+                >
+                  <Gem size={15} />
+                  {action === `challenge-${friend.id}-team-diamonds` ? "切磋中" : "钻石小队"}
                 </button>
               </div>
             </article>

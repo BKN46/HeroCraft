@@ -61,7 +61,16 @@ async def enrich_batches(object_ids: list[int], batch_size: int, *, dry_run: boo
             )
         if not objects:
             continue
-        timed = await generate_equipment_enrichment(objects)
+        timed = await generate_equipment_enrichment(
+            objects,
+            source="tool",
+            context={
+                "tool": "enrich_equipment",
+                "dry_run": dry_run,
+                "overwrite": overwrite,
+                "object_ids": batch_ids,
+            },
+        )
         assert isinstance(timed.data, LLMEquipmentEnrichmentResult)
         with SessionLocal() as db:
             fresh_objects = load_equipment_for_enrichment(

@@ -13,11 +13,12 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from .config import settings
 from .db import Base, engine, session_scope
-from .routers import admin, auth, battles, craft, daily_contest, loadouts, objects, plaza, redemption, social, wallet
+from .routers import admin, auth, battles, craft, daily_contest, loadouts, objects, plaza, redemption, social, wallet, wishing_lamp
 from .services.bootstrap import bootstrap_database
 from .services.craft import load_recipe_cache
 from .services.metrics import increment, observe
 from .services.runtime_logging import configure_logging, log_event, log_exception_event, sanitize_for_log
+from .services.llm_usage import reset_current_request_id, set_current_request_id
 from .services.seasons import ensure_current_season, refresh_leaderboard
 from .services.tasks import create_task_manager
 from .services.battle import RANKED_BACKGROUNDS
@@ -60,6 +61,7 @@ def create_app() -> FastAPI:
         start = time.perf_counter()
         request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
         request.state.request_id = request_id
+        request_token = set_current_request_id(request_id)
         increment("http.requests")
         try:
             response = await call_next(request)
@@ -79,6 +81,8 @@ def create_app() -> FastAPI:
                 client_host=request.client.host if request.client else None,
             )
             raise
+        finally:
+            reset_current_request_id(request_token)
         increment(f"http.status.{response.status_code // 100}xx")
         if response.status_code >= 500:
             increment("http.errors")
@@ -174,6 +178,7 @@ def create_app() -> FastAPI:
     app.include_router(social.router, prefix="/api")
     app.include_router(redemption.router, prefix="/api")
     app.include_router(wallet.router, prefix="/api")
+    app.include_router(wishing_lamp.router, prefix="/api")
     app.include_router(admin.router, prefix="/api")
     return app
 

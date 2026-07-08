@@ -172,6 +172,7 @@ def destroy_player_object(db: Session, user: User, object_id: int) -> tuple[int,
     db.delete(discovery)
     unset_object(db, user.id, object_id)
     changed_loadouts = cleanup_loadouts_for_removed_object(db, user.id, obj)
+    user.wish_points = max(0, int(getattr(user, "wish_points", 0) or 0)) + 1
     db.flush()
     return player_object_count(db, user.id), changed_loadouts
 

@@ -1,9 +1,10 @@
-import { Boxes, FlaskConical, Gamepad2, Gift, LogOut } from "lucide-react";
+import { Boxes, FlaskConical, Gamepad2, Gift, Lamp, LogOut } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { siQq } from "simple-icons";
 import { useGameStore } from "../gameStore";
 import { CraftPanel } from "../features/craft/CraftPanel";
 import { PlazaPanel } from "../features/plaza/PlazaPanel";
+import { WishingLampPanel } from "../features/lamp/WishingLampPanel";
 import { LoadoutPanel } from "../features/loadouts/LoadoutPanel";
 import { BattlePanel } from "../features/battle/BattlePanel";
 import { DailyContestPanel } from "../features/daily/DailyContestPanel";
@@ -36,6 +37,7 @@ export function AppContent() {
     loadObjectCategories,
     setObjectCategories,
     replaceObjects,
+    upsertObject,
     loadLoadouts,
     upsertLoadout,
     notify,
@@ -103,6 +105,21 @@ export function AppContent() {
         onToast={notify}
       />
     );
+  } else if (activeTab === "lamp") {
+    sidePanel = (
+      <WishingLampPanel
+        currentUser={user}
+        onObjectReceived={upsertObject}
+        onObjectsRefresh={async () => {
+          await loadObjects({ suppressRecoverableError: true });
+        }}
+        onUserPatched={patchCurrentUser}
+        onUserRefresh={async () => {
+          await refreshUser({ suppressRecoverableError: true });
+        }}
+        onToast={notify}
+      />
+    );
   } else if (activeTab === "loadouts") {
     sidePanel = (
       <LoadoutPanel
@@ -131,9 +148,17 @@ export function AppContent() {
   } else if (activeTab === "leaderboard") {
     sidePanel = <LeaderboardPanel />;
   } else if (activeTab === "social") {
-    sidePanel = <SocialPanel onToast={notify} />;
+    sidePanel = (
+      <SocialPanel
+        currentUser={user}
+        onToast={notify}
+        onUserChanged={async () => {
+          await refreshUser();
+        }}
+      />
+    );
   } else if (activeTab === "messages") {
-    sidePanel = <MessagesPanel />;
+    sidePanel = <MessagesPanel currentUser={user} />;
   } else if (activeTab === "redeem") {
     sidePanel = (
       <RedeemPanel
@@ -201,6 +226,7 @@ export function AppContent() {
         </div>
         <div className="top-actions">
           <span className="chance-pill"><Gift size={16} /> {user.diamonds}</span>
+          <span className="chance-pill"><Lamp size={16} /> {user.wish_points}</span>
           <span className="chance-pill stamina-pill">
             <FlaskConical size={16} />
             <span className="stamina-values">

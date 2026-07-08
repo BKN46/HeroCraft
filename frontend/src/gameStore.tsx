@@ -1,6 +1,6 @@
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api, type ApiRequestOptions, isAbortError, setRecoverableErrorHandler, setUnauthorizedHandler } from "./api";
-import { listCachedObjects, replaceCachedObjects } from "./db";
+import { cacheObjects, listCachedObjects, replaceCachedObjects } from "./db";
 import { normalizeGameObject, sortObjectsByEmoji } from "./gameRules";
 import type { GameObject, Loadout, ObjectCategory, ObjectListResponse, User } from "./types";
 
@@ -26,6 +26,7 @@ type GameStore = {
   loadObjectCategories: (options?: ApiRequestOptions) => Promise<void>;
   setObjectCategories: (categories: ObjectCategory[]) => void;
   replaceObjects: (objects: GameObject[]) => Promise<void>;
+  upsertObject: (object: GameObject) => Promise<void>;
   loadLoadouts: (options?: ApiRequestOptions) => Promise<void>;
   upsertLoadout: (loadout: Loadout) => void;
   notify: (message: string) => void;
@@ -70,9 +71,11 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
   const [loadouts, setLoadouts] = useState<Loadout[]>([]);
   const [loadoutsLoading, setLoadoutsLoading] = useState(false);
   const [notification, setNotification] = useState<GameNotification | null>(null);
+  const notificationIdRef = useRef(0);
 
   const notify = useCallback((message: string) => {
-    setNotification({ id: Date.now(), message });
+    notificationIdRef.current += 1;
+    setNotification({ id: notificationIdRef.current, message });
   }, []);
 
   const clearNotification = useCallback(() => {
@@ -98,6 +101,12 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
     const sorted = sortObjectsByEmoji(nextObjects.map(normalizeGameObject));
     await replaceCachedObjects(sorted);
     setObjects(sorted);
+  }, []);
+
+  const upsertObject = useCallback(async (object: GameObject) => {
+    const normalized = normalizeGameObject(object);
+    setObjects((current) => sortObjectsByEmoji([...current.filter((item) => item.id !== normalized.id), normalized]));
+    await cacheObjects([normalized]);
   }, []);
 
   const loadObjects = useCallback(async (options: ApiRequestOptions = {}) => {
@@ -207,6 +216,7 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
       loadObjectCategories,
       setObjectCategories,
       replaceObjects,
+      upsertObject,
       loadLoadouts,
       upsertLoadout,
       notify,
@@ -231,6 +241,7 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
       replaceObjects,
       setCurrentUser,
       setObjectCategories,
+      upsertObject,
       upsertLoadout,
       user
     ]

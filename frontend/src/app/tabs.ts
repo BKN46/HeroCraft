@@ -1,9 +1,10 @@
-import { Bell, FlaskConical, GalleryHorizontalEnd, Gift, LineChart, Settings, Shield, Swords, Trophy, Users, type LucideIcon } from "lucide-react";
+import { Bell, FlaskConical, GalleryHorizontalEnd, Gift, Lamp, LineChart, Settings, Shield, Swords, Trophy, Users, type LucideIcon } from "lucide-react";
 import type { Tab } from "../shared/common";
 
 export const navItems: Array<{ tab: Tab; label: string; icon: LucideIcon }> = [
   { tab: "craft", label: "合成", icon: FlaskConical },
   { tab: "plaza", label: "广场", icon: GalleryHorizontalEnd },
+  { tab: "lamp", label: "神灯", icon: Lamp },
   { tab: "loadouts", label: "阵容", icon: Shield },
   { tab: "battle", label: "战斗", icon: Swords },
   { tab: "daily", label: "日赛", icon: Trophy },
@@ -15,7 +16,7 @@ export const navItems: Array<{ tab: Tab; label: string; icon: LucideIcon }> = [
 ];
 
 export function isTab(value: string): value is Tab {
-  return ["craft", "plaza", "loadouts", "battle", "daily", "leaderboard", "social", "messages", "redeem", "account", "admin"].includes(value);
+  return ["craft", "plaza", "lamp", "loadouts", "battle", "daily", "leaderboard", "social", "messages", "redeem", "account", "admin"].includes(value);
 }
 
 export function tabFromHash(hash: string, isAdmin = false): Tab {

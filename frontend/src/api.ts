@@ -1,6 +1,7 @@
 import type {
   Battle,
   BattleMode,
+  BattlePaymentMethod,
   CraftIngredientSource,
   CraftOperation,
   CraftFailureListResponse,
@@ -21,6 +22,7 @@ import type {
   AdminAuditListResponse,
   AdminMetrics,
   AdminPlayerListResponse,
+  AdminCraftPathResponse,
   AutoObjectCategoryResponse,
   GameObject,
   LeaderboardEntry,
@@ -38,7 +40,8 @@ import type {
   RankedBackground,
   User,
   WalletExchangeResponse,
-  WalletExchangeTarget
+  WalletExchangeTarget,
+  WishLampResponse
 } from "./types";
 
 const DEFAULT_API_BASE = "/api";
@@ -49,6 +52,11 @@ let recoverableErrorHandler: ((message: string, error: ApiError) => void) | null
 export type ApiRequestOptions = {
   signal?: AbortSignal;
   suppressRecoverableError?: boolean;
+};
+
+export type ProfileUpdatePayload = {
+  nickname?: string;
+  craft_category_inheritance_enabled?: boolean;
 };
 
 export class ApiError extends Error {
@@ -135,10 +143,10 @@ export const api = {
     }, options),
   logout: (options?: ApiRequestOptions) => request<{ ok: boolean }>("/auth/logout", { method: "POST" }, options),
   me: (options?: ApiRequestOptions) => request<{ user: User }>("/auth/me", {}, options),
-  updateProfile: (nickname: string, options?: ApiRequestOptions) =>
+  updateProfile: (payload: string | ProfileUpdatePayload, options?: ApiRequestOptions) =>
     request<{ user: User }>("/auth/profile", {
       method: "PATCH",
-      body: JSON.stringify({ nickname })
+      body: JSON.stringify(typeof payload === "string" ? { nickname: payload } : payload)
     }, options),
   changePassword: (old_password: string, new_password: string, options?: ApiRequestOptions) =>
     request<{ ok: boolean }>("/auth/password", {
@@ -182,6 +190,11 @@ export const api = {
     }, options),
   destroyObject: (objectId: number, options?: ApiRequestOptions) =>
     request<ObjectDestroyResponse>(`/objects/${objectId}`, { method: "DELETE" }, options),
+  wish: (wish: string, options?: ApiRequestOptions) =>
+    request<WishLampResponse>("/wishing-lamp/wish", {
+      method: "POST",
+      body: JSON.stringify({ wish })
+    }, options),
   syncPull: (page = 1, pageSize = 200, options?: ApiRequestOptions) => request<{ items: GameObject[]; page: number; page_size: number; total: number; sync_count_today: number }>(`/sync/pull?page=${page}&page_size=${pageSize}`, {}, options),
   craft: (ingredientIds: number[], operation: CraftOperation = "add", options?: ApiRequestOptions) =>
     request<CraftResponse>("/craft", {
@@ -218,10 +231,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ mode, battle_type })
     }, options),
-  friendBattle: (friend_id: number, mode: BattleMode, options?: ApiRequestOptions) =>
+  friendBattle: (friend_id: number, mode: BattleMode, payment_method: BattlePaymentMethod = "chance", options?: ApiRequestOptions) =>
     request<Battle>("/battles/friend", {
       method: "POST",
-      body: JSON.stringify({ friend_id, mode })
+      body: JSON.stringify({ friend_id, mode, payment_method })
     }, options),
   battles: (options?: ApiRequestOptions) => request<Battle[]>("/battles/mine", {}, options),
   battleDetail: (battleId: number, options?: ApiRequestOptions) => request<Battle>(`/battles/${battleId}`, {}, options),
@@ -312,8 +325,15 @@ export const api = {
     }, options),
   adminPlayers: (params = "", options?: ApiRequestOptions) => request<AdminPlayerListResponse>(`/admin/players${params}`, {}, options),
   adminObjects: (params = "", options?: ApiRequestOptions) => request<AdminObjectListResponse>(`/admin/objects${params}`, {}, options),
+  adminCraftPath: (objectId: number, options?: ApiRequestOptions) =>
+    request<AdminCraftPathResponse>(`/admin/objects/${objectId}/craft-path`, {}, options),
   adminAddPlayerDiamonds: (userId: number, amount: number, note?: string, options?: ApiRequestOptions) =>
     request<AdminPlayerActionResponse>(`/admin/players/${userId}/diamonds`, {
+      method: "POST",
+      body: JSON.stringify({ amount, note })
+    }, options),
+  adminAddPlayerWishPoints: (userId: number, amount: number, note?: string, options?: ApiRequestOptions) =>
+    request<AdminPlayerActionResponse>(`/admin/players/${userId}/wish-points`, {
       method: "POST",
       body: JSON.stringify({ amount, note })
     }, options),

@@ -27,15 +27,17 @@ os.environ.setdefault(
 os.environ.setdefault("HEROCRAFT_LLM_MOCK", "true")
 
 from backend.app.db import Base  # noqa: E402
-from backend.app.models import AdminAudit, Battle, BattleBalanceAdjustment, DailyContest, DailyContestSubmission, GameObject, LeaderboardCache, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerDiscovery, PlayerBitmap, PlazaDisplay, Recipe, Season, User  # noqa: E402
+from backend.app.models import AdminAudit, Battle, BattleBalanceAdjustment, DailyContest, DailyContestSubmission, GameObject, LeaderboardCache, LLMTokenUsageRecord, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerDiscovery, PlayerBitmap, PlazaDisplay, Recipe, Season, User  # noqa: E402
 from backend.app.services import auto_balance as auto_balance_service  # noqa: E402
 from backend.app.services.easter_eggs import EASTER_EGG_SOURCE, load_easter_egg_objects  # noqa: E402
 from backend.app.services.auto_balance import (  # noqa: E402
+    AUTO_BALANCE_BACKGROUND_CORRECTION_ACTION,
     AUTO_BALANCE_OBJECT_ADJUST_ACTION,
     AUTO_BALANCE_SOFT_ADJUST_ACTION,
     BalanceTargetStats,
     active_balance_adjustments_for_member,
     apply_balance_review,
+    build_balance_candidates,
     collect_balance_stats,
     config_target_key,
     creature_target_key,
@@ -61,6 +63,7 @@ from backend.app.services.client_ip import client_ip_from_headers_and_peer  # no
 from backend.app.services import consistency as consistency_service  # noqa: E402
 from backend.app.services import seasons as seasons_service  # noqa: E402
 from backend.app.services.consistency import check_recipe_cache_consistency  # noqa: E402
+from backend.app.services.craft_path import shortest_craft_path  # noqa: E402
 from backend.app.services.craft import RecipeCacheValue, load_recipe_cache, normalize_pair, recipe_cache, recipe_cache_key, recipe_cache_snapshot, set_recipe_cache_value  # noqa: E402
 from backend.app.services.equipment_enrichment import EQUIPMENT_ENRICHMENT_AUDIT_ACTION, apply_equipment_enrichment_result, loadout_equipment_ids, used_equipment_ids  # noqa: E402
 from backend.app.services.language import UNDISPLAYABLE_FAILURE_REASON, contains_china_sensitive_political_content, contains_disallowed_adult_content, normalize_emoji_text, normalize_object_attrs  # noqa: E402
@@ -86,6 +89,7 @@ from backend.app.services.llm import (  # noqa: E402
     _mock_craft_result,
 )
 from backend.app.services import llm as llm_service  # noqa: E402
+from backend.app.services import llm_usage as llm_usage_service  # noqa: E402
 from backend.app.services import runtime_logging  # noqa: E402
 from backend.app.services.runtime_logging import sanitize_for_log  # noqa: E402
 from backend.app.services.tasks import ScheduledJob, ScheduledTaskManager  # noqa: E402
@@ -1063,6 +1067,8 @@ def test_mythic_scale_detection_does_not_promote_ordinary_fantasy_creatures():
 
 
 def test_llm_craft_final_failure_log_omits_traceback(monkeypatch, caplog):
+    usage_records: list[dict] = []
+
     class FailingAsyncClient:
         def __init__(self, *args, **kwargs):
             pass
@@ -1089,10 +1095,11 @@ def test_llm_craft_final_failure_log_omits_traceback(monkeypatch, caplog):
         ),
     )
     monkeypatch.setattr(llm_service.httpx, "AsyncClient", FailingAsyncClient)
+    monkeypatch.setattr(llm_service, "record_llm_usage", lambda **kwargs: usage_records.append(kwargs))
 
     with caplog.at_level(logging.ERROR, logger="herocraft"):
         with pytest.raises(RuntimeError):
-            asyncio.run(llm_service.generate_craft_result(water, fire))
+            asyncio.run(llm_service.generate_craft_result(water, fire, user_id=7, source="player"))
 
     failure_logs = [record for record in caplog.records if '"event": "llm.craft_failed"' in record.message]
     assert len(failure_logs) == 1
@@ -1101,6 +1108,105 @@ def test_llm_craft_final_failure_log_omits_traceback(monkeypatch, caplog):
     payload = json.loads(failure_logs[0].message)
     assert payload["error_type"] == "ConnectError"
     assert payload["failure_reason"] == "mock upstream failure"
+    assert [record["attempt"] for record in usage_records] == [1, 2, 3]
+    assert {record["status"] for record in usage_records} == {"error"}
+    assert all(record["feature"] == "craft" for record in usage_records)
+    assert all(record["user_id"] == 7 for record in usage_records)
+
+
+def test_parse_llm_usage_handles_missing_and_partial_payload():
+    assert llm_usage_service.parse_llm_usage({}) is None
+    assert llm_usage_service.parse_llm_usage({"usage": None}) is None
+
+    usage = llm_usage_service.parse_llm_usage(
+        {
+            "usage": {
+                "prompt_tokens": "12",
+                "completion_tokens": 5,
+                "prompt_cache_hit_tokens": 2,
+            }
+        }
+    )
+
+    assert usage is not None
+    assert usage.prompt_tokens == 12
+    assert usage.completion_tokens == 5
+    assert usage.total_tokens == 17
+    assert usage.raw["prompt_cache_hit_tokens"] == 2
+
+
+def test_wish_lamp_uses_dedicated_model(monkeypatch):
+    requests: list[dict] = []
+    usage_records: list[dict] = []
+
+    class WishLampResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "success": True,
+                                    "name": "龙形便签夹",
+                                    "emoji": "🪔",
+                                    "type": "item",
+                                    "description": "看起来像龙，实际只能夹便签。",
+                                    "basis_category": "现实机制",
+                                    "basis_note": "神灯把愿望按外形理解成桌面用品。",
+                                    "twisted_from_original_intent": True,
+                                    "twist_note": "字面给了龙形，实际只是便签夹。",
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 101, "completion_tokens": 22, "total_tokens": 123},
+            }
+
+    class WishLampAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            requests.append(kwargs["json"])
+            return WishLampResponse()
+
+    monkeypatch.setattr(
+        llm_service,
+        "settings",
+        SimpleNamespace(
+            llm_mock=False,
+            deepseek_base_url="https://example.test",
+            deepseek_api_key="test-key",
+            llm_model="standard-model",
+            wish_lamp_llm_model="wish-model",
+        ),
+    )
+    monkeypatch.setattr(llm_service.httpx, "AsyncClient", WishLampAsyncClient)
+    monkeypatch.setattr(llm_service, "record_llm_usage", lambda **kwargs: usage_records.append(kwargs))
+
+    timed = asyncio.run(llm_service.generate_wish_result("龙", user_id=42, source="player"))
+
+    assert requests[0]["model"] == "wish-model"
+    assert requests[0]["model"] != "standard-model"
+    assert timed.data.name == "龙形便签夹"
+    assert timed.usage is not None
+    assert timed.usage.total_tokens == 123
+    assert usage_records[0]["feature"] == "wish_lamp"
+    assert usage_records[0]["model"] == "wish-model"
+    assert usage_records[0]["user_id"] == 42
+    assert usage_records[0]["usage"].total_tokens == 123
 
 
 def test_llm_battle_schema_limits_summary_length():
@@ -1117,12 +1223,17 @@ def test_llm_battle_schema_limits_summary_length():
 
 
 def test_llm_battle_retries_wrong_schema_without_success(monkeypatch, caplog):
+    usage_records: list[dict] = []
+
     class WrongSchemaBattleResponse:
         def raise_for_status(self):
             return None
 
         def json(self):
-            return {"choices": [{"message": {"content": json.dumps({"success": False})}}]}
+            return {
+                "choices": [{"message": {"content": json.dumps({"success": False})}}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10},
+            }
 
     class WrongSchemaBattleClient:
         attempts = 0
@@ -1151,6 +1262,7 @@ def test_llm_battle_retries_wrong_schema_without_success(monkeypatch, caplog):
         ),
     )
     monkeypatch.setattr(llm_service.httpx, "AsyncClient", WrongSchemaBattleClient)
+    monkeypatch.setattr(llm_service, "record_llm_usage", lambda **kwargs: usage_records.append(kwargs))
     attacker = {"members": [{"character": {"name": "水元素", "background": "现实"}}], "battle_pool": "现实"}
     defender = {"members": [{"character": {"name": "火元素", "background": "现实"}}], "battle_pool": "现实"}
 
@@ -1167,6 +1279,8 @@ def test_llm_battle_retries_wrong_schema_without_success(monkeypatch, caplog):
     assert payload["error_type"] == "ValidationError"
     assert "environment: Field required" in payload["failure_reason"]
     assert "weather: Field required" in payload["failure_reason"]
+    assert [record["status"] for record in usage_records] == ["validation_error", "validation_error", "validation_error"]
+    assert all(record["usage"].total_tokens == 10 for record in usage_records)
     assert failure_logs[0].exc_info is None
     assert "Traceback" not in failure_logs[0].message
 
@@ -1271,6 +1385,10 @@ def test_equipment_background_inference_and_effect_context():
     assert infer_equipment_background(GameObject(name="黑暗森林鱼雷", emoji="🚀", type="equipment", description="广播坐标的星际武器")) == "幻想"
     assert infer_equipment_background(GameObject(name="航空母舰", emoji="🚢", type="equipment", description="大型现代海军舰艇")) == "现实"
     assert infer_equipment_background(GameObject(name="钢剑", emoji="🗡️", type="equipment", description="锻造钢制剑")) in {"现实", "历史"}
+    assert infer_equipment_background(GameObject(name="苏联现代坦克", emoji="🛞", type="equipment", background="历史", description="冷战时期设计且现实仍可解释的坦克")) == "现实"
+    assert infer_equipment_background(GameObject(name="AK-47步枪", emoji="🔫", type="equipment", background="历史", description="苏制近现代现实枪械")) == "现实"
+    assert infer_equipment_background(GameObject(name="历史错标魔法杖", emoji="🪄", type="equipment", background="历史", description="释放魔法的法杖")) == "幻想"
+    assert infer_equipment_background(GameObject(name="历史错标盘古斧", emoji="🪓", type="equipment", background="历史", description="盘古开天辟地的神斧")) == "神话"
 
     lin = GameObject(name="林则徐", emoji="🧑", type="creature", background="历史", character_summary="历史人物")
     carrier = GameObject(name="航空母舰", emoji="🚢", type="equipment", description="需要庞大舰员、燃料、弹药与海上后勤的现代复杂系统")
@@ -1681,6 +1799,110 @@ def test_auto_balance_stats_filter_ranked_elo_and_strict_win_rate():
     ) == []
 
 
+def test_auto_balance_stats_excludes_mirrored_targets():
+    mirrored = Battle(
+        attacker_id=1,
+        defender_id=2,
+        mode="solo",
+        battle_type="ranked",
+        background_pool="幻想",
+        attacker_snapshot=json.dumps(
+            _auto_balance_snapshot(character_id=1, character_name="镜像生物", equipment_ids=[10]),
+            ensure_ascii=False,
+        ),
+        defender_snapshot=json.dumps(
+            _auto_balance_snapshot(character_id=1, character_name="镜像生物", equipment_ids=[10]),
+            ensure_ascii=False,
+        ),
+        environment="测试场",
+        weather="晴朗",
+        winner_user_id=1,
+        summary="镜像测试",
+        attacker_elo_before=1000,
+        attacker_elo_after=1010,
+        defender_elo_before=1000,
+        defender_elo_after=990,
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    assert collect_balance_stats([mirrored]) == {}
+
+    normal = Battle(
+        attacker_id=1,
+        defender_id=3,
+        mode="solo",
+        battle_type="ranked",
+        background_pool="幻想",
+        attacker_snapshot=json.dumps(
+            _auto_balance_snapshot(character_id=1, character_name="镜像生物", equipment_ids=[10]),
+            ensure_ascii=False,
+        ),
+        defender_snapshot=json.dumps(
+            _auto_balance_snapshot(character_id=2, character_name="普通对手", equipment_ids=[20]),
+            ensure_ascii=False,
+        ),
+        environment="测试场",
+        weather="晴朗",
+        winner_user_id=1,
+        summary="正常测试",
+        attacker_elo_before=1000,
+        attacker_elo_after=1010,
+        defender_elo_before=1000,
+        defender_elo_after=990,
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+    stats = collect_balance_stats([mirrored, normal])
+    assert stats[creature_target_key(1)].appearances == 1
+    assert stats[creature_target_key(1)].wins == 1
+    assert stats[equipment_target_key(10)].appearances == 1
+    assert stats[equipment_target_key(10)].wins == 1
+    assert stats[config_target_key(1, [10])].appearances == 1
+    assert stats[config_target_key(1, [10])].wins == 1
+
+
+def test_auto_balance_candidates_correct_equipment_background_and_attach_to_config():
+    db = _memory_session()
+    try:
+        equipment = GameObject(
+            id=10,
+            name="苏联现代坦克",
+            emoji="🛞",
+            type="equipment",
+            description="冷战时期设计且现实仍可解释的坦克。",
+            background="历史",
+            specialty="装甲突击",
+            weakness="依赖燃料、弹药、乘员与维护",
+        )
+        db.add(equipment)
+        db.add_all(
+            [
+                _auto_balance_battle(attacker_won=index < 7, defender_id=2 + index % 4)
+                for index in range(8)
+            ]
+        )
+        db.flush()
+
+        candidates, _window_start, _window_end, battle_count = build_balance_candidates(
+            db,
+            now=datetime(2026, 1, 1, 1, tzinfo=timezone.utc),
+        )
+
+        assert battle_count == 8
+        assert equipment.background == "现实"
+        equipment_candidate = next(item for item in candidates if item["target_key"] == equipment_target_key(10))
+        config_candidate = next(item for item in candidates if item["target_key"] == config_target_key(1, [10, 11]))
+        assert equipment_candidate["background_corrections"][0]["old_background"] == "历史"
+        assert equipment_candidate["background_corrections"][0]["new_background"] == "现实"
+        assert any(item["object_id"] == 10 for item in config_candidate["background_corrections"])
+        assert config_candidate["target_type"] == "config"
+        db.flush()
+        audit = db.scalar(select(AdminAudit).where(AdminAudit.action == AUTO_BALANCE_BACKGROUND_CORRECTION_ACTION))
+        assert audit is not None
+        assert audit.target == "object:10"
+        assert "trigger_target_key" in audit.detail_json
+    finally:
+        db.close()
+
+
 def test_balance_review_validation_rejects_unknown_config_object_adjust_and_non_chinese():
     candidates = [
         {
@@ -1974,6 +2196,156 @@ def _result_to_object(result: LLMObjectResult) -> GameObject:
     )
 
 
+def _add_craft_path_base_objects(db) -> None:
+    db.add_all(
+        [
+            GameObject(id=1, name="水", emoji="💧", type="element"),
+            GameObject(id=2, name="火", emoji="🔥", type="element"),
+            GameObject(id=3, name="土", emoji="🪨", type="element"),
+            GameObject(id=4, name="风", emoji="🌬️", type="element"),
+        ]
+    )
+
+
+def test_craft_path_target_base_is_reachable_without_steps():
+    db = _memory_session()
+    try:
+        _add_craft_path_base_objects(db)
+        db.commit()
+
+        result = shortest_craft_path(db, 1)
+
+        assert result.reachable is True
+        assert result.tree_step_count == 0
+        assert result.unique_step_count == 0
+        assert result.steps == []
+        assert result.tree is not None
+        assert result.tree.is_base is True
+        assert result.base_object_ids == [1, 2, 3, 4]
+        assert result.elapsed_ms >= 0
+    finally:
+        db.close()
+
+
+def test_craft_path_finds_simple_success_recipe():
+    db = _memory_session()
+    try:
+        _add_craft_path_base_objects(db)
+        db.add(GameObject(id=5, name="蒸汽", emoji="♨️", type="element"))
+        db.add(Recipe(id=10, operation="add", ingredient_a_id=1, ingredient_b_id=2, result_object_id=5, failed=False))
+        db.commit()
+
+        result = shortest_craft_path(db, 5)
+
+        assert result.reachable is True
+        assert result.tree_step_count == 1
+        assert result.unique_step_count == 1
+        assert [(step.recipe_id, step.ingredient_a_id, step.ingredient_b_id, step.result_object_id) for step in result.steps] == [
+            (10, 1, 2, 5)
+        ]
+        assert result.tree is not None
+        assert result.tree.recipe is not None
+        assert result.tree.recipe.id == 10
+    finally:
+        db.close()
+
+
+def test_craft_path_prefers_lowest_total_dependency_steps():
+    db = _memory_session()
+    try:
+        _add_craft_path_base_objects(db)
+        db.add_all(
+            [
+                GameObject(id=5, name="中间甲", emoji="A", type="item"),
+                GameObject(id=6, name="中间乙", emoji="B", type="item"),
+                GameObject(id=7, name="目标", emoji="T", type="item"),
+                GameObject(id=8, name="捷径材料", emoji="C", type="item"),
+            ]
+        )
+        db.add_all(
+            [
+                Recipe(id=20, operation="add", ingredient_a_id=1, ingredient_b_id=2, result_object_id=5, failed=False),
+                Recipe(id=21, operation="add", ingredient_a_id=5, ingredient_b_id=3, result_object_id=6, failed=False),
+                Recipe(id=22, operation="add", ingredient_a_id=6, ingredient_b_id=4, result_object_id=7, failed=False),
+                Recipe(id=23, operation="add", ingredient_a_id=2, ingredient_b_id=3, result_object_id=8, failed=False),
+                Recipe(id=24, operation="add", ingredient_a_id=1, ingredient_b_id=8, result_object_id=7, failed=False),
+            ]
+        )
+        db.commit()
+
+        result = shortest_craft_path(db, 7)
+
+        assert result.reachable is True
+        assert result.tree_step_count == 2
+        assert [step.recipe_id for step in result.steps] == [23, 24]
+    finally:
+        db.close()
+
+
+def test_craft_path_handles_cycles_self_references_and_unreachable_targets():
+    db = _memory_session()
+    try:
+        _add_craft_path_base_objects(db)
+        db.add_all(
+            [
+                GameObject(id=5, name="循环甲", emoji="A", type="item"),
+                GameObject(id=6, name="循环乙", emoji="B", type="item"),
+                GameObject(id=7, name="孤立目标", emoji="T", type="item"),
+            ]
+        )
+        db.add_all(
+            [
+                Recipe(id=30, operation="add", ingredient_a_id=5, ingredient_b_id=1, result_object_id=6, failed=False),
+                Recipe(id=31, operation="add", ingredient_a_id=6, ingredient_b_id=2, result_object_id=5, failed=False),
+                Recipe(id=32, operation="add", ingredient_a_id=7, ingredient_b_id=1, result_object_id=7, failed=False),
+                Recipe(id=33, operation="add", ingredient_a_id=1, ingredient_b_id=2, result_object_id=7, failed=True),
+            ]
+        )
+        db.commit()
+
+        result = shortest_craft_path(db, 7)
+
+        assert result.reachable is False
+        assert result.tree is None
+        assert result.steps == []
+        assert result.scanned_recipe_count == 3
+    finally:
+        db.close()
+
+
+def test_craft_path_preserves_subtract_order_and_counts_same_material_once():
+    db = _memory_session()
+    try:
+        _add_craft_path_base_objects(db)
+        db.add_all(
+            [
+                GameObject(id=5, name="蒸汽", emoji="♨️", type="element"),
+                GameObject(id=6, name="蒸汽团", emoji="☁️", type="item"),
+                GameObject(id=7, name="逆向物", emoji="↩️", type="item"),
+            ]
+        )
+        db.add_all(
+            [
+                Recipe(id=40, operation="add", ingredient_a_id=1, ingredient_b_id=2, result_object_id=5, failed=False),
+                Recipe(id=41, operation="add", ingredient_a_id=5, ingredient_b_id=5, result_object_id=6, failed=False),
+                Recipe(id=42, operation="subtract", ingredient_a_id=2, ingredient_b_id=1, result_object_id=7, failed=False),
+            ]
+        )
+        db.commit()
+
+        same_material = shortest_craft_path(db, 6)
+        subtract = shortest_craft_path(db, 7)
+
+        assert same_material.tree_step_count == 2
+        assert [step.recipe_id for step in same_material.steps] == [40, 41]
+        assert subtract.tree_step_count == 1
+        assert [(step.operation, step.ingredient_a_id, step.ingredient_b_id) for step in subtract.steps] == [
+            ("subtract", 2, 1)
+        ]
+    finally:
+        db.close()
+
+
 def test_recipe_cache_key_and_loader_are_orderless():
     assert normalize_pair(9, 3) == (3, 9)
     assert recipe_cache_key("add", 9, 3) == ("add", 3, 9)
@@ -2229,7 +2601,7 @@ def test_stamina_recovery_spills_into_reserve_after_reaching_cap():
     assert stamina_reserve_next_recovery_at(user, now) == now + timedelta(minutes=7)
 
 
-def test_stamina_reserve_is_capped_and_consumed_after_normal_stamina():
+def test_stamina_reserve_is_capped_and_consumed_before_normal_stamina():
     now = datetime(2026, 6, 30, 12, 0, tzinfo=timezone.utc)
     user = User(
         login="stamina-reserve-cap",
@@ -2244,17 +2616,28 @@ def test_stamina_reserve_is_capped_and_consumed_after_normal_stamina():
     assert user.stamina_updated_at == now
     assert stamina_reserve_next_recovery_at(user, now) is None
 
+    recovery_anchor = datetime.now(timezone.utc)
     user.stamina = 1
     user.stamina_reserve = 2
-    user.stamina_updated_at = datetime.now(timezone.utc)
+    user.stamina_updated_at = recovery_anchor
     spend_stamina_for_successful_craft(user)
-    assert user.stamina == 0
-    assert user.stamina_reserve == 2
-
-    user.stamina_updated_at = datetime.now(timezone.utc)
-    spend_stamina_for_successful_craft(user)
-    assert user.stamina == 0
+    assert user.stamina == 1
     assert user.stamina_reserve == 1
+    assert user.stamina_updated_at == recovery_anchor
+
+    user.stamina = STAMINA_MAX
+    user.stamina_reserve = 2
+    user.stamina_updated_at = datetime.now(timezone.utc)
+    before_spend = datetime.now(timezone.utc)
+    spend_stamina_for_successful_craft(user)
+    assert user.stamina == STAMINA_MAX
+    assert user.stamina_reserve == 1
+    assert user.stamina_updated_at >= before_spend
+
+    user.stamina_reserve = 0
+    spend_stamina_for_successful_craft(user)
+    assert user.stamina == STAMINA_MAX - 1
+    assert user.stamina_reserve == 0
 
 
 def test_bitmap_discovered_ids_and_invalid_ids():

@@ -4,7 +4,15 @@
 
 复制 `.env.example` 到 `.env` 后按需调整。首轮开发默认 `HEROCRAFT_LLM_MOCK=true`，不消耗真实 LLM 额度。后端不会自动读取 `.env`，shell 启动前需要执行 `set -a; source .env; set +a`。
 
+标准 LLM 流程使用 `HEROCRAFT_LLM_MODEL`；神灯许愿使用独立的 `HEROCRAFT_WISH_LAMP_LLM_MODEL`，默认 `deepseek-v4-pro`。排查神灯调用时看结构化日志和指标中的 `llm.wish_lamp.*` 字段以及记录的 `model`。真实或 mock LLM 请求尝试会写入 `llm_token_usage_records`，可通过 `HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=false` 临时关闭用量流水写入。
+
 完整本地启动和生产部署步骤见 [deployment.md](./deployment.md)。
+
+## 好友钻石挑战计费
+
+好友挑战的 `payment_method=diamonds` 只适用于好友战。发起时玩家钻石余额必须至少 100；成功战斗不消耗今日对战次数，而是按同一 `request_id` 下发起方的 `battle` 与 `equipment_enrichment` LLM token 流水扣费，公式为 `ceil(total_tokens / 100)` 钻石，`total_tokens=0` 时费用为 0。真实费用可以超过当前余额并让钻石短暂为负数，这是当前按实际 token 开销计费的既定口径。
+
+排查扣费时优先查战斗行的 `payment_method`、`llm_total_tokens`、`diamond_cost`，再用审计 action `friend_diamond_challenge_billed` 对齐 battle id、双方玩家、request_id、扣费前后余额。若 LLM 失败、装备预检失败或战斗未写入，不应出现该审计，也不应扣钻石或次数；mock LLM 的 token 用量为 0，钻石挑战可能产生 0 钻石费用。
 
 ## 后端
 
@@ -70,9 +78,10 @@ HEROCRAFT_AUTO_BALANCE_NOTE_TTL_SECONDS=259200
 HEROCRAFT_AUTO_BALANCE_ESCALATION_FLAGS=3
 HEROCRAFT_AUTO_BALANCE_OBJECT_COOLDOWN_SECONDS=604800
 HEROCRAFT_LOG_LEVEL=INFO
+HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true
 ```
 
-运行日志为结构化 JSON 字段，覆盖 API 请求、LLM 调用、合成锁等待、合成失败、战斗判定和后台任务结果；日志脱敏会屏蔽 password、token、cookie、secret、api key 等字段。合成生成异常的 `craft.generation_failed` 和 `llm.craft_failed` 只记录错误类型、简短原因和材料对，不写入完整 traceback。
+运行日志为结构化 JSON 字段，覆盖 API 请求、LLM 调用、合成锁等待、合成失败、战斗判定和后台任务结果；日志脱敏会屏蔽 password、token、cookie、secret、api key 等字段。合成生成异常的 `craft.generation_failed` 和 `llm.craft_failed` 只记录错误类型、简短原因和材料对，不写入完整 traceback。管理员可用 `/api/admin/llm-token-usage` 查询每次 LLM provider 请求尝试的 token 流水，用 `request_id` 对齐一次前端操作触发的多次模型调用。
 
 ## 前端
 
@@ -131,12 +140,14 @@ curl -i http://127.0.0.1:36024/api/plaza/status
 - 大对象库搜索会做短防抖，快速输入时列表应保持可操作且输入框不掉字。
 - IndexedDB `client_schema_version` 应为 2，旧 v1 本地对象缓存升级后仍可见。
 - 合成失败后，只在合成结果区显示当前失败原因；前端不展示失败组合历史。
+- 销毁非初始对象后顶部许愿值应增加；神灯页 `#/lamp` 在余额不足时禁用许愿，余额足够时成功结果应加入对象库并显示扭曲说明。
 
 ## 回归
 
 ```bash
 cd /ssd/herocraft
 pytest -q backend/tests
+alembic -c backend/alembic.ini upgrade head
 cd frontend && npm test
 cd frontend && VITE_API_BASE_URL=/api npm run build
 ```
@@ -279,12 +290,12 @@ python tools/object_cluster_map.py \
 - 管理员可撤下广场展示，撤下会写入审计日志且不删除历史广场合成记录。
 - 对象内容审查工具可封禁并清理色情/性化和中国政治敏感对象，同时保持全局对象 ID 连续。
 - 兑换码批次备注、查询、单码/整批禁用、重复/过期兑换失败。
-- 好友切磋、战斗详情权限、消息已读、未发现对象反作弊校验。
+- 好友切磋、好友钻石挑战按 token 扣费、战斗详情权限、消息已读、未发现对象反作弊校验。
 - 管理员玩家搜索、封禁/解封、改昵称、审计日志查询、一致性检查和 SQLite 备份脚本。
-- 管理员运行指标快照，包括 HTTP 状态段、LLM 调用、合成缓存、战斗计数和 DB 连接池状态。
-- 战斗前会检查封禁对象，并对明显低估的生物背景执行自动纠偏，写入 `battle_background_correction` 审计；参战旧装备如果缺背景/特长/弱点，会先补齐并写入 `equipment_enrichment` 审计，再进入战斗快照与降权判定。
+- 管理员运行指标快照，包括 HTTP 状态段、LLM 调用、LLM token 用量聚合、合成缓存、战斗计数和 DB 连接池状态。
+- 战斗前会检查封禁对象，并对明显低估的生物背景执行自动纠偏，写入 `battle_background_correction` 审计；参战旧装备如果缺背景/特长/弱点，会先补齐并写入 `equipment_enrichment` 审计，装备快照随后会高置信重推 `inferred_background` 进入降权判定。
 - 幻想生物若呈现宇宙法则、因果命运、创世灭世、无限全能等神话级尺度，会在生成校验或战斗前纠偏中归入神话池；历史数据可用神话级尺度归池工具批量处理。
-- 自动平衡任务会把 active 且未过期的 `battle_balance_adjustments` 注入后续战斗 snapshot，LLM 判斗必须按当前版本平衡约束处理。
+- 自动平衡任务会排除双方同时出现的镜像目标，避免同生物/装备/配置互打稀释胜率；active 且未过期的 `battle_balance_adjustments` 会注入后续战斗 snapshot，LLM 判斗必须按当前版本平衡约束处理。
 - 战斗环境/天气由战斗 LLM 按双方阵容画风生成；mock 模式使用确定性环境/天气。
 - 休闲战斗不改变 ELO，战斗 LLM 判定失败会回滚次数扣减与战斗写入；战斗可判平局，平局 `winner_user_id` 为空，竞技平局按 0.5 分结算 ELO 且不发战利品；战斗前背景纠偏属于审查结果，会保留审计和对象背景更新。
 - 同一玩家参与的战斗写入会按用户 ID 加锁串行化，防止并发发起时重复消耗或 ELO 覆盖。
@@ -305,7 +316,7 @@ python tools/object_cluster_map.py \
 
 ## 自动平衡排障
 
-自动平衡只统计有 ELO 的排位战斗；休闲、好友、神话池无 ELO 战斗不会进入候选。LLM 失败会写 `auto_balance_review_failed` 审计并跳过本轮，不影响战斗服务。
+自动平衡只统计有 ELO 的排位战斗；休闲、好友、神话池无 ELO 战斗不会进入候选。候选触发后会对相关生物/装备做高置信背景纠偏，现代/现役/近现代现实装备归 `现实`，幻想/神话装备会提升到对应背景，但装备仍不参与阵容/ELO 池匹配。LLM 失败会写 `auto_balance_review_failed` 审计并跳过本轮，不影响战斗服务。
 
 ```sql
 -- 查看当前生效的平衡备注
@@ -321,13 +332,20 @@ where action in ('auto_balance_soft_adjust', 'auto_balance_object_adjust', 'auto
 order by created_at desc
 limit 50;
 
+-- 查看自动平衡触发的背景纠偏
+select target, detail_json, created_at
+from admin_audits
+where action = 'auto_balance_background_correction'
+order by created_at desc
+limit 50;
+
 -- 手动停用某个目标的软约束
 update battle_balance_adjustments
 set status = 'disabled', updated_at = now()
 where target_key = 'creature:123';
 ```
 
-对象字段自动收紧只会改 `objects.specialty` 和 `objects.weakness`。如需回滚，从 `auto_balance_object_adjust` 审计的 `old_specialty`/`old_weakness` 恢复对应对象，并将该 `target_key` 的 `status` 改为 `disabled` 或把 `expires_at` 调到过去。
+对象字段自动收紧只会改 `objects.specialty` 和 `objects.weakness`。如需回滚，从 `auto_balance_object_adjust` 审计的 `old_specialty`/`old_weakness` 恢复对应对象，并将该 `target_key` 的 `status` 改为 `disabled` 或把 `expires_at` 调到过去。背景纠偏只改 `objects.background`；如需回滚，从 `auto_balance_background_correction` 审计的 `old_background` 恢复对应对象。
 
 ## 数据库连接池排障
 

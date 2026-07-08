@@ -938,11 +938,11 @@ export function CraftPanel({
     setDestroying(true);
     setDestroyError("");
     try {
-      await api.destroyObject(target.id);
+      const response = await api.destroyObject(target.id);
       await applyDestroyedObjects([target]);
       await Promise.all([onUserChanged(), onLoadoutsRefresh()]);
       setDestroyTarget(null);
-      onToast(`已销毁：${target.emoji} ${target.name}`);
+      onToast(`已销毁：${target.emoji} ${target.name}，许愿值 ${response.wish_points}`);
     } catch (err) {
       setDestroyError(errorText(err));
     } finally {
@@ -956,10 +956,12 @@ export function CraftPanel({
     setBulkDestroying(true);
     setBulkDestroyError("");
     const destroyed: GameObject[] = [];
+    let latestWishPoints: number | null = null;
     const failed: Array<{ object: GameObject; message: string }> = [];
     for (const target of targets) {
       try {
-        await api.destroyObject(target.id);
+        const response = await api.destroyObject(target.id);
+        latestWishPoints = response.wish_points;
         destroyed.push(target);
       } catch (err) {
         failed.push({ object: target, message: errorText(err) });
@@ -981,7 +983,11 @@ export function CraftPanel({
       } else {
         setShowBulkDestroyConfirm(false);
         setSelectionMode(false);
-        onToast(`已批量删除 ${destroyed.length} 个对象`);
+        onToast(
+          latestWishPoints === null
+            ? `已批量删除 ${destroyed.length} 个对象`
+            : `已批量删除 ${destroyed.length} 个对象，许愿值 ${latestWishPoints}`
+        );
       }
     } finally {
       setBulkDestroying(false);

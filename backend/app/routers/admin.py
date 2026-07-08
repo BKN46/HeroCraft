@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
@@ -18,6 +18,7 @@ from ..models import (
     Friendship,
     GameObject,
     LeaderboardCache,
+    LLMTokenUsageRecord,
     PlayerDiscovery,
     PlazaDisplay,
     Recipe,
@@ -30,7 +31,13 @@ from ..schemas import (
     AdminDailyContestUpdateRequest,
     AdminDailyContestUpdateResponse,
     AdminAddDiamondsRequest,
+    AdminAddWishPointsRequest,
+    AdminCraftPathResponse,
+    AdminCraftPathStepOut,
+    AdminCraftPathTreeNodeOut,
     AdminMetricsResponse,
+    AdminLlmTokenUsageListResponse,
+    AdminLlmTokenUsageOut,
     AdminGrantObjectRequest,
     AdminGrantObjectResponse,
     AdminObjectListResponse,
@@ -54,11 +61,13 @@ from ..schemas import (
 from ..security import hash_password, require_admin
 from ..services.battle import elo_ratings_payload
 from ..services.craft import RecipeCacheValue, recipe_cache_key, set_recipe_cache_value
+from ..services.craft_path import CraftPathResult, CraftPathTreeNode, shortest_craft_path
 from ..services.daily_contest import contest_payload, ensure_daily_contest, update_today_contest_theme
 from ..services.economy import STAMINA_MAX, STAMINA_RESERVE_MAX, settle_stamina, stamina_next_recovery_at, stamina_reserve_next_recovery_at
 from ..services.easter_eggs import EASTER_EGG_SOURCE, EASTER_EGG_UNOPENED_REASON
 from ..services.language import normalize_object_attrs, validate_failure_reason_language
 from ..services.llm import LLMObjectResult, generate_craft_result
+from ..services.llm_usage import token_usage_summary
 from ..services.metrics import snapshot as metrics_snapshot
 from ..services.nickname_review import NicknameReviewDecision, validate_player_nickname
 from ..services.object_bans import ensure_object_not_banned
@@ -83,6 +92,41 @@ def _recipe_cache_set(recipe: Recipe) -> None:
     )
 
 
+def _json_object_or_none(raw: str | None) -> dict | None:
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _llm_token_usage_out(record: LLMTokenUsageRecord) -> AdminLlmTokenUsageOut:
+    return AdminLlmTokenUsageOut(
+        id=record.id,
+        request_id=record.request_id,
+        user_id=record.user_id,
+        source=record.source,
+        feature=record.feature,
+        operation=record.operation,
+        provider=record.provider,
+        model=record.model,
+        is_mock=record.is_mock,
+        attempt=record.attempt,
+        status=record.status,
+        prompt_tokens=record.prompt_tokens,
+        completion_tokens=record.completion_tokens,
+        total_tokens=record.total_tokens,
+        raw_usage=_json_object_or_none(record.raw_usage_json),
+        latency_ms=record.latency_ms,
+        error_type=record.error_type,
+        error_message=record.error_message,
+        context=_json_object_or_none(record.context_json),
+        created_at=record.created_at,
+    )
+
+
 def _recipe_key_values(operation: str, ingredient_a_id: int, ingredient_b_id: int) -> tuple[str, int, int]:
     normalized_operation = operation if operation in {"add", "subtract"} else "add"
     key = recipe_cache_key(normalized_operation, ingredient_a_id, ingredient_b_id)  # type: ignore[arg-type]
@@ -102,6 +146,54 @@ def _recipe_out(recipe: Recipe, ingredient_a: GameObject, ingredient_b: GameObje
         llm_latency_ms=recipe.llm_latency_ms,
         created_at=recipe.created_at,
         updated_at=recipe.updated_at,
+    )
+
+
+def _craft_path_object_ids(result: CraftPathResult) -> set[int]:
+    object_ids = {result.target_object_id, *result.base_object_ids}
+    for step in result.steps:
+        object_ids.update((step.ingredient_a_id, step.ingredient_b_id, step.result_object_id))
+    return object_ids
+
+
+def _craft_path_tree_out(
+    node: CraftPathTreeNode,
+    objects_by_id: dict[int, GameObject],
+) -> AdminCraftPathTreeNodeOut:
+    recipe = node.recipe
+    return AdminCraftPathTreeNodeOut(
+        object=object_out(objects_by_id[node.object_id]),
+        recipe_id=recipe.id if recipe else None,
+        operation=recipe.operation if recipe else None,  # type: ignore[arg-type]
+        ingredient_a=_craft_path_tree_out(node.ingredient_a, objects_by_id) if node.ingredient_a else None,
+        ingredient_b=_craft_path_tree_out(node.ingredient_b, objects_by_id) if node.ingredient_b else None,
+        is_base=node.is_base,
+    )
+
+
+def _craft_path_response(db: Session, target: GameObject, result: CraftPathResult) -> AdminCraftPathResponse:
+    objects = db.scalars(select(GameObject).where(GameObject.id.in_(_craft_path_object_ids(result)))).all()
+    objects_by_id = {obj.id: obj for obj in objects}
+    return AdminCraftPathResponse(
+        target=object_out(target),
+        reachable=result.reachable,
+        elapsed_ms=result.elapsed_ms,
+        tree_step_count=result.tree_step_count,
+        unique_step_count=result.unique_step_count,
+        scanned_recipe_count=result.scanned_recipe_count,
+        base_object_ids=result.base_object_ids,
+        steps=[
+            AdminCraftPathStepOut(
+                step=step.step,
+                recipe_id=step.recipe_id,
+                operation=step.operation,  # type: ignore[arg-type]
+                ingredient_a=object_out(objects_by_id[step.ingredient_a_id]),
+                ingredient_b=object_out(objects_by_id[step.ingredient_b_id]),
+                result=object_out(objects_by_id[step.result_object_id]),
+            )
+            for step in result.steps
+        ],
+        tree=_craft_path_tree_out(result.tree, objects_by_id) if result.tree else None,
     )
 
 
@@ -152,6 +244,7 @@ def _player_out(db: Session, user: User) -> AdminPlayerOut:
         stamina_reserve_max=STAMINA_RESERVE_MAX,
         stamina_reserve_next_recovery_at=stamina_reserve_next_recovery_at(user),
         diamonds=user.diamonds,
+        wish_points=int(getattr(user, "wish_points", 0) or 0),
         discovered_count=discovered_count,
         battle_count=battle_count,
         friend_count=friends,
@@ -266,6 +359,37 @@ def add_player_diamonds(
             "amount": payload.amount,
             "before": before,
             "after": user.diamonds,
+            "note": payload.note,
+        },
+    )
+    db.commit()
+    db.refresh(user)
+    return AdminPlayerActionResponse(player=_player_out(db, user))
+
+
+@router.post("/players/{user_id}/wish-points", response_model=AdminPlayerActionResponse)
+def add_player_wish_points(
+    user_id: int,
+    payload: AdminAddWishPointsRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminPlayerActionResponse:
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="玩家不存在")
+    before = int(getattr(user, "wish_points", 0) or 0)
+    user.wish_points = before + payload.amount
+    _audit(
+        db,
+        admin,
+        "add_player_wish_points",
+        f"user:{user.id}",
+        {
+            "login": user.login,
+            "nickname": user.nickname,
+            "amount": payload.amount,
+            "before": before,
+            "after": user.wish_points,
             "note": payload.note,
         },
     )
@@ -479,8 +603,50 @@ def list_audits(
     )
 
 
+@router.get("/llm-token-usage", response_model=AdminLlmTokenUsageListResponse)
+def llm_token_usage(
+    user_id: int | None = Query(default=None, ge=1),
+    feature: str | None = Query(default=None, max_length=80),
+    model: str | None = Query(default=None, max_length=120),
+    status: str | None = Query(default=None, max_length=32),
+    created_from: datetime | None = Query(default=None),
+    created_to: datetime | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminLlmTokenUsageListResponse:
+    filters = []
+    if user_id is not None:
+        filters.append(LLMTokenUsageRecord.user_id == user_id)
+    if feature:
+        filters.append(LLMTokenUsageRecord.feature == feature)
+    if model:
+        filters.append(LLMTokenUsageRecord.model == model)
+    if status:
+        filters.append(LLMTokenUsageRecord.status == status)
+    if created_from is not None:
+        filters.append(LLMTokenUsageRecord.created_at >= created_from)
+    if created_to is not None:
+        filters.append(LLMTokenUsageRecord.created_at <= created_to)
+    total = db.scalar(select(func.count(LLMTokenUsageRecord.id)).where(*filters)) or 0
+    records = db.scalars(
+        select(LLMTokenUsageRecord)
+        .where(*filters)
+        .order_by(LLMTokenUsageRecord.created_at.desc(), LLMTokenUsageRecord.id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    return AdminLlmTokenUsageListResponse(
+        items=[_llm_token_usage_out(record) for record in records],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
 @router.get("/metrics", response_model=AdminMetricsResponse)
-def metrics(_admin: User = Depends(require_admin)) -> dict:
+def metrics(_admin: User = Depends(require_admin), db: Session = Depends(get_db)) -> dict:
     payload = metrics_snapshot()
     db_pool = db_pool_snapshot()
     checkout_wait = payload["timers"].get("db_pool.checkout_wait_ms", {})
@@ -488,6 +654,7 @@ def metrics(_admin: User = Depends(require_admin)) -> dict:
     db_pool["checkout_wait_max_ms"] = checkout_wait.get("max_ms", 0)
     db_pool["timeout_count"] = payload["counters"].get("db_pool.timeouts", 0)
     payload["db_pool"] = db_pool
+    payload["llm_token_usage"] = token_usage_summary(db)
     return payload
 
 
@@ -705,13 +872,32 @@ def list_objects(
     for condition in conditions:
         query = query.where(condition)
         count_query = count_query.where(condition)
-    objects = db.scalars(query.order_by(GameObject.id.desc()).offset(offset).limit(limit)).all()
+    order_by = []
+    if q and q.strip():
+        term = q.strip()
+        if term.isdigit():
+            order_by.append(case((GameObject.id == int(term), 0), else_=1))
+        order_by.append(case((GameObject.name == term, 0), else_=1))
+    objects = db.scalars(query.order_by(*order_by, GameObject.id.desc()).offset(offset).limit(limit)).all()
     return AdminObjectListResponse(
         items=[object_out(obj) for obj in objects],
         total=db.scalar(count_query) or 0,
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/objects/{object_id}/craft-path", response_model=AdminCraftPathResponse)
+def object_craft_path(
+    object_id: int,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminCraftPathResponse:
+    target = db.get(GameObject, object_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="对象不存在")
+    result = shortest_craft_path(db, object_id)
+    return _craft_path_response(db, target, result)
 
 
 @router.patch("/objects/{object_id}", response_model=GameObjectOut)
@@ -923,7 +1109,14 @@ async def regenerate_recipe(
     llm_ingredient_a = _llm_object_snapshot(ingredient_a)
     llm_ingredient_b = _llm_object_snapshot(ingredient_b)
     release_connection(db, commit=False)
-    timed = await generate_craft_result(llm_ingredient_a, llm_ingredient_b, operation)  # type: ignore[arg-type]
+    timed = await generate_craft_result(  # type: ignore[arg-type]
+        llm_ingredient_a,
+        llm_ingredient_b,
+        operation,
+        user_id=admin_id,
+        source="admin",
+        context={"recipe_id": recipe_id, "ingredient_ids": [ingredient_a_id, ingredient_b_id]},
+    )
     result = timed.data
     assert isinstance(result, LLMObjectResult)
     recipe, ingredient_a, ingredient_b, _ = _get_recipe_joined(db, recipe_id)

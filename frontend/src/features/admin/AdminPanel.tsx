@@ -14,6 +14,7 @@ import {
 } from "../../shared/common";
 import type {
   AdminAudit,
+  AdminCraftPathResponse,
   AdminMetrics,
   AdminObjectUpdatePayload,
   AdminOverview,
@@ -116,6 +117,7 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
   const [playerAction, setPlayerAction] = useState<string>("");
   const [objectAction, setObjectAction] = useState<string>("");
   const [diamondInputs, setDiamondInputs] = useState<Record<number, string>>({});
+  const [wishPointInputs, setWishPointInputs] = useState<Record<number, string>>({});
   const [passwordInputs, setPasswordInputs] = useState<Record<number, string>>({});
   const [nicknameInputs, setNicknameInputs] = useState<Record<number, string>>({});
   const [grantObjectInputs, setGrantObjectInputs] = useState<Record<number, string>>({});
@@ -130,6 +132,9 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
   const [recipeFailureInputs, setRecipeFailureInputs] = useState<Record<number, string>>({});
   const [recipeAction, setRecipeAction] = useState("");
   const [recipeCreating, setRecipeCreating] = useState(false);
+  const [craftPathObjectId, setCraftPathObjectId] = useState("");
+  const [craftPathResult, setCraftPathResult] = useState<AdminCraftPathResponse | null>(null);
+  const [craftPathLoading, setCraftPathLoading] = useState(false);
 
   async function loadOverview() {
     setOverviewLoading(true);
@@ -314,6 +319,21 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
     return parsed;
   }
 
+  async function loadCraftPath(event: FormEvent) {
+    event.preventDefault();
+    const objectId = parsePositiveInteger(craftPathObjectId, "对象 ID");
+    if (objectId === null) return;
+    setCraftPathLoading(true);
+    setCraftPathResult(null);
+    try {
+      setCraftPathResult(await api.adminCraftPath(objectId));
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setCraftPathLoading(false);
+    }
+  }
+
   async function addPlayerDiamonds(player: AdminPlayer) {
     const amount = Number(diamondInputs[player.id] || "0");
     if (!Number.isInteger(amount) || amount <= 0) {
@@ -327,6 +347,26 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
       setDiamondInputs((items) => ({ ...items, [player.id]: "" }));
       await loadAudits();
       onToast(`已给 ${player.nickname} 增加 ${amount} 钻石`);
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setPlayerAction("");
+    }
+  }
+
+  async function addPlayerWishPoints(player: AdminPlayer) {
+    const amount = Number(wishPointInputs[player.id] || "0");
+    if (!Number.isInteger(amount) || amount <= 0) {
+      onToast("请输入正整数许愿值数量");
+      return;
+    }
+    setPlayerAction(`wish-points:${player.id}`);
+    try {
+      const response = await api.adminAddPlayerWishPoints(player.id, amount);
+      updatePlayerRow(response.player);
+      setWishPointInputs((items) => ({ ...items, [player.id]: "" }));
+      await loadAudits();
+      onToast(`已给 ${player.nickname} 增加 ${amount} 许愿值`);
     } catch (err) {
       onToast(errorText(err));
     } finally {
@@ -777,6 +817,68 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
 
       <section className="admin-subsection">
         <div className="section-heading">
+          <h3>合成路径分析</h3>
+          <form className="search-box compact" onSubmit={loadCraftPath}>
+            <Search size={17} />
+            <input
+              inputMode="numeric"
+              value={craftPathObjectId}
+              onChange={(event) => setCraftPathObjectId(event.target.value)}
+              placeholder="对象 ID"
+              aria-label="合成路径对象 ID"
+            />
+            <button disabled={craftPathLoading || !craftPathObjectId.trim()}>
+              {craftPathLoading ? "分析中" : "分析"}
+            </button>
+          </form>
+        </div>
+        {craftPathLoading && <LoadingState label="分析路径" />}
+        {!craftPathLoading && !craftPathResult && <EmptyState text="输入对象 ID 分析最短路径" />}
+        {!craftPathLoading && craftPathResult && (
+          <article className="recipe-admin-row craft-path-result">
+            <div>
+              <strong>{renderAdminObjectLabel(craftPathResult.target)}</strong>
+              <div className="admin-object-actions">
+                <span className={craftPathResult.reachable ? "status-pill" : "status-pill danger"}>
+                  {craftPathResult.reachable ? "可合成" : "不可达"}
+                </span>
+                <span className="muted">耗时 {craftPathResult.elapsed_ms.toFixed(3)}ms</span>
+                <span className="muted">依赖步骤 {craftPathResult.tree_step_count}</span>
+                <span className="muted">去重步骤 {craftPathResult.unique_step_count}</span>
+                <span className="muted">扫描配方 {craftPathResult.scanned_recipe_count}</span>
+              </div>
+              <p>
+                基础元素{" "}
+                {craftPathResult.base_object_ids.map((id) => `#${id}`).join(" / ") || "未定位"}
+              </p>
+              {craftPathResult.reachable ? (
+                craftPathResult.steps.length ? (
+                  <ol className="craft-path-step-list">
+                    {craftPathResult.steps.map((step) => (
+                      <li key={`${step.recipe_id}:${step.step}`}>
+                        <strong>#{step.step}</strong>
+                        <span>
+                          {renderAdminObjectLabel(step.ingredient_a)} {craftOperationSymbol(step.operation)} {renderAdminObjectLabel(step.ingredient_b)}
+                          {" -> "}
+                          {renderAdminObjectLabel(step.result)}
+                        </span>
+                        <small>配方 #{step.recipe_id}</small>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p>基础元素无需合成</p>
+                )
+              ) : (
+                <p className="muted">没有找到从基础元素出发的成功配方路径</p>
+              )}
+            </div>
+          </article>
+        )}
+      </section>
+
+      <section className="admin-subsection">
+        <div className="section-heading">
           <h3>对象管理</h3>
           <div className="search-box compact">
             <Search size={17} />
@@ -954,7 +1056,7 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
                 <span>{player.login}</span>
                 <em>{player.is_admin ? "管理员" : player.is_banned ? "已封禁" : "玩家"}</em>
               </div>
-              <small>钻石 {player.diamonds} · 体力 {player.stamina}/{player.stamina_max} · 储备 {player.stamina_reserve}/{player.stamina_reserve_max} · 挑战 {player.battle_chances}</small>
+              <small>钻石 {player.diamonds} · 许愿值 {player.wish_points} · 体力 {player.stamina}/{player.stamina_max} · 储备 {player.stamina_reserve}/{player.stamina_reserve_max} · 挑战 {player.battle_chances}</small>
               <small>{player.discovered_count} 发现 · {player.battle_count} 战斗</small>
               <small>
                 最后登录 {player.last_login_at ? new Date(player.last_login_at).toLocaleString() : "未记录"} · IP {player.last_login_ip || "未记录"}
@@ -988,6 +1090,20 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
                 </label>
                 <button onClick={() => void addPlayerDiamonds(player)} disabled={!!playerAction || !diamondInputs[player.id]}>
                   {playerAction === `diamonds:${player.id}` ? "处理中" : "增加"}
+                </button>
+                <label>
+                  加许愿值
+                  <input
+                    inputMode="numeric"
+                    min={1}
+                    type="number"
+                    value={wishPointInputs[player.id] ?? ""}
+                    onChange={(event) => setWishPointInputs((items) => ({ ...items, [player.id]: event.target.value }))}
+                    placeholder="数量"
+                  />
+                </label>
+                <button onClick={() => void addPlayerWishPoints(player)} disabled={!!playerAction || !wishPointInputs[player.id]}>
+                  {playerAction === `wish-points:${player.id}` ? "处理中" : "增加"}
                 </button>
                 <label>
                   发放对象

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -12,6 +12,7 @@ ObjectSource = Literal["system", "llm", "easter_egg"]
 RankedBackground = Literal["现实", "历史", "幻想"]
 BattleMode = Literal["solo", "team"]
 BattleType = Literal["ranked", "casual", "friend"]
+BattlePaymentMethod = Literal["chance", "diamonds"]
 CraftOperation = Literal["add", "subtract"]
 CraftIngredientSourceType = Literal["owned", "plaza"]
 PlazaDisplaySort = Literal["hot", "recent"]
@@ -47,8 +48,10 @@ class UserPublic(BaseModel):
     stamina_reserve_max: int
     stamina_reserve_next_recovery_at: datetime | None = None
     diamonds: int
+    wish_points: int
     object_storage_count: int
     object_storage_limit: int
+    craft_category_inheritance_enabled: bool = True
     created_at: datetime
     last_login_at: datetime | None = None
 
@@ -66,8 +69,9 @@ class AuthResponse(BaseModel):
     user: UserPublic
 
 
-class RenameRequest(BaseModel):
-    nickname: str = Field(min_length=2, max_length=40)
+class ProfileUpdateRequest(BaseModel):
+    nickname: str | None = Field(default=None, min_length=2, max_length=40)
+    craft_category_inheritance_enabled: bool | None = None
 
 
 class ChangePasswordRequest(BaseModel):
@@ -210,8 +214,31 @@ class ObjectListResponse(BaseModel):
 class ObjectDestroyResponse(BaseModel):
     ok: bool
     destroyed_object_id: int
+    wish_points: int
     object_storage_count: int
     object_storage_limit: int
+
+
+class WishLampRequest(BaseModel):
+    wish: str = Field(min_length=1, max_length=20)
+
+    @field_validator("wish")
+    @classmethod
+    def normalize_wish(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("wish must not be empty")
+        if len(normalized) > 20:
+            raise ValueError("wish is too long")
+        return normalized
+
+
+class WishLampResponse(BaseModel):
+    object: GameObjectOut
+    cost_wish_points: int
+    wish_points: int
+    first_discovery: bool
+    twist_note: str
 
 
 class CraftIngredientSource(BaseModel):
@@ -340,6 +367,7 @@ class BattleStartRequest(BaseModel):
 class FriendChallengeRequest(BaseModel):
     friend_id: int
     mode: BattleMode
+    payment_method: BattlePaymentMethod = "chance"
 
 
 class BattleTrophyObjectOut(BaseModel):
@@ -383,6 +411,9 @@ class BattleOut(BaseModel):
     defender_elo_after: int | None
     llm_raw_response: str | None = None
     llm_latency_ms: int | None = None
+    payment_method: BattlePaymentMethod = "chance"
+    diamond_cost: int = 0
+    llm_total_tokens: int = 0
     attacker_snapshot: dict | None = None
     defender_snapshot: dict | None = None
     trophy: BattleTrophyOut
@@ -644,6 +675,36 @@ class AdminObjectListResponse(BaseModel):
     offset: int
 
 
+class AdminCraftPathStepOut(BaseModel):
+    step: int
+    recipe_id: int
+    operation: CraftOperation = "add"
+    ingredient_a: GameObjectOut
+    ingredient_b: GameObjectOut
+    result: GameObjectOut
+
+
+class AdminCraftPathTreeNodeOut(BaseModel):
+    object: GameObjectOut
+    recipe_id: int | None = None
+    operation: CraftOperation | None = None
+    ingredient_a: AdminCraftPathTreeNodeOut | None = None
+    ingredient_b: AdminCraftPathTreeNodeOut | None = None
+    is_base: bool = False
+
+
+class AdminCraftPathResponse(BaseModel):
+    target: GameObjectOut
+    reachable: bool
+    elapsed_ms: float
+    tree_step_count: int
+    unique_step_count: int
+    scanned_recipe_count: int
+    base_object_ids: list[int]
+    steps: list[AdminCraftPathStepOut]
+    tree: AdminCraftPathTreeNodeOut | None = None
+
+
 class AdminObjectUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=120)
     emoji: str | None = Field(default=None, min_length=1, max_length=16)
@@ -685,6 +746,7 @@ class AdminPlayerOut(BaseModel):
     stamina_reserve_max: int
     stamina_reserve_next_recovery_at: datetime | None = None
     diamonds: int
+    wish_points: int
     discovered_count: int
     battle_count: int
     friend_count: int
@@ -702,6 +764,11 @@ class AdminPlayerListResponse(BaseModel):
 
 
 class AdminAddDiamondsRequest(BaseModel):
+    amount: int = Field(ge=1, le=1_000_000)
+    note: str | None = Field(default=None, max_length=240)
+
+
+class AdminAddWishPointsRequest(BaseModel):
     amount: int = Field(ge=1, le=1_000_000)
     note: str | None = Field(default=None, max_length=240)
 
@@ -795,9 +862,47 @@ class AdminDbPoolMetrics(BaseModel):
     timeout_count: int = 0
 
 
+class AdminLlmTokenUsageMetrics(BaseModel):
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    by_feature: dict[str, int]
+
+
 class AdminMetricsResponse(BaseModel):
     started_at: datetime
     uptime_seconds: int
     counters: dict[str, int]
     timers: dict[str, AdminMetricTimer]
     db_pool: AdminDbPoolMetrics
+    llm_token_usage: AdminLlmTokenUsageMetrics
+
+
+class AdminLlmTokenUsageOut(BaseModel):
+    id: int
+    request_id: str | None
+    user_id: int | None
+    source: str
+    feature: str
+    operation: str | None
+    provider: str
+    model: str
+    is_mock: bool
+    attempt: int
+    status: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    raw_usage: dict[str, Any] | None = None
+    latency_ms: int | None
+    error_type: str | None
+    error_message: str | None
+    context: dict[str, Any] | None = None
+    created_at: datetime
+
+
+class AdminLlmTokenUsageListResponse(BaseModel):
+    items: list[AdminLlmTokenUsageOut]
+    total: int
+    limit: int
+    offset: int

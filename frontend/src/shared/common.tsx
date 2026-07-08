@@ -5,7 +5,7 @@ import { cacheRecipes } from "../db";
 import type { ObjectBackgroundFilter, ObjectSortMode } from "../gameRules";
 import type { CraftOperation, GameObject, ObjectDetail as ObjectDetailData, ObjectType, RankedBackground, User } from "../types";
 
-export type Tab = "craft" | "plaza" | "loadouts" | "battle" | "daily" | "leaderboard" | "social" | "messages" | "redeem" | "account" | "admin";
+export type Tab = "craft" | "plaza" | "lamp" | "loadouts" | "battle" | "daily" | "leaderboard" | "social" | "messages" | "redeem" | "account" | "admin";
 export type ObjectViewMode = "standard" | "compact";
 export type CraftSlotSource = { kind: "owned" } | { kind: "plaza"; displayId: number; ownerNickname: string };
 export type CraftSlotItem = { object: GameObject; source: CraftSlotSource };

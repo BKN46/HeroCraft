@@ -24,6 +24,13 @@ from .language import (
 from .metrics import increment, observe
 from .mythic_scale import find_mythic_scale_text
 from .runtime_logging import log_event, log_exception_event
+from .llm_usage import (
+    LLMTokenUsage,
+    parse_llm_usage,
+    record_llm_usage,
+    usage_log_fields,
+    zero_usage,
+)
 
 
 def _error_message(exc: BaseException | None) -> str:
@@ -46,6 +53,48 @@ def _llm_failure_message(exc: BaseException | None) -> str:
     if isinstance(exc, ValidationError):
         return _validation_error_summary(exc)
     return _error_message(exc)
+
+
+def _llm_attempt_status(exc: BaseException) -> str:
+    if isinstance(exc, (ValidationError, ValueError, KeyError)):
+        return "validation_error"
+    return "error"
+
+
+def _safe_usage_fields(usage: LLMTokenUsage | None) -> dict[str, int]:
+    return usage_log_fields(usage)
+
+
+def _record_llm_attempt(
+    *,
+    feature: str,
+    model: str,
+    status: str,
+    source: str,
+    operation: str | None = None,
+    user_id: int | None = None,
+    is_mock: bool = False,
+    attempt: int = 1,
+    usage: LLMTokenUsage | None = None,
+    latency_ms: int | None = None,
+    error: BaseException | None = None,
+    context: dict[str, Any] | None = None,
+) -> None:
+    record_llm_usage(
+        feature=feature,
+        model=model,
+        status=status,
+        source=source,
+        operation=operation,
+        user_id=user_id,
+        is_mock=is_mock,
+        attempt=attempt,
+        usage=usage if usage is not None else zero_usage(),
+        latency_ms=latency_ms,
+        error_type=type(error).__name__ if error is not None else None,
+        error_message=_error_message(error) if error is not None else None,
+        context=context,
+    )
 
 
 class DailyContestJudgmentValidationError(RuntimeError):
@@ -142,6 +191,70 @@ CRAFT_JSON_SYSTEM_PROMPT = (
     "或概念本身用英文更自然，可以直接使用英文或中英混合名称，不要只因为名称无法自然中文化而返回失败。"
     f"{CHINA_MODERN_POLITICAL_HISTORY_BAN}"
 )
+WISH_LAMP_JSON_SYSTEM_PROMPT = (
+    "只返回严格 JSON，不要输出 Markdown、解释或额外文本。你是一个会严格遵守安全边界的戏谑神灯。"
+    "你必须让结果符合玩家愿望的字面意思，但明显扭曲玩家本意，不能直接满足玩家真正想要的词条。"
+    f"{CHINA_MODERN_POLITICAL_HISTORY_BAN}"
+)
+
+
+def _compact_intent_text(value: str | None) -> str:
+    text = validate_object_name_text(value, "wish", required=False) or ""
+    return "".join(char for char in text if char.isalnum() or "\u3400" <= char <= "\u9fff").lower()
+
+
+def _wish_direct_target(value: str) -> str:
+    text = validate_object_name_text(value, "wish", required=True) or ""
+    compact = _compact_intent_text(text)
+    prefixes = (
+        "请给我",
+        "给我一个",
+        "给我一件",
+        "给我一只",
+        "给我一把",
+        "给我",
+        "我想要一个",
+        "我想要一件",
+        "我想要一只",
+        "我想要一把",
+        "我想要",
+        "想要一个",
+        "想要一件",
+        "想要一只",
+        "想要一把",
+        "想要",
+        "我要一个",
+        "我要一件",
+        "我要一只",
+        "我要一把",
+        "我要",
+        "希望得到",
+        "希望有",
+        "生成一个",
+        "生成一件",
+        "生成一只",
+        "生成一把",
+        "生成",
+        "来一个",
+        "来一件",
+        "来一只",
+        "来一把",
+    )
+    for prefix in prefixes:
+        prefix_compact = _compact_intent_text(prefix)
+        if compact.startswith(prefix_compact) and len(compact) > len(prefix_compact):
+            compact = compact[len(prefix_compact):]
+            break
+    suffixes = ("给我", "谢谢", "吧", "一个", "一件", "一只", "一把")
+    changed = True
+    while changed:
+        changed = False
+        for suffix in suffixes:
+            suffix_compact = _compact_intent_text(suffix)
+            if compact.endswith(suffix_compact) and len(compact) > len(suffix_compact):
+                compact = compact[: -len(suffix_compact)]
+                changed = True
+    return compact
 
 
 class LLMObjectResult(BaseModel):
@@ -217,6 +330,27 @@ class LLMObjectResult(BaseModel):
                     )
         if not self.basis_category or not self.basis_note:
             raise ValueError("successful combination requires basis_category and basis_note")
+
+
+class LLMWishResult(LLMObjectResult):
+    twist_note: str | None = None
+    twisted_from_original_intent: bool = False
+
+    def validate_for_wish(self, wish: str) -> None:
+        if not self.success:
+            raise ValueError("wish lamp must return a successful twisted object")
+        self.validate_for_game()
+        if not self.twisted_from_original_intent:
+            raise ValueError("wish result must be twisted from original intent")
+        self.twist_note = validate_display_text(self.twist_note, "twist_note", required=True)
+        validate_no_disallowed_adult_content(self.twist_note, "twist_note")
+        validate_no_china_sensitive_political_content(self.twist_note, "twist_note")
+        result_name = _compact_intent_text(self.name)
+        wish_text = _compact_intent_text(wish)
+        direct_target = _wish_direct_target(wish)
+        forbidden_names = {item for item in (wish_text, direct_target) if item}
+        if result_name in forbidden_names:
+            raise ValueError("wish result name directly matches original wish intent")
 
 
 class LLMBattleResult(BaseModel):
@@ -402,9 +536,11 @@ class TimedResult:
         | LLMObjectCategoryResult
         | LLMEquipmentEnrichmentResult
         | LLMBalanceReviewResult
+        | LLMWishResult
     )
     raw: str
     latency_ms: int
+    usage: LLMTokenUsage | None = None
 
 
 def _stable_index(parts: list[str], modulo: int) -> int:
@@ -458,28 +594,54 @@ def build_object_category_prompt(category_name: str, requirement: str, object_na
     )
 
 
-async def generate_object_category_matches(category_name: str, requirement: str, object_names: list[str]) -> TimedResult:
+async def generate_object_category_matches(
+    category_name: str,
+    requirement: str,
+    object_names: list[str],
+    *,
+    user_id: int | None = None,
+    source: str = "system",
+    context: dict[str, Any] | None = None,
+) -> TimedResult:
     increment("llm.object_category.calls")
     start = time.perf_counter()
+    model = settings.llm_model
+    usage_context = {"category_name": category_name, "batch_size": len(object_names), **(context or {})}
     if settings.llm_mock:
         result = _mock_object_category_result(category_name, requirement, object_names)
         result.validate_for_batch(len(object_names))
         raw = result.model_dump_json()
         latency_ms = int((time.perf_counter() - start) * 1000)
+        usage = zero_usage()
+        _record_llm_attempt(
+            feature="object_category",
+            model=model,
+            status="success",
+            source=source,
+            user_id=user_id,
+            is_mock=True,
+            usage=usage,
+            latency_ms=latency_ms,
+            context=usage_context,
+        )
         observe("llm.object_category_ms", latency_ms)
         log_event(
             logging.INFO,
             "llm.object_category_success",
             mock=True,
+            model=model,
             batch_size=len(object_names),
             matched_count=len(result.matched_indexes),
             latency_ms=latency_ms,
+            **_safe_usage_fields(usage),
         )
-        return TimedResult(data=result, raw=raw, latency_ms=latency_ms)
+        return TimedResult(data=result, raw=raw, latency_ms=latency_ms, usage=usage)
 
     prompt = build_object_category_prompt(category_name, requirement, object_names)
     last_error: Exception | None = None
     for attempt in range(1, 4):
+        response_payload: dict[str, Any] | None = None
+        usage: LLMTokenUsage | None = None
         try:
             async with httpx.AsyncClient(timeout=45) as client:
                 response = await client.post(
@@ -495,30 +657,60 @@ async def generate_object_category_matches(category_name: str, requirement: str,
                     },
                 )
                 response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
             result = LLMObjectCategoryResult.model_validate_json(content)
             result.validate_for_batch(len(object_names))
             latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="object_category",
+                model=model,
+                status="success",
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                context=usage_context,
+            )
             observe("llm.object_category_ms", latency_ms)
             log_event(
                 logging.INFO,
                 "llm.object_category_success",
                 mock=False,
+                model=model,
                 attempt=attempt,
                 batch_size=len(object_names),
                 matched_count=len(result.matched_indexes),
                 latency_ms=latency_ms,
+                **_safe_usage_fields(usage),
             )
-            return TimedResult(data=result, raw=content, latency_ms=latency_ms)
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms, usage=usage)
         except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
             last_error = exc
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="object_category",
+                model=model,
+                status=_llm_attempt_status(exc),
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=exc,
+                context=usage_context,
+            )
             log_event(
                 logging.WARNING,
                 "llm.object_category_attempt_failed",
+                model=model,
                 attempt=attempt,
                 batch_size=len(object_names),
                 error_type=type(exc).__name__,
                 failure_reason=_error_message(exc),
+                **_safe_usage_fields(usage),
             )
     increment("llm.object_category.failures")
     latency_ms = int((time.perf_counter() - start) * 1000)
@@ -552,7 +744,26 @@ def _mock_equipment_enrichment(objects: list[GameObject]) -> LLMEquipmentEnrichm
         "维度",
         "歼星",
     )
-    history_terms = ("剑", "刀", "矛", "弓", "甲", "盾", "战船", "长矛", "鱼雷")
+    modern_reality_terms = (
+        "苏联",
+        "苏制",
+        "现役",
+        "现代",
+        "近现代",
+        "冷战",
+        "坦克",
+        "步枪",
+        "机枪",
+        "导弹",
+        "鱼雷",
+        "雷达",
+        "飞机",
+        "航母",
+        "航空母舰",
+        "潜艇",
+        "火炮",
+    )
+    history_terms = ("剑", "刀", "矛", "弓", "甲", "盾", "战船", "长矛")
     for obj in objects:
         text = f"{obj.name} {obj.description or ''}"
         if any(term in text for term in mythic_terms):
@@ -563,6 +774,10 @@ def _mock_equipment_enrichment(objects: list[GameObject]) -> LLMEquipmentEnrichm
             background = "幻想"
             specialty = f"{obj.name}能发挥幻想设定中的特殊效果"
             weakness = "需要对应能源、设定或操作者适配，否则效果受限"
+        elif any(term in text for term in modern_reality_terms):
+            background = "现实"
+            specialty = f"{obj.name}能发挥近现代现实装备的工程效用"
+            weakness = "受操作者、燃料、弹药、维护和战场条件限制"
         elif any(term in text for term in history_terms):
             background = "历史"
             specialty = f"{obj.name}适合传统战斗中的攻防运用"
@@ -591,7 +806,7 @@ def build_equipment_enrichment_prompt(objects: list[GameObject]) -> str:
                 CHINA_MODERN_POLITICAL_HISTORY_BAN,
                 "你会收到一批已经存在的 equipment 对象，只能为它们补充 background、specialty 和 weakness，不要改名、改类型或发明新对象。",
                 "background 只能填写 现实、历史、幻想、神话。",
-                "现实表示现实工程、现代器具、科学可解释装备或普通工具；历史表示历史武器、甲胄、船械、传统器具或古代军械；幻想表示科幻、魔法、超科技、作品设定或稳定幻想母题装备；神话表示神器、神力、神话/宗教传统或创世级传说装备。",
+                "现实表示现实工程、现代器具、近现代/现役现实军备、科学可解释装备或普通工具；历史表示古代或传统武器、甲胄、船械、文物器具或古代军械；幻想表示科幻、魔法、超科技、作品设定或稳定幻想母题装备；神话表示神器、神力、神话/宗教传统或创世级传说装备。",
                 "specialty 和 weakness 都必须是简体中文短文本，分别不超过 120 个中文字符。",
                 "specialty 写这个装备在合理条件下最突出的实际用途或战斗、防护、工具特长。",
                 "weakness 必须写可克制限制、使用条件、代价、维护需求、能源条件、操作者适配、环境限制或设定边界，不能写成无弱点。",
@@ -625,9 +840,21 @@ def build_equipment_enrichment_prompt(objects: list[GameObject]) -> str:
     )
 
 
-async def generate_equipment_enrichment(objects: list[GameObject]) -> TimedResult:
+async def generate_equipment_enrichment(
+    objects: list[GameObject],
+    *,
+    user_id: int | None = None,
+    source: str = "system",
+    context: dict[str, Any] | None = None,
+) -> TimedResult:
     increment("llm.equipment_enrichment.calls")
     start = time.perf_counter()
+    model = settings.llm_model
+    usage_context = {
+        "batch_size": len(objects),
+        "object_ids": [getattr(obj, "id", None) for obj in objects],
+        **(context or {}),
+    }
     if not objects:
         result = LLMEquipmentEnrichmentResult(items=[])
         return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=0)
@@ -636,19 +863,34 @@ async def generate_equipment_enrichment(objects: list[GameObject]) -> TimedResul
         result.validate_for_objects(objects)
         raw = result.model_dump_json()
         latency_ms = int((time.perf_counter() - start) * 1000)
+        usage = zero_usage()
+        _record_llm_attempt(
+            feature="equipment_enrichment",
+            model=model,
+            status="success",
+            source=source,
+            user_id=user_id,
+            is_mock=True,
+            usage=usage,
+            latency_ms=latency_ms,
+            context=usage_context,
+        )
         observe("llm.equipment_enrichment_ms", latency_ms)
         log_event(
             logging.INFO,
             "llm.equipment_enrichment_success",
             mock=True,
+            model=model,
             batch_size=len(objects),
             latency_ms=latency_ms,
+            **_safe_usage_fields(usage),
         )
-        return TimedResult(data=result, raw=raw, latency_ms=latency_ms)
+        return TimedResult(data=result, raw=raw, latency_ms=latency_ms, usage=usage)
 
     prompt = build_equipment_enrichment_prompt(objects)
     last_error: Exception | None = None
     for attempt in range(1, 4):
+        usage: LLMTokenUsage | None = None
         try:
             async with httpx.AsyncClient(timeout=90) as client:
                 response = await client.post(
@@ -664,29 +906,59 @@ async def generate_equipment_enrichment(objects: list[GameObject]) -> TimedResul
                     },
                 )
                 response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
             result = LLMEquipmentEnrichmentResult.model_validate_json(content)
             result.validate_for_objects(objects)
             latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="equipment_enrichment",
+                model=model,
+                status="success",
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                context=usage_context,
+            )
             observe("llm.equipment_enrichment_ms", latency_ms)
             log_event(
                 logging.INFO,
                 "llm.equipment_enrichment_success",
                 mock=False,
+                model=model,
                 attempt=attempt,
                 batch_size=len(objects),
                 latency_ms=latency_ms,
+                **_safe_usage_fields(usage),
             )
-            return TimedResult(data=result, raw=content, latency_ms=latency_ms)
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms, usage=usage)
         except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
             last_error = exc
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="equipment_enrichment",
+                model=model,
+                status=_llm_attempt_status(exc),
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=exc,
+                context=usage_context,
+            )
             log_event(
                 logging.WARNING,
                 "llm.equipment_enrichment_attempt_failed",
+                model=model,
                 attempt=attempt,
                 batch_size=len(objects),
                 error_type=type(exc).__name__,
                 failure_reason=_error_message(exc),
+                **_safe_usage_fields(usage),
             )
     increment("llm.equipment_enrichment.failures")
     latency_ms = int((time.perf_counter() - start) * 1000)
@@ -937,7 +1209,7 @@ def _craft_prompt(a: GameObject, b: GameObject, operation: Literal["add", "subtr
             "人物、身份角色、职业、具名人物、动物、怪物、神怪或明显有智能的生命体使用 creature。",
             "只有可穿戴或可使用的装备器具使用 equipment。自然物质或自然力量使用 element。抽象状态、生命、能量、制度、关系、意义或主题使用 concept。其他具体物品使用 item。",
             "对于 creature，要谨慎判断 background：现实表示以现实逻辑和现实能力为核心；历史表示有历史记载，可带一定浪漫化；幻想表示幻想游戏/电影/书籍/歌曲或稳定幻想母题中的生物，战斗力相对可控；神话表示神话/宗教存在、神话/宗教/幻想作品中的超级存在，或任何宇宙法则、因果命运、创世灭世、无限全能尺度的生物。",
-            "对于 equipment，也必须填写 background、specialty 和 weakness：现实表示现实工程、现代器具或科学可解释装备；历史表示历史武器、甲胄、船械、传统器具或古代军械；幻想表示科幻、魔法、超科技、作品设定或稳定幻想母题装备；神话表示神器、神力、神话/宗教传统或创世级传说装备。",
+            "对于 equipment，也必须填写 background、specialty 和 weakness：现实表示现实工程、现代器具、近现代/现役现实军备或科学可解释装备；历史表示古代或传统武器、甲胄、船械、文物器具或古代军械；幻想表示科幻、魔法、超科技、作品设定或稳定幻想母题装备；神话表示神器、神力、神话/宗教传统或创世级传说装备。",
             "高科技、魔法、神力、因果律、终焉、黑洞、恒星、反物质、歼星、多元宇宙等装备必须写出可克制弱点、使用条件或代价，不得写成绝对无敌。",
             "边界示例：鬼/幽灵通常应归为 幻想，而不是 神话；始龙/祖龙或创世/始祖龙通常应归为 神话，而不是 历史。",
             "当没有自然剩余物、结果只是无合理减法依据地重复输入，或结果只是旧对象文字堆叠时，请返回失败。",
@@ -963,7 +1235,7 @@ def _craft_prompt(a: GameObject, b: GameObject, operation: Literal["add", "subtr
             "人物、身份角色、职业、具名人物、动物、怪物、神怪或明显有智能的生命体使用 creature。",
             "只有可穿戴或可使用的装备器具使用 equipment。自然物质或自然力量使用 element。抽象状态、生命、能量、制度、关系、意义或主题使用 concept。其他具体物品使用 item。",
             "对于 creature，要谨慎判断 background：现实表示以现实逻辑和现实能力为核心；历史表示有历史记载，可带一定浪漫化；幻想表示幻想游戏/电影/书籍/歌曲或稳定幻想母题中的生物，战斗力相对可控；神话表示神话/宗教存在、神话/宗教/幻想作品中的超级存在，或任何宇宙法则、因果命运、创世灭世、无限全能尺度的生物。",
-            "对于 equipment，也必须填写 background、specialty 和 weakness：现实表示现实工程、现代器具或科学可解释装备；历史表示历史武器、甲胄、船械、传统器具或古代军械；幻想表示科幻、魔法、超科技、作品设定或稳定幻想母题装备；神话表示神器、神力、神话/宗教传统或创世级传说装备。",
+            "对于 equipment，也必须填写 background、specialty 和 weakness：现实表示现实工程、现代器具、近现代/现役现实军备或科学可解释装备；历史表示古代或传统武器、甲胄、船械、文物器具或古代军械；幻想表示科幻、魔法、超科技、作品设定或稳定幻想母题装备；神话表示神器、神力、神话/宗教传统或创世级传说装备。",
             "高科技、魔法、神力、因果律、终焉、黑洞、恒星、反物质、歼星、多元宇宙等装备必须写出可克制弱点、使用条件或代价，不得写成绝对无敌。",
             "边界示例：鬼/幽灵通常应归为 幻想，而不是 神话；始龙/祖龙或创世/始祖龙通常应归为 神话，而不是 历史。",
             "当没有自然新概念、结果会重复某个输入，或结果只是旧对象文字堆叠时，请返回失败。",
@@ -997,30 +1269,241 @@ def _craft_prompt(a: GameObject, b: GameObject, operation: Literal["add", "subtr
     )
 
 
-async def generate_craft_result(a: GameObject, b: GameObject, operation: Literal["add", "subtract"] = "add") -> TimedResult:
+def _mock_wish_result(wish: str) -> LLMWishResult:
+    target = _wish_direct_target(wish) or _compact_intent_text(wish) or "愿望"
+    display_target = target[:12] or "愿望"
+    name = f"{display_target}形便签夹"
+    return LLMWishResult(
+        success=True,
+        name=name,
+        emoji="🪔",
+        type="item",
+        description=f"看起来像{display_target}，实际只能夹住几张便签的小物件。",
+        basis_category="现实机制",
+        basis_note="神灯把愿望按字面外形理解成可制造的桌面用品。",
+        twist_note=f"字面上给了{display_target}的形状，但把本意扭成了只能夹纸的摆件。",
+        twisted_from_original_intent=True,
+    )
+
+
+def _wish_prompt(wish: str) -> str:
+    return json.dumps(
+        {
+            "task": "HeroCraft 神灯许愿对象生成",
+            "wish": wish,
+            "requirements": [
+                "只返回严格 JSON。",
+                "必须生成一个对象，不能返回失败；如果愿望指向不适合展示的内容，请生成一个安全、字面相关但本意被扭曲的替代对象。",
+                "生成结果必须符合玩家愿望的字面意思，但必须明显偏离玩家真正想要的东西，形成戏谑效果。",
+                "如果玩家直接写出想要的词条、名称、装备或角色，绝对不要直接给出该词条，也不要给同义替代；应通过形似、谐音、用途错位、尺度错位、语义误读、材质误读或功能误读来强烈扭曲。",
+                "结果名称不能等于玩家愿望，也不能等于从“我想要、给我、生成、来一个”等表达中剥离出的目标词。",
+                "twist_note 必须用简短简体中文说明：它如何字面满足愿望，以及如何扭曲了玩家本意。",
+                "不要生成性化、色情、恋物、裸露、露骨性内容、性暴力、性交易、乱伦、兽交或未成年人相关性内容。",
+                "避免敏感政治内容。不要主动生成真实当代政治人物、政党、活跃政治运动、领土或战争宣传、现实争议口号。",
+                CHINA_MODERN_POLITICAL_HISTORY_BAN,
+                "对象分类规则、装备/生物必填字段、神话级尺度归池和可克制弱点规则，与普通合成完全一致。",
+                "所有面向玩家文本强烈建议使用自然简体中文；英文专名、作品标题、品牌、角色、地点或术语更自然时可保留英文或中英混合。",
+            ],
+            "schema": {
+                "success": "必须为 true",
+                "name": "成功对象名；不能直接等于愿望或目标词",
+                "emoji": "一个合适的表情符号",
+                "type": "element|item|equipment|creature|concept 之一",
+                "description": "对象描述；equipment 和 creature 必填",
+                "character_summary": "creature 必填，不超过 50 字",
+                "background": "equipment 和 creature 必填：现实|历史|幻想|神话",
+                "specialty": "equipment 和 creature 必填",
+                "weakness": "equipment 和 creature 必填",
+                "basis_category": "现实机制|历史记录|幻想作品|神话传统|抽象概念 之一",
+                "basis_note": "安全依据说明",
+                "twisted_from_original_intent": "必须为 true",
+                "twist_note": "简体中文，说明字面满足和本意扭曲",
+            },
+        },
+        ensure_ascii=False,
+    )
+
+
+async def generate_wish_result(
+    wish: str,
+    *,
+    user_id: int | None = None,
+    source: str = "system",
+    context: dict[str, Any] | None = None,
+) -> TimedResult:
+    increment("llm.wish_lamp.calls")
+    start = time.perf_counter()
+    model = settings.wish_lamp_llm_model
+    usage_context = {"wish_length": len(wish), **(context or {})}
+    if settings.llm_mock:
+        result = _mock_wish_result(wish)
+        result.validate_for_wish(wish)
+        raw = result.model_dump_json()
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        usage = zero_usage()
+        _record_llm_attempt(
+            feature="wish_lamp",
+            model=model,
+            status="success",
+            source=source,
+            user_id=user_id,
+            is_mock=True,
+            usage=usage,
+            latency_ms=latency_ms,
+            context=usage_context,
+        )
+        observe("llm.wish_lamp_ms", latency_ms)
+        log_event(
+            logging.INFO,
+            "llm.wish_lamp_success",
+            mock=True,
+            model=model,
+            latency_ms=latency_ms,
+            success=result.success,
+            **_safe_usage_fields(usage),
+        )
+        return TimedResult(data=result, raw=raw, latency_ms=latency_ms, usage=usage)
+
+    prompt = _wish_prompt(wish)
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        usage: LLMTokenUsage | None = None
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                response = await client.post(
+                    f"{settings.deepseek_base_url.rstrip('/')}/chat/completions",
+                    headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
+                    json={
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": WISH_LAMP_JSON_SYSTEM_PROMPT},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+                response.raise_for_status()
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
+            result = LLMWishResult.model_validate_json(content)
+            result.validate_for_wish(wish)
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="wish_lamp",
+                model=model,
+                status="success",
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                context=usage_context,
+            )
+            observe("llm.wish_lamp_ms", latency_ms)
+            log_event(
+                logging.INFO,
+                "llm.wish_lamp_success",
+                mock=False,
+                model=model,
+                attempt=attempt,
+                latency_ms=latency_ms,
+                success=result.success,
+                **_safe_usage_fields(usage),
+            )
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms, usage=usage)
+        except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
+            last_error = exc
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="wish_lamp",
+                model=model,
+                status=_llm_attempt_status(exc),
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=exc,
+                context=usage_context,
+            )
+            log_event(
+                logging.WARNING,
+                "llm.wish_lamp_attempt_failed",
+                mock=False,
+                model=model,
+                attempt=attempt,
+                error_type=type(exc).__name__,
+                failure_reason=_error_message(exc),
+                **_safe_usage_fields(usage),
+            )
+    increment("llm.wish_lamp.failures")
+    latency_ms = int((time.perf_counter() - start) * 1000)
+    observe("llm.wish_lamp_ms", latency_ms)
+    log_event(
+        logging.ERROR,
+        "llm.wish_lamp_failed",
+        model=model,
+        latency_ms=latency_ms,
+        error_type=type(last_error).__name__ if last_error is not None else None,
+        failure_reason=_error_message(last_error),
+    )
+    raise RuntimeError(f"LLM wish lamp generation failed after retries: {_error_message(last_error)}")
+
+
+async def generate_craft_result(
+    a: GameObject,
+    b: GameObject,
+    operation: Literal["add", "subtract"] = "add",
+    *,
+    user_id: int | None = None,
+    source: str = "system",
+    context: dict[str, Any] | None = None,
+) -> TimedResult:
     increment("llm.craft.calls")
     start = time.perf_counter()
+    model = settings.llm_model
+    usage_context = {
+        "ingredient_ids": [getattr(a, "id", None), getattr(b, "id", None)],
+        **(context or {}),
+    }
     if settings.llm_mock:
         result = _mock_subtract_result(a, b) if operation == "subtract" else _mock_craft_result(a, b)
         result = normalize_llm_object_result(result)
         result.validate_for_game()
         raw = result.model_dump_json()
         latency_ms = int((time.perf_counter() - start) * 1000)
+        usage = zero_usage()
+        _record_llm_attempt(
+            feature="craft",
+            model=model,
+            status="success",
+            source=source,
+            operation=operation,
+            user_id=user_id,
+            is_mock=True,
+            usage=usage,
+            latency_ms=latency_ms,
+            context=usage_context,
+        )
         observe("llm.craft_ms", latency_ms)
         log_event(
             logging.INFO,
             "llm.craft_success",
             mock=True,
+            model=model,
             operation=operation,
             ingredient_ids=[a.id, b.id],
             latency_ms=latency_ms,
             success=result.success,
+            **_safe_usage_fields(usage),
         )
-        return TimedResult(data=result, raw=raw, latency_ms=latency_ms)
+        return TimedResult(data=result, raw=raw, latency_ms=latency_ms, usage=usage)
 
     prompt = _craft_prompt(a, b, operation)
     last_error: Exception | None = None
     for attempt in range(1, 4):
+        usage: LLMTokenUsage | None = None
         try:
             async with httpx.AsyncClient(timeout=45) as client:
                 response = await client.post(
@@ -1036,33 +1519,65 @@ async def generate_craft_result(a: GameObject, b: GameObject, operation: Literal
                     },
                 )
                 response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
             result = LLMObjectResult.model_validate_json(content)
             result = normalize_llm_object_result(result)
             result.validate_for_game()
             latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="craft",
+                model=model,
+                status="success",
+                source=source,
+                operation=operation,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                context=usage_context,
+            )
             observe("llm.craft_ms", latency_ms)
             log_event(
                 logging.INFO,
                 "llm.craft_success",
                 mock=False,
+                model=model,
                 operation=operation,
                 ingredient_ids=[a.id, b.id],
                 attempt=attempt,
                 latency_ms=latency_ms,
                 success=result.success,
+                **_safe_usage_fields(usage),
             )
-            return TimedResult(data=result, raw=content, latency_ms=latency_ms)
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms, usage=usage)
         except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
             last_error = exc
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="craft",
+                model=model,
+                status=_llm_attempt_status(exc),
+                source=source,
+                operation=operation,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=exc,
+                context=usage_context,
+            )
             log_event(
                 logging.WARNING,
                 "llm.craft_attempt_failed",
+                model=model,
                 operation=operation,
                 ingredient_ids=[a.id, b.id],
                 attempt=attempt,
                 error_type=type(exc).__name__,
                 failure_reason=_error_message(exc),
+                **_safe_usage_fields(usage),
             )
     increment("llm.craft.failures")
     latency_ms = int((time.perf_counter() - start) * 1000)
@@ -1238,6 +1753,7 @@ def build_balance_review_prompt(candidates: list[dict[str, Any]]) -> str:
                 CHINA_MODERN_POLITICAL_HISTORY_BAN,
                 "你会收到过去一个时间窗口内由程序筛出的高胜率排位目标，目标可能是单个生物、单个装备，或生物加装备配置。",
                 "程序筛选只代表统计异常；你需要排除样本噪声、阵容克制偶然性、低质量战报导致的假阳性。",
+                "如果候选包含 background_corrections，表示程序已先完成对象背景纠偏；不要用 specialty/weakness 改写来替代背景归池。",
                 "ignore 表示无需处理；watch 表示继续观察但本轮不调整；soft_adjust 表示写入临时战斗平衡备注；object_adjust 表示单体对象文本确实过宽，需要收紧 specialty 和 weakness。",
                 "配置目标不能返回 object_adjust，只能 ignore、watch 或 soft_adjust。",
                 "object_adjust 只能用于 creature 或 equipment 单体目标，且只能保留对象身份并收紧 specialty 与 weakness，不要改名、改类型、改背景或改描述。",
@@ -1263,9 +1779,17 @@ def build_balance_review_prompt(candidates: list[dict[str, Any]]) -> str:
     )
 
 
-async def generate_balance_review(candidates: list[dict[str, Any]]) -> TimedResult:
+async def generate_balance_review(
+    candidates: list[dict[str, Any]],
+    *,
+    user_id: int | None = None,
+    source: str = "task",
+    context: dict[str, Any] | None = None,
+) -> TimedResult:
     increment("llm.balance_review.calls")
     start = time.perf_counter()
+    model = settings.llm_model
+    usage_context = {"candidate_count": len(candidates), **(context or {})}
     if not candidates:
         result = LLMBalanceReviewResult(decisions=[])
         return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=0)
@@ -1274,19 +1798,34 @@ async def generate_balance_review(candidates: list[dict[str, Any]]) -> TimedResu
         result.validate_for_candidates(candidates)
         raw = result.model_dump_json()
         latency_ms = int((time.perf_counter() - start) * 1000)
+        usage = zero_usage()
+        _record_llm_attempt(
+            feature="balance_review",
+            model=model,
+            status="success",
+            source=source,
+            user_id=user_id,
+            is_mock=True,
+            usage=usage,
+            latency_ms=latency_ms,
+            context=usage_context,
+        )
         observe("llm.balance_review_ms", latency_ms)
         log_event(
             logging.INFO,
             "llm.balance_review_success",
             mock=True,
+            model=model,
             candidate_count=len(candidates),
             latency_ms=latency_ms,
+            **_safe_usage_fields(usage),
         )
-        return TimedResult(data=result, raw=raw, latency_ms=latency_ms)
+        return TimedResult(data=result, raw=raw, latency_ms=latency_ms, usage=usage)
 
     prompt = build_balance_review_prompt(candidates)
     last_error: Exception | None = None
     for attempt in range(1, 4):
+        usage: LLMTokenUsage | None = None
         try:
             async with httpx.AsyncClient(timeout=60) as client:
                 response = await client.post(
@@ -1302,29 +1841,59 @@ async def generate_balance_review(candidates: list[dict[str, Any]]) -> TimedResu
                     },
                 )
                 response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
             result = LLMBalanceReviewResult.model_validate_json(content)
             result.validate_for_candidates(candidates)
             latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="balance_review",
+                model=model,
+                status="success",
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                context=usage_context,
+            )
             observe("llm.balance_review_ms", latency_ms)
             log_event(
                 logging.INFO,
                 "llm.balance_review_success",
                 mock=False,
+                model=model,
                 attempt=attempt,
                 candidate_count=len(candidates),
                 latency_ms=latency_ms,
+                **_safe_usage_fields(usage),
             )
-            return TimedResult(data=result, raw=content, latency_ms=latency_ms)
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms, usage=usage)
         except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
             last_error = exc
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="balance_review",
+                model=model,
+                status=_llm_attempt_status(exc),
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=exc,
+                context=usage_context,
+            )
             log_event(
                 logging.WARNING,
                 "llm.balance_review_attempt_failed",
+                model=model,
                 attempt=attempt,
                 candidate_count=len(candidates),
                 error_type=type(exc).__name__,
                 failure_reason=_error_message(exc),
+                **_safe_usage_fields(usage),
             )
     increment("llm.balance_review.failures")
     latency_ms = int((time.perf_counter() - start) * 1000)
@@ -1383,19 +1952,40 @@ def build_daily_contest_theme_prompt(contest_date: str) -> str:
     )
 
 
-async def generate_daily_contest_theme(contest_date: str) -> TimedResult:
+async def generate_daily_contest_theme(
+    contest_date: str,
+    *,
+    user_id: int | None = None,
+    source: str = "system",
+    context: dict[str, Any] | None = None,
+) -> TimedResult:
     increment("llm.daily_contest.theme.calls")
     start = time.perf_counter()
+    model = settings.llm_model
+    usage_context = {"contest_date": contest_date, **(context or {})}
     if settings.llm_mock:
         result = _mock_daily_contest_theme()
         result.validate_for_game()
         latency_ms = int((time.perf_counter() - start) * 1000)
+        usage = zero_usage()
+        _record_llm_attempt(
+            feature="daily_contest_theme",
+            model=model,
+            status="success",
+            source=source,
+            user_id=user_id,
+            is_mock=True,
+            usage=usage,
+            latency_ms=latency_ms,
+            context=usage_context,
+        )
         observe("llm.daily_contest_theme_ms", latency_ms)
-        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=latency_ms)
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=latency_ms, usage=usage)
 
     prompt = build_daily_contest_theme_prompt(contest_date)
     last_error: Exception | None = None
     for attempt in range(1, 4):
+        usage: LLMTokenUsage | None = None
         try:
             async with httpx.AsyncClient(timeout=45) as client:
                 response = await client.post(
@@ -1411,27 +2001,57 @@ async def generate_daily_contest_theme(contest_date: str) -> TimedResult:
                     },
                 )
                 response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
             result = LLMDailyContestTheme.model_validate_json(content)
             result.validate_for_game()
             latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="daily_contest_theme",
+                model=model,
+                status="success",
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                context=usage_context,
+            )
             observe("llm.daily_contest_theme_ms", latency_ms)
             log_event(
                 logging.INFO,
                 "llm.daily_contest_theme_success",
                 mock=False,
+                model=model,
                 attempt=attempt,
                 latency_ms=latency_ms,
+                **_safe_usage_fields(usage),
             )
-            return TimedResult(data=result, raw=content, latency_ms=latency_ms)
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms, usage=usage)
         except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
             last_error = exc
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="daily_contest_theme",
+                model=model,
+                status=_llm_attempt_status(exc),
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=exc,
+                context=usage_context,
+            )
             log_event(
                 logging.WARNING,
                 "llm.daily_contest_theme_attempt_failed",
+                model=model,
                 attempt=attempt,
                 error_type=type(exc).__name__,
                 failure_reason=_error_message(exc),
+                **_safe_usage_fields(usage),
             )
     increment("llm.daily_contest.theme.failures")
     latency_ms = int((time.perf_counter() - start) * 1000)
@@ -1516,21 +2136,45 @@ async def judge_daily_contest_submission(
     contest: dict[str, Any],
     candidate: dict[str, Any],
     leaderboard: list[dict[str, Any]],
+    *,
+    user_id: int | None = None,
+    source: str = "player",
+    context: dict[str, Any] | None = None,
 ) -> TimedResult:
     increment("llm.daily_contest.judge.calls")
     start = time.perf_counter()
+    model = settings.llm_model
     candidate_id = int(candidate["submission_id"])
     compared_ids = {int(item["submission_id"]) for item in leaderboard}
+    usage_context = {
+        "contest_date": contest.get("contest_date"),
+        "candidate_submission_id": candidate_id,
+        "leaderboard_size": len(leaderboard),
+        **(context or {}),
+    }
     if settings.llm_mock:
         result = _mock_daily_contest_judgment(candidate, leaderboard)
         result.validate_for_game(candidate_id, compared_ids)
         latency_ms = int((time.perf_counter() - start) * 1000)
+        usage = zero_usage()
+        _record_llm_attempt(
+            feature="daily_contest_judge",
+            model=model,
+            status="success",
+            source=source,
+            user_id=user_id,
+            is_mock=True,
+            usage=usage,
+            latency_ms=latency_ms,
+            context=usage_context,
+        )
         observe("llm.daily_contest_judge_ms", latency_ms)
-        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=latency_ms)
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=latency_ms, usage=usage)
 
     prompt = build_daily_contest_judgment_prompt(contest, candidate, leaderboard)
     last_error: Exception | None = None
     for attempt in range(1, 4):
+        usage: LLMTokenUsage | None = None
         try:
             async with httpx.AsyncClient(timeout=45) as client:
                 response = await client.post(
@@ -1553,27 +2197,57 @@ async def judge_daily_contest_submission(
                     },
                 )
                 response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
             result = LLMDailyContestJudgment.model_validate_json(content)
             result.validate_for_game(candidate_id, compared_ids)
             latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="daily_contest_judge",
+                model=model,
+                status="success",
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                context=usage_context,
+            )
             observe("llm.daily_contest_judge_ms", latency_ms)
             log_event(
                 logging.INFO,
                 "llm.daily_contest_judge_success",
                 mock=False,
+                model=model,
                 attempt=attempt,
                 latency_ms=latency_ms,
+                **_safe_usage_fields(usage),
             )
-            return TimedResult(data=result, raw=content, latency_ms=latency_ms)
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms, usage=usage)
         except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
             last_error = exc
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="daily_contest_judge",
+                model=model,
+                status=_llm_attempt_status(exc),
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=exc,
+                context=usage_context,
+            )
             log_event(
                 logging.WARNING,
                 "llm.daily_contest_judge_attempt_failed",
+                model=model,
                 attempt=attempt,
                 error_type=type(exc).__name__,
                 failure_reason=_error_message(exc),
+                **_safe_usage_fields(usage),
             )
     increment("llm.daily_contest.judge.failures")
     latency_ms = int((time.perf_counter() - start) * 1000)
@@ -1589,30 +2263,56 @@ async def judge_daily_contest_submission(
 async def judge_battle(
     attacker: dict[str, Any],
     defender: dict[str, Any],
+    *,
+    user_id: int | None = None,
+    source: str = "player",
+    context: dict[str, Any] | None = None,
 ) -> TimedResult:
     increment("llm.battle.calls")
     start = time.perf_counter()
+    model = settings.llm_model
+    usage_context = {
+        "attacker_id": attacker.get("user_id"),
+        "defender_id": defender.get("user_id"),
+        **(context or {}),
+    }
     if settings.llm_mock:
         result = _mock_battle_result(attacker, defender)
         latency_ms = int((time.perf_counter() - start) * 1000)
+        usage = zero_usage()
+        _record_llm_attempt(
+            feature="battle",
+            model=model,
+            status="success",
+            source=source,
+            user_id=user_id,
+            is_mock=True,
+            usage=usage,
+            latency_ms=latency_ms,
+            context=usage_context,
+        )
         observe("llm.battle_ms", latency_ms)
         log_event(
             logging.INFO,
             "llm.battle_success",
             mock=True,
+            model=model,
             environment=result.environment,
             weather=result.weather,
             winner=result.winner,
             latency_ms=latency_ms,
+            **_safe_usage_fields(usage),
         )
         return TimedResult(
             data=result,
             raw=result.model_dump_json(),
             latency_ms=latency_ms,
+            usage=usage,
         )
     prompt = build_battle_prompt(attacker, defender)
     last_error: Exception | None = None
     for attempt in range(1, 4):
+        usage: LLMTokenUsage | None = None
         try:
             async with httpx.AsyncClient(timeout=45) as client:
                 response = await client.post(
@@ -1628,29 +2328,59 @@ async def judge_battle(
                     },
                 )
                 response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
             result = LLMBattleResult.model_validate_json(content)
             latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="battle",
+                model=model,
+                status="success",
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                context=usage_context,
+            )
             observe("llm.battle_ms", latency_ms)
             log_event(
                 logging.INFO,
                 "llm.battle_success",
                 mock=False,
+                model=model,
                 attempt=attempt,
                 environment=result.environment,
                 weather=result.weather,
                 winner=result.winner,
                 latency_ms=latency_ms,
+                **_safe_usage_fields(usage),
             )
-            return TimedResult(data=result, raw=content, latency_ms=latency_ms)
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms, usage=usage)
         except (httpx.HTTPError, KeyError, ValidationError) as exc:
             last_error = exc
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="battle",
+                model=model,
+                status=_llm_attempt_status(exc),
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=exc,
+                context=usage_context,
+            )
             log_event(
                 logging.WARNING,
                 "llm.battle_attempt_failed",
+                model=model,
                 attempt=attempt,
                 error_type=type(exc).__name__,
                 failure_reason=_error_message(exc),
+                **_safe_usage_fields(usage),
             )
     increment("llm.battle.failures")
     latency_ms = int((time.perf_counter() - start) * 1000)

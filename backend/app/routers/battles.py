@@ -87,6 +87,9 @@ def battle_out(db: Session, battle: Battle, participant_nicknames: dict[int, str
         defender_elo_after=battle.defender_elo_after,
         llm_raw_response=battle.llm_raw_response,
         llm_latency_ms=battle.llm_latency_ms,
+        payment_method=getattr(battle, "payment_method", "chance") or "chance",
+        diamond_cost=int(getattr(battle, "diamond_cost", 0) or 0),
+        llm_total_tokens=int(getattr(battle, "llm_total_tokens", 0) or 0),
         attacker_snapshot=json.loads(battle.attacker_snapshot),
         defender_snapshot=json.loads(battle.defender_snapshot),
         trophy=battle_trophy_payload(battle),
@@ -113,7 +116,14 @@ async def friend_challenge(
     friend = db.get(User, payload.friend_id)
     if not friend or not are_friends(db, user.id, friend.id):
         raise HTTPException(status_code=404, detail="好友不存在")
-    battle = await run_battle_transaction(db, user, payload.mode, "friend", defender=friend)
+    battle = await run_battle_transaction(
+        db,
+        user,
+        payload.mode,
+        "friend",
+        defender=friend,
+        payment_method=payload.payment_method,
+    )
     return battle_out(db, battle)
 
 

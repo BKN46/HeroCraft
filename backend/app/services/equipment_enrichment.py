@@ -193,7 +193,16 @@ async def enrich_equipment_objects(
     targets = [obj for obj in objects if obj.type == "equipment" and (overwrite or equipment_needs_enrichment(obj))]
     if not targets:
         return []
-    timed = await generate_equipment_enrichment(targets)
+    timed = await generate_equipment_enrichment(
+        targets,
+        user_id=audit_admin_user_id,
+        source="admin" if audit_admin_user_id is not None else "task",
+        context={
+            "trigger": source,
+            "overwrite": overwrite,
+            "object_ids": [int(obj.id) for obj in targets],
+        },
+    )
     assert isinstance(timed.data, LLMEquipmentEnrichmentResult)
     changes = apply_equipment_enrichment_result(
         db,

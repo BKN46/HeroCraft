@@ -45,6 +45,7 @@ set +a
 ```bash
 DEEPSEEK_API_KEY=...
 HEROCRAFT_LLM_MOCK=false
+HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true
 ```
 
 真实客户端 IP 依赖反向代理传入 `eo-ip`、`X-Forwarded-For` 或 `X-Real-IP`。后端只信任来自 `HEROCRAFT_TRUSTED_PROXY_CIDRS` 的代理请求，默认包含 localhost 与内网段；如果后续接入 CDN/边缘代理，需要把代理出口 CIDR 加入该变量。
@@ -115,6 +116,8 @@ HEROCRAFT_CORS_ORIGINS=https://game.example.com
 DEEPSEEK_API_KEY=<deepseek-key>
 HEROCRAFT_LLM_MOCK=false
 HEROCRAFT_LLM_MODEL=deepseek-v4-pro
+HEROCRAFT_WISH_LAMP_LLM_MODEL=deepseek-v4-pro
+HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true
 HEROCRAFT_ADMIN_LOGIN=admin
 HEROCRAFT_ADMIN_PASSWORD=<bootstrap-password>
 HEROCRAFT_ADMIN_NICKNAME=管理员
@@ -130,6 +133,8 @@ VITE_API_BASE_URL=/api
 ```
 
 后台调度器默认启用；其中自动平衡任务默认每 6 小时分析过去 6 小时排位战斗。需要暂停时设置 `HEROCRAFT_AUTO_BALANCE_ENABLED=false`，需要调整节奏时使用 `HEROCRAFT_AUTO_BALANCE_INTERVAL_SECONDS` 和 `HEROCRAFT_AUTO_BALANCE_WINDOW_SECONDS`。竞技重复对手冷却默认 1800 秒，可通过 `HEROCRAFT_RANKED_REMATCH_COOLDOWN_SECONDS` 调整；该冷却不影响休闲战斗。
+
+标准合成、战斗、日赛等 LLM 流程继续使用 `HEROCRAFT_LLM_MODEL`。神灯许愿单独读取 `HEROCRAFT_WISH_LAMP_LLM_MODEL`，默认 `deepseek-v4-pro`，日志和指标使用 `llm.wish_lamp.*` 前缀并记录实际 model，便于排查是否误走标准模型。每次真实或 mock LLM provider 请求尝试会写入 `llm_token_usage_records`，用于未来按实际 token 用量计费；生产默认保持 `HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true`。
 
 彩蛋对象 JSON 默认读取仓库内 `backend/app/data/easter_egg_objects.json`，生产也可以把 `HEROCRAFT_EASTER_EGG_OBJECTS_PATH` 指到受运维管理的外部文件。后端启动时会按该文件覆盖 `source=easter_egg` 对象字段。
 

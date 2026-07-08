@@ -520,6 +520,7 @@ def destroy_object(
     return ObjectDestroyResponse(
         ok=True,
         destroyed_object_id=object_id,
+        wish_points=int(getattr(user, "wish_points", 0) or 0),
         object_storage_count=storage_count,
         object_storage_limit=object_storage_limit(user),
     )

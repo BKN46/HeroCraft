@@ -191,6 +191,16 @@ def _shared_category_ids_for_ingredients(db: Session, user_id: int, left_id: int
     return sorted(shared)
 
 
+def _craft_category_inheritance_enabled(user: User) -> bool:
+    return bool(getattr(user, "craft_category_inheritance_enabled", True))
+
+
+def _shared_category_ids_for_user(db: Session, user: User, left_id: int, right_id: int) -> list[int]:
+    if not _craft_category_inheritance_enabled(user):
+        return []
+    return _shared_category_ids_for_ingredients(db, user.id, left_id, right_id)
+
+
 def _inherit_shared_categories(db: Session, user_id: int, result_object_id: int, category_ids: list[int]) -> list[int]:
     if not category_ids:
         return []
@@ -316,7 +326,7 @@ async def craft_objects(
     a, b = _get_ingredients(db, user, key, plaza_input)
     ensure_object_not_banned(a, "合成")
     ensure_object_not_banned(b, "合成")
-    shared_category_ids = _shared_category_ids_for_ingredients(db, user.id, key[1], key[2])
+    shared_category_ids = _shared_category_ids_for_user(db, user, key[1], key[2])
 
     cached = get_recipe_cache_value(key)
     if cached:
@@ -416,7 +426,7 @@ async def craft_objects(
             user = db.get(User, user_id)
             if user is None:
                 raise HTTPException(status_code=401, detail="登录状态已失效")
-            shared_category_ids = _shared_category_ids_for_ingredients(db, user.id, key[1], key[2])
+            shared_category_ids = _shared_category_ids_for_user(db, user, key[1], key[2])
             obj, new_discovery, failure_reason = _response_from_cache(db, user, cached)
             success = obj is not None
             if success:
@@ -439,7 +449,14 @@ async def craft_objects(
 
         increment("craft.cache_misses")
         try:
-            timed = await generate_craft_result(llm_a, llm_b, operation)
+            timed = await generate_craft_result(
+                llm_a,
+                llm_b,
+                operation,
+                user_id=user_id,
+                source="player",
+                context={"pair": list(key[1:]), "plaza": plaza_input is not None},
+            )
         except RuntimeError as exc:
             increment("craft.errors")
             log_event(
@@ -459,7 +476,7 @@ async def craft_objects(
         if user is None:
             raise HTTPException(status_code=401, detail="登录状态已失效")
         _validate_ingredients_after_generation(db, user, key, plaza_input)
-        shared_category_ids = _shared_category_ids_for_ingredients(db, user.id, key[1], key[2])
+        shared_category_ids = _shared_category_ids_for_user(db, user, key[1], key[2])
         a = db.get(GameObject, key[1])
         b = db.get(GameObject, key[2])
         if a is None or b is None:

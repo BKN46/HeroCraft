@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +34,7 @@ from backend.app.models import (  # noqa: E402
 from backend.app.services.battle import BACKGROUND_LEVELS, elo_delta, elo_score_delta, get_ranked_elo, reset_user_elo, set_ranked_elo  # noqa: E402
 from backend.app.services.bitmap import set_object  # noqa: E402
 from backend.app.services.craft import load_recipe_cache  # noqa: E402
+from backend.app.services.llm_usage import parse_llm_usage, record_llm_usage  # noqa: E402
 
 
 VALID_TYPES = {"element", "item", "equipment", "creature", "concept"}
@@ -220,6 +222,8 @@ async def _llm_review(objects: list[GameObject], decisions: dict[int, RepairDeci
             },
         }
         try:
+            started = time.perf_counter()
+            usage = None
             async with httpx.AsyncClient(timeout=60) as client:
                 response = await client.post(
                     f"{settings.deepseek_base_url.rstrip('/')}/chat/completions",
@@ -234,9 +238,33 @@ async def _llm_review(objects: list[GameObject], decisions: dict[int, RepairDeci
                     },
                 )
                 response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
+            record_llm_usage(
+                feature="legacy_repair",
+                model=settings.llm_model,
+                status="success",
+                source="script",
+                attempt=1,
+                usage=usage,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                context={"object_ids": [int(obj.id) for obj in batch], "batch_size": len(batch)},
+            )
             payload = json.loads(content)
-        except Exception:
+        except Exception as exc:
+            record_llm_usage(
+                feature="legacy_repair",
+                model=settings.llm_model,
+                status="validation_error" if isinstance(exc, (KeyError, json.JSONDecodeError, ValueError)) else "error",
+                source="script",
+                attempt=1,
+                usage=usage,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                context={"object_ids": [int(obj.id) for obj in batch], "batch_size": len(batch)},
+            )
             continue
         if isinstance(payload, list):
             items = payload

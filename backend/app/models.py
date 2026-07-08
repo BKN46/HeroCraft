@@ -57,7 +57,9 @@ class User(Base):
     stamina_reserve: Mapped[int] = mapped_column(Integer, default=0)
     stamina_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     diamonds: Mapped[int] = mapped_column(Integer, default=0)
+    wish_points: Mapped[int] = mapped_column(Integer, default=0)
     object_storage_bonus: Mapped[int] = mapped_column(Integer, default=0)
+    craft_category_inheritance_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     sync_count: Mapped[int] = mapped_column(Integer, default=0)
     sync_count_date: Mapped[date] = mapped_column(Date, default=date.today)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -257,6 +259,9 @@ class Battle(Base):
     defender_elo_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
     llm_raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
     llm_latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    payment_method: Mapped[str] = mapped_column(String(16), default="chance")
+    diamond_cost: Mapped[int] = mapped_column(Integer, default=0)
+    llm_total_tokens: Mapped[int] = mapped_column(Integer, default=0)
     trophy_status: Mapped[str] = mapped_column(String(24), default="not_applicable")
     trophy_object_id: Mapped[int | None] = mapped_column(ForeignKey("objects.id"), nullable=True)
     trophy_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -454,4 +459,36 @@ class AdminAudit(Base):
     action: Mapped[str] = mapped_column(String(80), index=True)
     target: Mapped[str] = mapped_column(String(120))
     detail_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class LLMTokenUsageRecord(Base):
+    __tablename__ = "llm_token_usage_records"
+    __table_args__ = (
+        Index("ix_llm_token_usage_created", "created_at"),
+        Index("ix_llm_token_usage_user_created", "user_id", "created_at"),
+        Index("ix_llm_token_usage_feature_created", "feature", "created_at"),
+        Index("ix_llm_token_usage_request_id", "request_id"),
+        Index("ix_llm_token_usage_model_created", "model", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    request_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    source: Mapped[str] = mapped_column(String(24), default="system")
+    feature: Mapped[str] = mapped_column(String(80), index=True)
+    operation: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    provider: Mapped[str] = mapped_column(String(40), default="deepseek")
+    model: Mapped[str] = mapped_column(String(120), index=True)
+    is_mock: Mapped[bool] = mapped_column(Boolean, default=False)
+    attempt: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(32), index=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    raw_usage_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_type: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    context_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

@@ -19,6 +19,13 @@ export function battleOpponentNickname(
   return battle.defender_nickname || battle.attacker_nickname || "未知对手";
 }
 
+export function battleBillingText(
+  battle: Pick<Battle, "payment_method" | "llm_total_tokens" | "diamond_cost">
+) {
+  if (battle.payment_method !== "diamonds") return "";
+  return `钻石挑战 · ${battle.llm_total_tokens.toLocaleString()} tokens · ${battle.diamond_cost} 钻石`;
+}
+
 export function BattleSnapshotView({ title, snapshot }: { title: string; snapshot?: BattleSnapshot | null }) {
   if (!snapshot) return null;
   return (
@@ -39,6 +46,33 @@ export function BattleSnapshotView({ title, snapshot }: { title: string; snapsho
         ))}
       </div>
     </div>
+  );
+}
+
+export function BattleResultDetail({ battle, viewerId }: { battle: Battle; viewerId?: number }) {
+  return (
+    <article className="battle-result">
+      <h3>{battleResultLabel(battle, viewerId)}</h3>
+      <p className="battle-result-meta">
+        对手昵称：{battleOpponentNickname(battle, viewerId)} · 挑战时间：{formatUtc8DateTime(battle.created_at)} UTC+8
+      </p>
+      <p>{battle.environment} · {battle.weather} · {battle.background_pool ? `${battle.background_pool}池` : "旧战斗"}</p>
+      {battleBillingText(battle) && <p className="battle-billing-meta">{battleBillingText(battle)}</p>}
+      <p>{battle.summary}</p>
+      {battle.llm_latency_ms != null && <p className="muted">判定耗时 {battle.llm_latency_ms}ms</p>}
+      {battle.attacker_elo_before != null ? (
+        <p>
+          ELO {battle.attacker_elo_before} → {battle.attacker_elo_after}
+        </p>
+      ) : (
+        <p className="muted">不计ELO</p>
+      )}
+      <BattleTrophyNotice battle={battle} viewerId={viewerId} />
+      <div className="battle-snapshots">
+        <BattleSnapshotView title="挑战方" snapshot={battle.attacker_snapshot} />
+        <BattleSnapshotView title="防守方" snapshot={battle.defender_snapshot} />
+      </div>
+    </article>
   );
 }
 
@@ -151,29 +185,7 @@ export function BattlePanel({
         <Swords size={18} />
         {starting ? "匹配中" : "开始匹配"}
       </button>
-      {battle && (
-        <article className="battle-result">
-          <h3>{battleResultLabel(battle, currentUser.id)}</h3>
-          <p className="battle-result-meta">
-            对手昵称：{battleOpponentNickname(battle, currentUser.id)} · 挑战时间：{formatUtc8DateTime(battle.created_at)} UTC+8
-          </p>
-          <p>{battle.environment} · {battle.weather} · {battle.background_pool ? `${battle.background_pool}池` : "旧战斗"}</p>
-          <p>{battle.summary}</p>
-          {battle.llm_latency_ms != null && <p className="muted">判定耗时 {battle.llm_latency_ms}ms</p>}
-          {battle.attacker_elo_before != null ? (
-            <p>
-              ELO {battle.attacker_elo_before} → {battle.attacker_elo_after}
-            </p>
-          ) : (
-            <p className="muted">不计ELO</p>
-          )}
-          <BattleTrophyNotice battle={battle} viewerId={currentUser.id} />
-          <div className="battle-snapshots">
-            <BattleSnapshotView title="挑战方" snapshot={battle.attacker_snapshot} />
-            <BattleSnapshotView title="防守方" snapshot={battle.defender_snapshot} />
-          </div>
-        </article>
-      )}
+      {battle && <BattleResultDetail battle={battle} viewerId={currentUser.id} />}
       <section className="battle-history-panel">
         <div className="section-heading">
           <h3>战斗日志</h3>
@@ -200,6 +212,7 @@ export function BattlePanel({
                 <span className="battle-history-meta">
                   对手昵称：{battleOpponentNickname(item, currentUser.id)} · 挑战时间：{formatUtc8DateTime(item.created_at)} UTC+8
                 </span>
+                {battleBillingText(item) && <span className="battle-history-meta">{battleBillingText(item)}</span>}
                 <BattleTrophySummary battle={item} viewerId={currentUser.id} />
               </span>
               <small>{openingBattleId === item.id ? "读取中" : "查看详情"}</small>

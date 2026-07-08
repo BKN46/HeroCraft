@@ -33,6 +33,9 @@ from matplotlib.patches import Ellipse  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from backend.app.services.llm_usage import parse_llm_usage, record_llm_usage  # noqa: E402
+
 DEFAULT_OUTPUT_DIR = ROOT / "tools" / "output"
 DEFAULT_DATABASE_URL = f"sqlite:///{ROOT / 'data' / 'herocraft.db'}"
 SCHEMA_VERSION = 2
@@ -684,6 +687,8 @@ def call_llm_for_batch(summaries: list[dict[str, Any]], api_key: str, base_url: 
     prompt = json.dumps(llm_cluster_payload(summaries), ensure_ascii=False)
     last_error: BaseException | None = None
     for attempt in range(1, 4):
+        usage = None
+        started = time.perf_counter()
         try:
             with httpx.Client(timeout=90) as client:
                 response = client.post(
@@ -699,10 +704,35 @@ def call_llm_for_batch(summaries: list[dict[str, Any]], api_key: str, base_url: 
                     },
                 )
                 response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
-            return parse_llm_items(content, expected_ids)
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
+            labels = parse_llm_items(content, expected_ids)
+            record_llm_usage(
+                feature="object_cluster_labels",
+                model=model,
+                status="success",
+                source="tool",
+                attempt=attempt,
+                usage=usage,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                context={"cluster_ids": sorted(expected_ids), "batch_size": len(summaries)},
+            )
+            return labels
         except (httpx.HTTPError, KeyError, json.JSONDecodeError, ValueError) as exc:
             last_error = exc
+            record_llm_usage(
+                feature="object_cluster_labels",
+                model=model,
+                status="validation_error" if isinstance(exc, (KeyError, json.JSONDecodeError, ValueError)) else "error",
+                source="tool",
+                attempt=attempt,
+                usage=usage,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                context={"cluster_ids": sorted(expected_ids), "batch_size": len(summaries)},
+            )
             print(f"LLM labeling attempt {attempt} failed for clusters {sorted(expected_ids)}: {exc}", file=sys.stderr)
             time.sleep(1.5 * attempt)
     raise RuntimeError(f"LLM labeling failed after retries: {last_error}")

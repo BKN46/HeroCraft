@@ -210,7 +210,11 @@ async def ensure_daily_contest(db: Session, contest_date: date | None = None) ->
             return contest
         release_connection(db, commit=False)
         try:
-            timed = await generate_daily_contest_theme(target_date.isoformat())
+            timed = await generate_daily_contest_theme(
+                target_date.isoformat(),
+                source="system",
+                context={"trigger": "ensure_daily_contest"},
+            )
         except RuntimeError as exc:
             db.rollback()
             increment("daily_contest.theme.errors")
@@ -349,6 +353,13 @@ async def submit_daily_contest_object(db: Session, user: User, object_id: int) -
                     contest_prompt,
                     candidate_payload,
                     leaderboard_prompt,
+                    user_id=user_id,
+                    source="player",
+                    context={
+                        "contest_id": contest_id,
+                        "object_id": object_id,
+                        "leaderboard_version": version_before,
+                    },
                 )
             except DailyContestJudgmentValidationError as exc:
                 db.rollback()

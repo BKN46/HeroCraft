@@ -23,6 +23,7 @@ from ..models import (
 )
 from .bitmap import unset_object
 from .language import contains_china_sensitive_political_content, contains_disallowed_adult_content
+from .llm_usage import parse_llm_usage, record_llm_usage, zero_usage
 from .player_objects import cleanup_loadouts_for_removed_object
 from .plaza import detach_plaza_display_uses
 
@@ -183,6 +184,15 @@ def review_objects_with_llm(objects: list[GameObject]) -> list[ObjectReviewDecis
     if not objects:
         return []
     if settings.llm_mock:
+        record_llm_usage(
+            feature="object_review",
+            model=settings.llm_model,
+            status="success",
+            source="tool",
+            is_mock=True,
+            usage=zero_usage(),
+            context={"object_ids": [int(obj.id) for obj in objects], "batch_size": len(objects)},
+        )
         return [
             ObjectReviewDecision(
                 object_id=obj.id,
@@ -200,6 +210,8 @@ def review_objects_with_llm(objects: list[GameObject]) -> list[ObjectReviewDecis
     expected_ids = {obj.id for obj in objects}
     last_error: BaseException | None = None
     for attempt in range(1, 4):
+        usage = None
+        started = time.perf_counter()
         try:
             with httpx.Client(timeout=90) as client:
                 response = client.post(
@@ -215,10 +227,35 @@ def review_objects_with_llm(objects: list[GameObject]) -> list[ObjectReviewDecis
                     },
                 )
                 response.raise_for_status()
-            content = response.json()["choices"][0]["message"]["content"]
-            return parse_llm_review(content, expected_ids)
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
+            decisions = parse_llm_review(content, expected_ids)
+            record_llm_usage(
+                feature="object_review",
+                model=settings.llm_model,
+                status="success",
+                source="tool",
+                attempt=attempt,
+                usage=usage,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                context={"object_ids": sorted(int(item) for item in expected_ids), "batch_size": len(objects)},
+            )
+            return decisions
         except (httpx.HTTPError, KeyError, json.JSONDecodeError, ValueError) as exc:
             last_error = exc
+            record_llm_usage(
+                feature="object_review",
+                model=settings.llm_model,
+                status="validation_error" if isinstance(exc, (KeyError, json.JSONDecodeError, ValueError)) else "error",
+                source="tool",
+                attempt=attempt,
+                usage=usage,
+                latency_ms=int((time.perf_counter() - started) * 1000),
+                error_type=type(exc).__name__,
+                error_message=str(exc),
+                context={"object_ids": sorted(int(item) for item in expected_ids), "batch_size": len(objects)},
+            )
             time.sleep(1.5 * attempt)
     raise RuntimeError(f"LLM object review failed after retries: {last_error}")
 

@@ -14,12 +14,14 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..db import session_scope
 from ..models import AdminAudit, Battle, BattleBalanceAdjustment, GameObject
+from .backgrounds import BACKGROUND_LEVELS, infer_creature_background, infer_equipment_background
 from .llm import LLMBalanceReviewResult, TimedResult, generate_balance_review
 from .metrics import increment
 from .runtime_logging import log_event, log_exception_event
 
 AUTO_BALANCE_SOFT_ADJUST_ACTION = "auto_balance_soft_adjust"
 AUTO_BALANCE_OBJECT_ADJUST_ACTION = "auto_balance_object_adjust"
+AUTO_BALANCE_BACKGROUND_CORRECTION_ACTION = "auto_balance_background_correction"
 AUTO_BALANCE_REVIEW_FAILED_ACTION = "auto_balance_review_failed"
 ACTIVE_BALANCE_STATUS = "active"
 RANKED_BATTLE_TYPE = "ranked"
@@ -64,6 +66,14 @@ class BalanceTargetStats:
             "background_pools": sorted(self.background_pools),
             "detail": self.detail,
         }
+
+
+@dataclass(frozen=True)
+class BalanceTargetRecord:
+    target_key: str
+    target_type: str
+    name: str
+    detail: dict[str, Any]
 
 
 def _utcnow() -> datetime:
@@ -161,15 +171,12 @@ def _record_stat(
     stat.record(won=won, opponent_id=opponent_id, mode=mode, background_pool=background_pool)
 
 
-def _record_side_snapshot(
-    stats: dict[str, BalanceTargetStats],
-    *,
-    snapshot: dict[str, Any],
-    won: bool,
-    opponent_id: int,
-    mode: str,
-    background_pool: str | None,
-) -> None:
+def _target_records_from_snapshot(snapshot: dict[str, Any]) -> dict[str, list[BalanceTargetRecord]]:
+    records: dict[str, list[BalanceTargetRecord]] = {}
+
+    def add(record: BalanceTargetRecord) -> None:
+        records.setdefault(record.target_key, []).append(record)
+
     for member in snapshot.get("members", []):
         if not isinstance(member, dict):
             continue
@@ -178,16 +185,13 @@ def _record_side_snapshot(
         if character_id is None:
             continue
         character_name = str(character.get("name") or f"生物{character_id}")
-        _record_stat(
-            stats,
-            target_key=creature_target_key(character_id),
-            target_type="creature",
-            name=character_name,
-            detail={"object": _compact_object(character)},
-            won=won,
-            opponent_id=opponent_id,
-            mode=mode,
-            background_pool=background_pool,
+        add(
+            BalanceTargetRecord(
+                target_key=creature_target_key(character_id),
+                target_type="creature",
+                name=character_name,
+                detail={"object": _compact_object(character)},
+            )
         )
 
         equipment_snapshots = [
@@ -202,29 +206,51 @@ def _record_side_snapshot(
             if equipment_id is None:
                 continue
             equipment_name = str(equipment.get("name") or f"装备{equipment_id}")
-            _record_stat(
-                stats,
-                target_key=equipment_target_key(equipment_id),
-                target_type="equipment",
-                name=equipment_name,
-                detail={"object": _compact_object(equipment), "paired_character": _compact_object(character)},
-                won=won,
-                opponent_id=opponent_id,
-                mode=mode,
-                background_pool=background_pool,
+            add(
+                BalanceTargetRecord(
+                    target_key=equipment_target_key(equipment_id),
+                    target_type="equipment",
+                    name=equipment_name,
+                    detail={"object": _compact_object(equipment), "paired_character": _compact_object(character)},
+                )
             )
         if clean_equipment_ids:
             equipment_names = [str(item.get("name") or "") for item in equipment_snapshots]
             config_name = f"{character_name}+{'+'.join(name for name in equipment_names if name)}"
+            add(
+                BalanceTargetRecord(
+                    target_key=config_target_key(character_id, clean_equipment_ids),
+                    target_type="config",
+                    name=config_name,
+                    detail={
+                        "character": _compact_object(character),
+                        "equipment": [_compact_object(item) for item in equipment_snapshots],
+                    },
+                )
+            )
+    return records
+
+
+def _record_target_records(
+    stats: dict[str, BalanceTargetStats],
+    *,
+    records: dict[str, list[BalanceTargetRecord]],
+    excluded_target_keys: set[str],
+    won: bool,
+    opponent_id: int,
+    mode: str,
+    background_pool: str | None,
+) -> None:
+    for target_key, target_records in records.items():
+        if target_key in excluded_target_keys:
+            continue
+        for record in target_records:
             _record_stat(
                 stats,
-                target_key=config_target_key(character_id, clean_equipment_ids),
-                target_type="config",
-                name=config_name,
-                detail={
-                    "character": _compact_object(character),
-                    "equipment": [_compact_object(item) for item in equipment_snapshots],
-                },
+                target_key=record.target_key,
+                target_type=record.target_type,
+                name=record.name,
+                detail=record.detail,
                 won=won,
                 opponent_id=opponent_id,
                 mode=mode,
@@ -253,17 +279,22 @@ def collect_balance_stats(battles: Iterable[Battle]) -> dict[str, BalanceTargetS
             continue
         attacker_snapshot = _loads_snapshot(battle.attacker_snapshot)
         defender_snapshot = _loads_snapshot(battle.defender_snapshot)
-        _record_side_snapshot(
+        attacker_records = _target_records_from_snapshot(attacker_snapshot)
+        defender_records = _target_records_from_snapshot(defender_snapshot)
+        mirrored_target_keys = set(attacker_records) & set(defender_records)
+        _record_target_records(
             stats,
-            snapshot=attacker_snapshot,
+            records=attacker_records,
+            excluded_target_keys=mirrored_target_keys,
             won=attacker_won,
             opponent_id=battle.defender_id,
             mode=battle.mode,
             background_pool=battle.background_pool,
         )
-        _record_side_snapshot(
+        _record_target_records(
             stats,
-            snapshot=defender_snapshot,
+            records=defender_records,
+            excluded_target_keys=mirrored_target_keys,
             won=not attacker_won,
             opponent_id=battle.attacker_id,
             mode=battle.mode,
@@ -289,6 +320,128 @@ def stats_to_candidates(
     ]
     candidates.sort(key=lambda item: (float(item["win_rate"]), int(item["appearances"])), reverse=True)
     return candidates[:max_candidates]
+
+
+def _config_target_object_refs(target_key: str) -> list[tuple[str, int]]:
+    try:
+        payload = target_key.split(":", 1)[1]
+        creature_part, equipment_part = payload.split("|", 1)
+        refs: list[tuple[str, int]] = [("creature", int(creature_part))]
+        for item in equipment_part.split(","):
+            if item.strip():
+                refs.append(("equipment", int(item)))
+        return refs
+    except (IndexError, TypeError, ValueError):
+        return []
+
+
+def _candidate_object_refs(candidate: dict[str, Any]) -> list[tuple[str, int]]:
+    target_key = str(candidate.get("target_key") or "")
+    target_type = str(candidate.get("target_type") or target_type_from_key(target_key))
+    if target_type in {"creature", "equipment"}:
+        object_id = _target_object_id(target_key)
+        return [(target_type, object_id)] if object_id is not None else []
+    if target_type == "config":
+        return _config_target_object_refs(target_key)
+    return []
+
+
+def _equipment_background_correction_allowed(old_background: str | None, new_background: str) -> bool:
+    if new_background not in BACKGROUND_LEVELS or new_background == old_background:
+        return False
+    if old_background not in BACKGROUND_LEVELS:
+        return True
+    if old_background == "历史" and new_background == "现实":
+        return True
+    if new_background in {"幻想", "神话"}:
+        return BACKGROUND_LEVELS[new_background] > BACKGROUND_LEVELS.get(old_background, -1)
+    return False
+
+
+def _background_correction_for_object(obj: GameObject) -> tuple[str, str] | None:
+    old_background = obj.background
+    if obj.type == "creature":
+        inferred = infer_creature_background(obj)
+        if inferred is None or inferred == old_background:
+            return None
+        if BACKGROUND_LEVELS[inferred] <= BACKGROUND_LEVELS.get(str(old_background), -1):
+            return None
+        return inferred, "自动平衡候选触发审查，发现生物背景明显低估，提升到更符合画风的背景池。"
+    if obj.type == "equipment":
+        inferred = infer_equipment_background(obj)
+        if not _equipment_background_correction_allowed(old_background, inferred):
+            return None
+        if old_background == "历史" and inferred == "现实":
+            reason = "自动平衡候选触发审查，近现代或现役现实装备不应归入历史装备，改为现实。"
+        else:
+            reason = "自动平衡候选触发审查，装备画风明显高于原背景，改为更符合裁决降权的背景。"
+        return inferred, reason
+    return None
+
+
+def _apply_candidate_background_corrections(
+    db: Session,
+    candidates: list[dict[str, Any]],
+    *,
+    window_start: datetime,
+    window_end: datetime,
+    now: datetime,
+) -> None:
+    if not candidates:
+        return
+    corrected_by_object_id: dict[int, dict[str, Any]] = {}
+    for candidate in candidates:
+        candidate_corrections: list[dict[str, Any]] = []
+        seen_refs: set[tuple[str, int]] = set()
+        for expected_type, object_id in _candidate_object_refs(candidate):
+            ref = (expected_type, object_id)
+            if ref in seen_refs:
+                continue
+            seen_refs.add(ref)
+            if object_id in corrected_by_object_id:
+                candidate_corrections.append(corrected_by_object_id[object_id])
+                continue
+            obj = db.get(GameObject, object_id)
+            if obj is None or obj.type != expected_type:
+                continue
+            correction = _background_correction_for_object(obj)
+            if correction is None:
+                continue
+            new_background, reason = correction
+            old_background = obj.background
+            obj.background = new_background
+            detail = {
+                "object_id": obj.id,
+                "name": obj.name,
+                "type": obj.type,
+                "old_background": old_background,
+                "new_background": new_background,
+                "trigger_target_key": candidate.get("target_key"),
+                "trigger_target_type": candidate.get("target_type"),
+                "reason": reason,
+                "source_window_start": window_start.isoformat(),
+                "source_window_end": window_end.isoformat(),
+                "corrected_at": now.isoformat(),
+            }
+            _audit(
+                db,
+                action=AUTO_BALANCE_BACKGROUND_CORRECTION_ACTION,
+                target=f"object:{obj.id}",
+                detail=detail,
+            )
+            log_event(
+                logging.INFO,
+                "auto_balance.background_corrected",
+                object_id=obj.id,
+                name=obj.name,
+                old_background=old_background,
+                new_background=new_background,
+                trigger_target_key=candidate.get("target_key"),
+            )
+            corrected_by_object_id[int(obj.id)] = detail
+            candidate_corrections.append(detail)
+        if candidate_corrections:
+            candidate["background_corrections"] = candidate_corrections
 
 
 def _attach_existing_adjustment_context(db: Session, candidates: list[dict[str, Any]], now: datetime) -> None:
@@ -335,6 +488,13 @@ def build_balance_candidates(db: Session, now: datetime | None = None) -> tuple[
         min_distinct_opponents=settings.auto_balance_min_distinct_opponents,
         win_rate_threshold=threshold,
         max_candidates=settings.auto_balance_max_candidates,
+    )
+    _apply_candidate_background_corrections(
+        db,
+        candidates,
+        window_start=window_start,
+        window_end=window_end,
+        now=window_end,
     )
     _attach_existing_adjustment_context(db, candidates, window_end)
     return candidates, window_start, window_end, len(battles)
@@ -562,7 +722,13 @@ def _run_async_review(candidates: list[dict[str, Any]]) -> TimedResult:
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(generate_balance_review(candidates))
+        return asyncio.run(
+            generate_balance_review(
+                candidates,
+                source="task",
+                context={"trigger": "auto_balance", "candidate_count": len(candidates)},
+            )
+        )
     raise RuntimeError("auto balance review cannot be run synchronously inside an active event loop")
 
 

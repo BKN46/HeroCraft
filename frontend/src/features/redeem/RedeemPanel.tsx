@@ -206,6 +206,7 @@ export function RedeemPanel({
         </div>
         <div className="wallet-stats">
           <span><strong>{currentUser.diamonds}</strong> 钻石</span>
+          <span><strong>{currentUser.wish_points}</strong> 许愿值</span>
           <span><strong>{currentUser.stamina}/{currentUser.stamina_max}</strong> 体力</span>
           <span><strong>{currentUser.stamina_reserve}/{currentUser.stamina_reserve_max}</strong> 休息储备</span>
           <span><strong>{currentUser.battle_chances}</strong> 挑战次数</span>

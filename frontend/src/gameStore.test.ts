@@ -90,8 +90,10 @@ function makeUser(): User {
     stamina_reserve_max: 60,
     stamina_reserve_next_recovery_at: null,
     diamonds: 1000,
+    wish_points: 0,
     object_storage_count: 10,
     object_storage_limit: 2000,
+    craft_category_inheritance_enabled: true,
     created_at: "2026-07-01T00:00:00Z"
   };
 }

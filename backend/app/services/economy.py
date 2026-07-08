@@ -93,10 +93,12 @@ def spend_stamina_for_successful_craft(user: User) -> None:
     settle_stamina(user)
     if user.stamina <= 0 and user.stamina_reserve <= 0:
         raise HTTPException(status_code=400, detail="体力不足")
-    if user.stamina > 0:
-        user.stamina -= 1
-    else:
+    if user.stamina_reserve > 0:
         user.stamina_reserve -= 1
+        if user.stamina >= STAMINA_MAX:
+            user.stamina_updated_at = utc_now()
+        return
+    user.stamina -= 1
     if user.stamina == STAMINA_MAX - 1:
         user.stamina_updated_at = utc_now()
 

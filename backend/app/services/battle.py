@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
@@ -23,21 +24,33 @@ from .equipment_enrichment import (
     load_equipment_for_enrichment,
     loadout_equipment_for_enrichment,
 )
+from .backgrounds import (
+    BACKGROUND_BY_LEVEL,
+    BACKGROUND_LEVELS,
+    BATTLE_BACKGROUND_CORRECTION_ACTION,
+    EQUIPMENT_PREREQUISITE_KEYWORDS,
+    LARGE_SYSTEM_EQUIPMENT_KEYWORDS,
+    RANKED_BACKGROUNDS,
+    ULTIMATE_EQUIPMENT_KEYWORDS,
+    infer_creature_background,
+    infer_equipment_background,
+    object_text,
+)
 from .llm import LLMBattleResult, LLMEquipmentEnrichmentResult, generate_equipment_enrichment, judge_battle
+from .llm_usage import current_request_id, total_tokens_for_request
 from .metrics import increment
-from .mythic_scale import find_mythic_scale_text
 from .object_bans import ensure_object_not_banned
 from .player_objects import grant_discovery
 from .runtime_logging import log_event, log_exception_event
 
-BACKGROUND_LEVELS = {"现实": 0, "历史": 1, "幻想": 2, "神话": 3}
-BACKGROUND_BY_LEVEL = {level: background for background, level in BACKGROUND_LEVELS.items()}
-RANKED_BACKGROUNDS = ("现实", "历史", "幻想")
-BATTLE_BACKGROUND_CORRECTION_ACTION = "battle_background_correction"
 TROPHY_NOT_APPLICABLE = "not_applicable"
 TROPHY_GRANTED = "granted"
 TROPHY_NO_CANDIDATE = "no_candidate"
 NO_RANKED_OPPONENT_DETAIL = "暂时没有可对战的对象了，请稍后再看"
+FRIEND_DIAMOND_CHALLENGE_MIN_BALANCE = 100
+DIAMOND_CHALLENGE_TOKENS_PER_DIAMOND = 100
+DIAMOND_BATTLE_TOKEN_FEATURES = ("battle", "equipment_enrichment")
+FRIEND_DIAMOND_CHALLENGE_BILLED_ACTION = "friend_diamond_challenge_billed"
 ELO_FIELDS: dict[tuple[str, str], str] = {
     ("solo", "现实"): "solo_reality_elo",
     ("solo", "历史"): "solo_history_elo",
@@ -46,232 +59,6 @@ ELO_FIELDS: dict[tuple[str, str], str] = {
     ("team", "历史"): "team_history_elo",
     ("team", "幻想"): "team_fantasy_elo",
 }
-MYTHIC_EQUIPMENT_KEYWORDS = (
-    "盘古",
-    "女娲",
-    "哪吒",
-    "孙悟空",
-    "元始",
-    "天尊",
-    "玉皇",
-    "如来",
-    "阎罗",
-    "妈祖",
-    "祝融",
-    "共工",
-    "玄冥",
-    "金乌",
-    "定海神针",
-    "金箍棒",
-    "风火轮",
-    "神器",
-    "神力",
-    "神威",
-    "神兵",
-    "神针",
-    "神斧",
-    "神轮",
-    "神焰",
-    "龙宫",
-    "天庭",
-    "开天辟地",
-    "创世",
-    "灭世",
-    "镇海",
-    "龙王",
-)
-FANTASY_EQUIPMENT_KEYWORDS = (
-    "反物质",
-    "真空衰变",
-    "黑洞",
-    "奇点",
-    "恒星",
-    "歼星",
-    "黑暗森林",
-    "核脉冲",
-    "超空间",
-    "曲速",
-    "星际",
-    "高达",
-    "飞船",
-    "虚空",
-    "混沌",
-    "因果",
-    "终焉",
-    "寂灭",
-    "多元宇宙",
-    "概念湮灭",
-    "魔法",
-    "法杖",
-    "灵镜",
-    "鬼魂",
-    "灵体",
-    "幻境",
-    "咒",
-    "符",
-    "妖",
-    "魔",
-    "亡灵",
-    "灵",
-    "圣",
-)
-ULTIMATE_EQUIPMENT_KEYWORDS = (
-    "反物质",
-    "真空衰变",
-    "黑洞",
-    "奇点",
-    "恒星",
-    "歼星",
-    "黑暗森林",
-    "超空间",
-    "多元宇宙",
-    "虚空",
-    "混沌",
-    "因果",
-    "终焉",
-    "寂灭",
-    "概念湮灭",
-    "盘古",
-    "开天辟地",
-    "神斧",
-    "神针",
-    "金箍棒",
-    "定海神针",
-    "创世",
-    "灭世",
-    "神力",
-    "神威",
-    "神器",
-)
-HISTORICAL_EQUIPMENT_KEYWORDS = (
-    "古代",
-    "青铜",
-    "汉代",
-    "唐代",
-    "宋代",
-    "明代",
-    "清代",
-    "维京",
-    "罗马",
-    "武士",
-    "骑士",
-    "文物",
-    "出土",
-)
-LARGE_SYSTEM_EQUIPMENT_KEYWORDS = (
-    "航空母舰",
-    "航母",
-    "战列舰",
-    "潜艇",
-    "空间站",
-    "飞船",
-    "战舰",
-    "轰炸机",
-    "高达",
-    "列车",
-    "鱼雷",
-    "导弹",
-    "火炮",
-    "炮台",
-    "反应堆",
-    "引擎",
-    "电站",
-    "核电站",
-    "发电站",
-)
-EQUIPMENT_PREREQUISITE_KEYWORDS = (
-    "多人",
-    "舰员",
-    "船员",
-    "机组",
-    "操作员",
-    "驾驶员",
-    "燃料",
-    "弹药",
-    "后勤",
-    "基础设施",
-    "权限",
-    "启动码",
-    "认证",
-    "补给",
-    "供电",
-    "维护",
-)
-MYTHIC_CREATURE_KEYWORDS = (
-    "盘古",
-    "女娲",
-    "哪吒",
-    "孙悟空",
-    "齐天大圣",
-    "元始天尊",
-    "太上老君",
-    "玉皇",
-    "如来",
-    "阎罗",
-    "妈祖",
-    "祝融",
-    "共工",
-    "玄冥",
-    "金乌",
-    "龙王",
-    "神话",
-    "神明",
-    "神灵",
-    "神祇",
-    "天尊",
-    "创世",
-    "开天辟地",
-    "上古水神",
-    "太阳神",
-    "火神",
-    "水神",
-)
-FANTASY_CREATURE_KEYWORDS = (
-    "奥特曼",
-    "超人",
-    "蜘蛛侠",
-    "蝙蝠侠",
-    "赛亚人",
-    "高达",
-    "机甲",
-    "三体人",
-    "虚空",
-    "混沌",
-    "终焉",
-    "深渊",
-    "恶魔",
-    "魔王",
-    "魔神",
-    "妖",
-    "鬼",
-    "幽灵",
-    "亡灵",
-    "精灵",
-    "龙",
-    "凤凰",
-    "怪兽",
-    "幻想",
-    "梦魇",
-    "火种",
-    "赛博",
-)
-HISTORICAL_CREATURE_KEYWORDS = (
-    "历史",
-    "古代",
-    "皇帝",
-    "国王",
-    "法老",
-    "将军",
-    "骑士",
-    "武士",
-    "维京",
-    "罗马",
-    "秦始皇",
-    "凯撒",
-    "拿破仑",
-    "成吉思汗",
-    "山本五十六",
-)
 battle_locks: dict[int, asyncio.Lock] = {}
 battle_locks_guard = asyncio.Lock()
 
@@ -354,6 +141,28 @@ def elo_ratings_payload(user: User) -> dict[str, dict[str, int]]:
     }
 
 
+def _timed_result_total_tokens(timed: Any) -> int:
+    usage = getattr(timed, "usage", None)
+    return max(0, int(getattr(usage, "total_tokens", 0) or 0))
+
+
+def _diamond_challenge_cost(total_tokens: int) -> int:
+    if total_tokens <= 0:
+        return 0
+    return math.ceil(total_tokens / DIAMOND_CHALLENGE_TOKENS_PER_DIAMOND)
+
+
+def _battle_request_total_tokens(db: Session, attacker_id: int, fallback_tokens: int) -> int:
+    request_id = current_request_id()
+    recorded_total = total_tokens_for_request(
+        db,
+        request_id=request_id,
+        user_id=attacker_id,
+        features=DIAMOND_BATTLE_TOKEN_FEATURES,
+    )
+    return recorded_total or max(0, fallback_tokens)
+
+
 def loadout_to_snapshot(db: Session, loadout: Loadout, battle_pool: str | None = None) -> dict[str, Any]:
     data = json.loads(loadout.data_json)
     if battle_pool is None:
@@ -380,42 +189,6 @@ def loadout_to_snapshot(db: Session, loadout: Loadout, battle_pool: str | None =
             member_snapshot
         )
     return {"mode": loadout.mode, "battle_pool": battle_pool, "members": members}
-
-
-def _object_text(obj: GameObject) -> str:
-    return " ".join(
-        str(value or "")
-        for value in (
-            obj.name,
-            obj.description,
-            obj.character_summary,
-            obj.specialty,
-            obj.weakness,
-        )
-    )
-
-
-def infer_creature_background(obj: GameObject) -> str | None:
-    if obj.type != "creature":
-        return None
-    text = _object_text(obj)
-    if find_mythic_scale_text(
-        {
-            "name": obj.name,
-            "description": obj.description,
-            "character_summary": obj.character_summary,
-            "specialty": obj.specialty,
-            "weakness": obj.weakness,
-        }
-    ):
-        return "神话"
-    if any(keyword in text for keyword in MYTHIC_CREATURE_KEYWORDS):
-        return "神话"
-    if any(keyword in text for keyword in FANTASY_CREATURE_KEYWORDS):
-        return "幻想"
-    if any(keyword in text for keyword in HISTORICAL_CREATURE_KEYWORDS):
-        return "历史"
-    return None
 
 
 def correct_creature_background_for_battle(db: Session, obj: GameObject) -> str | None:
@@ -476,19 +249,6 @@ def prepare_battle_objects(db: Session, loadout: Loadout) -> bool:
     return changed
 
 
-def infer_equipment_background(equipment: GameObject) -> str:
-    if equipment.background in BACKGROUND_LEVELS:
-        return equipment.background
-    text = _object_text(equipment)
-    if any(keyword in text for keyword in MYTHIC_EQUIPMENT_KEYWORDS):
-        return "神话"
-    if any(keyword in text for keyword in FANTASY_EQUIPMENT_KEYWORDS):
-        return "幻想"
-    if any(keyword in text for keyword in HISTORICAL_EQUIPMENT_KEYWORDS):
-        return "历史"
-    return "现实"
-
-
 def equipment_effectiveness_hint(
     inferred_background: str,
     battle_pool: str,
@@ -516,7 +276,7 @@ def equipment_effect_context(equipment: GameObject, character: GameObject | None
     limited_by_background = equipment_level > character_level
     equipment_name = equipment.name
     character_name = character.name if character else "未知生物"
-    text = _object_text(equipment)
+    text = object_text(equipment)
     if limited_by_background:
         effect_note = (
             f"{equipment_name}被判定为{inferred_background}装备，明显高于{character_name}的{character_background}背景；"
@@ -776,12 +536,13 @@ def _load_battle_participants(
     defender_id: int | None,
     *,
     review_objects: bool = True,
+    require_battle_chance: bool = True,
 ) -> tuple[User, User, Loadout, Loadout, str]:
     attacker = db.get(User, attacker_id)
     if attacker is None:
         raise HTTPException(status_code=401, detail="登录状态已失效")
     reset_daily_counters(attacker)
-    if attacker.battle_chances <= 0:
+    if require_battle_chance and attacker.battle_chances <= 0:
         raise HTTPException(status_code=400, detail="今日对战次数已用完")
     attacker_loadout = db.scalar(select(Loadout).where(Loadout.user_id == attacker.id, Loadout.mode == mode))
     if not attacker_loadout:
@@ -823,6 +584,8 @@ def _prepare_battle_judgment(
     mode: BattleMode,
     battle_type: str,
     defender_id: int | None,
+    *,
+    require_battle_chance: bool = True,
 ) -> tuple[User, User, str, dict[str, Any], dict[str, Any]]:
     attacker, defender, attacker_loadout, defender_loadout, attacker_pool = _load_battle_participants(
         db,
@@ -830,6 +593,7 @@ def _prepare_battle_judgment(
         mode,
         battle_type,
         defender_id,
+        require_battle_chance=require_battle_chance,
     )
     attacker_snapshot = loadout_to_snapshot(db, attacker_loadout, attacker_pool)
     defender_snapshot = loadout_to_snapshot(db, defender_loadout, attacker_pool)
@@ -840,14 +604,30 @@ async def _enrich_battle_equipment_preflight(
     db: Session,
     attacker_loadout: Loadout,
     defender_loadout: Loadout,
-) -> None:
+    *,
+    user_id: int,
+    mode: BattleMode,
+    battle_type: str,
+    payment_method: str,
+) -> int:
     equipment = loadout_equipment_for_enrichment(db, [attacker_loadout, defender_loadout])
     if not equipment:
-        return
+        return 0
     equipment_ids = [int(item.id) for item in equipment]
     release_connection(db, commit=True)
     try:
-        timed = await generate_equipment_enrichment(equipment)
+        timed = await generate_equipment_enrichment(
+            equipment,
+            user_id=user_id,
+            source="player",
+            context={
+                "trigger": "battle_preflight",
+                "mode": mode,
+                "battle_type": battle_type,
+                "payment_method": payment_method,
+                "equipment_ids": equipment_ids,
+            },
+        )
     except RuntimeError as exc:
         increment("battle.failures")
         log_exception_event(
@@ -874,6 +654,7 @@ async def _enrich_battle_equipment_preflight(
             equipment_ids=equipment_ids,
         )
         raise HTTPException(status_code=502, detail="装备词条补齐暂时失败，请稍后重试") from exc
+    return _timed_result_total_tokens(timed)
 
 
 def _record_battle_result(
@@ -886,12 +667,24 @@ def _record_battle_result(
     attacker_snapshot: dict[str, Any],
     defender_snapshot: dict[str, Any],
     timed,
+    *,
+    payment_method: str = "chance",
+    llm_total_tokens: int = 0,
+    diamond_cost: int = 0,
+    request_id: str | None = None,
 ) -> Battle:
     result = timed.data
     assert isinstance(result, LLMBattleResult)
     environment = result.environment
     weather = result.weather
-    attacker.battle_chances -= 1
+    diamond_balance_before: int | None = None
+    diamond_balance_after: int | None = None
+    if payment_method == "diamonds":
+        diamond_balance_before = attacker.diamonds
+        attacker.diamonds -= diamond_cost
+        diamond_balance_after = attacker.diamonds
+    else:
+        attacker.battle_chances -= 1
     winner = attacker if result.winner == "attacker" else defender if result.winner == "defender" else None
     ranked_elo_enabled = battle_type == "ranked" and get_ranked_elo(attacker, mode, attacker_pool) is not None
     attacker_elo_before = get_ranked_elo(attacker, mode, attacker_pool) if ranked_elo_enabled else None
@@ -933,12 +726,38 @@ def _record_battle_result(
         defender_elo_after=defender_elo_after,
         llm_raw_response=timed.raw,
         llm_latency_ms=timed.latency_ms,
+        payment_method=payment_method,
+        diamond_cost=diamond_cost,
+        llm_total_tokens=llm_total_tokens,
         trophy_status=trophy_status,
         trophy_object_id=trophy_object.id if trophy_object else None,
         trophy_snapshot=trophy_snapshot,
     )
     db.add(battle)
     db.flush()
+    if payment_method == "diamonds":
+        db.add(
+            AdminAudit(
+                admin_user_id=None,
+                action=FRIEND_DIAMOND_CHALLENGE_BILLED_ACTION,
+                target=f"battle:{battle.id}",
+                detail_json=json.dumps(
+                    {
+                        "battle_id": battle.id,
+                        "attacker_id": attacker.id,
+                        "defender_id": defender.id,
+                        "request_id": request_id,
+                        "llm_total_tokens": llm_total_tokens,
+                        "diamond_cost": diamond_cost,
+                        "diamonds_before": diamond_balance_before,
+                        "diamonds_after": diamond_balance_after,
+                        "mode": mode,
+                        "battle_type": battle_type,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
     if trophy_status == TROPHY_GRANTED and trophy_object is not None:
         log_event(
             logging.INFO,
@@ -983,6 +802,9 @@ def _record_battle_result(
         defender_id=defender.id,
         mode=mode,
         battle_type=battle_type,
+        payment_method=payment_method,
+        llm_total_tokens=llm_total_tokens,
+        diamond_cost=diamond_cost,
         winner_user_id=winner.id if winner is not None else None,
         winner_side=result.winner,
         latency_ms=timed.latency_ms,
@@ -996,9 +818,15 @@ async def run_battle_transaction(
     mode: BattleMode,
     battle_type: str,
     defender: User | None = None,
+    payment_method: str = "chance",
 ) -> Battle:
     attacker_id = attacker.id
     fixed_defender_id = defender.id if defender is not None else None
+    if payment_method not in {"chance", "diamonds"}:
+        raise HTTPException(status_code=400, detail="支付方式错误")
+    use_diamonds = payment_method == "diamonds"
+    if use_diamonds and (battle_type != "friend" or fixed_defender_id is None):
+        raise HTTPException(status_code=400, detail="钻石挑战仅支持好友切磋")
     rematch_retries = 0
     try:
         while True:
@@ -1010,6 +838,7 @@ async def run_battle_transaction(
                     mode,
                     battle_type,
                     None,
+                    require_battle_chance=not use_diamonds,
                 )
                 selected_defender_id = selected_defender.id
             release_connection(db, commit=True)
@@ -1021,7 +850,14 @@ async def run_battle_transaction(
                     prepared_attacker_loadout,
                     prepared_defender_loadout,
                     prepared_pool,
-                ) = _load_battle_participants(db, attacker_id, mode, battle_type, selected_defender_id)
+                ) = _load_battle_participants(
+                    db,
+                    attacker_id,
+                    mode,
+                    battle_type,
+                    selected_defender_id,
+                    require_battle_chance=not use_diamonds,
+                )
                 if (
                     fixed_defender_id is None
                     and battle_type == "ranked"
@@ -1032,7 +868,17 @@ async def run_battle_transaction(
                     if rematch_retries >= 10:
                         raise HTTPException(status_code=404, detail=NO_RANKED_OPPONENT_DETAIL)
                     continue
-                await _enrich_battle_equipment_preflight(db, prepared_attacker_loadout, prepared_defender_loadout)
+                if use_diamonds and prepared_attacker.diamonds < FRIEND_DIAMOND_CHALLENGE_MIN_BALANCE:
+                    raise HTTPException(status_code=400, detail="钻石不足，至少需要100钻石才能使用钻石挑战")
+                fallback_llm_tokens = await _enrich_battle_equipment_preflight(
+                    db,
+                    prepared_attacker_loadout,
+                    prepared_defender_loadout,
+                    user_id=attacker_id,
+                    mode=mode,
+                    battle_type=battle_type,
+                    payment_method=payment_method,
+                )
                 release_connection(db, commit=True)
                 (
                     prepared_attacker,
@@ -1040,7 +886,14 @@ async def run_battle_transaction(
                     attacker_pool,
                     attacker_snapshot,
                     defender_snapshot,
-                ) = _prepare_battle_judgment(db, attacker_id, mode, battle_type, selected_defender_id)
+                ) = _prepare_battle_judgment(
+                    db,
+                    attacker_id,
+                    mode,
+                    battle_type,
+                    selected_defender_id,
+                    require_battle_chance=not use_diamonds,
+                )
                 if attacker_pool != prepared_pool:
                     raise HTTPException(status_code=409, detail="阵容背景池已变化，请重试战斗")
                 log_event(
@@ -1050,11 +903,24 @@ async def run_battle_transaction(
                     defender_id=prepared_defender.id,
                     mode=mode,
                     battle_type=battle_type,
+                    payment_method=payment_method,
                     background_pool=attacker_pool,
                 )
                 release_connection(db, commit=True)
                 try:
-                    timed = await judge_battle(attacker_snapshot, defender_snapshot)
+                    timed = await judge_battle(
+                        attacker_snapshot,
+                        defender_snapshot,
+                        user_id=attacker_id,
+                        source="player",
+                        context={
+                            "mode": mode,
+                            "battle_type": battle_type,
+                            "payment_method": payment_method,
+                            "background_pool": attacker_pool,
+                            "defender_id": selected_defender_id,
+                        },
+                    )
                 except RuntimeError as exc:
                     increment("battle.failures")
                     log_exception_event(
@@ -1075,9 +941,13 @@ async def run_battle_transaction(
                     battle_type,
                     selected_defender_id,
                     review_objects=False,
+                    require_battle_chance=not use_diamonds,
                 )
                 if current_pool != attacker_pool:
                     raise HTTPException(status_code=409, detail="阵容背景池已变化，请重试战斗")
+                fallback_llm_tokens += _timed_result_total_tokens(timed)
+                llm_total_tokens = _battle_request_total_tokens(db, attacker_id, fallback_llm_tokens) if use_diamonds else 0
+                diamond_cost = _diamond_challenge_cost(llm_total_tokens) if use_diamonds else 0
                 battle = _record_battle_result(
                     db,
                     attacker,
@@ -1088,6 +958,10 @@ async def run_battle_transaction(
                     attacker_snapshot,
                     defender_snapshot,
                     timed,
+                    payment_method=payment_method,
+                    llm_total_tokens=llm_total_tokens,
+                    diamond_cost=diamond_cost,
+                    request_id=current_request_id(),
                 )
                 db.commit()
                 db.refresh(battle)

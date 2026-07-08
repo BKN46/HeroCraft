@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db
 from ..models import User, utcnow
-from ..schemas import AuthRequest, AuthResponse, ChangePasswordRequest, RegisterRequest, RenameRequest, UserPublic
+from ..schemas import AuthRequest, AuthResponse, ChangePasswordRequest, ProfileUpdateRequest, RegisterRequest, UserPublic
 from ..security import clear_auth_cookie, get_current_user, hash_password, set_auth_cookie, verify_password
 from ..services.bootstrap import grant_initial_objects
 from ..services.battle import elo_ratings_payload, reset_daily_counters
@@ -44,8 +44,10 @@ def user_public(db: Session, user: User) -> UserPublic:
         stamina_reserve_max=STAMINA_RESERVE_MAX,
         stamina_reserve_next_recovery_at=stamina_reserve_next_recovery_at(user),
         diamonds=user.diamonds,
+        wish_points=int(getattr(user, "wish_points", 0) or 0),
         object_storage_count=player_object_count(db, user.id),
         object_storage_limit=object_storage_limit(user),
+        craft_category_inheritance_enabled=bool(getattr(user, "craft_category_inheritance_enabled", True)),
         created_at=user.created_at,
         last_login_at=user.last_login_at,
     )
@@ -76,6 +78,7 @@ def register(
         stamina_reserve=0,
         stamina_updated_at=now,
         diamonds=0,
+        wish_points=0,
         sync_count_date=date.today(),
         last_login_at=now,
         last_login_ip=client_ip_from_request(request),
@@ -128,15 +131,18 @@ def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)) ->
 
 
 @router.patch("/profile", response_model=AuthResponse)
-def rename(
-    payload: RenameRequest,
+def update_profile(
+    payload: ProfileUpdateRequest,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AuthResponse:
-    try:
-        user.nickname = validate_player_nickname(payload.nickname)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if payload.nickname is not None:
+        try:
+            user.nickname = validate_player_nickname(payload.nickname)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if payload.craft_category_inheritance_enabled is not None:
+        user.craft_category_inheritance_enabled = payload.craft_category_inheritance_enabled
     try:
         db.commit()
     except IntegrityError as exc:
