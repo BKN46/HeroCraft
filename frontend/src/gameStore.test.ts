@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { TOAST_AUTO_DISMISS_MS, fetchAllObjects, patchUser, shouldDismissNotification } from "./gameStore";
-import type { GameObject, ObjectListResponse, User } from "./types";
+import { TOAST_AUTO_DISMISS_MS, fetchAllObjects, patchUser, shouldDismissNotification, upsertLoadoutRow } from "./gameStore";
+import type { GameObject, Loadout, ObjectListResponse, User } from "./types";
 
 function makeObject(id: number): GameObject {
   return {
@@ -74,12 +74,6 @@ function makeUser(): User {
     nickname: "玩家",
     is_admin: false,
     is_banned: false,
-    solo_elo: 1000,
-    team_elo: 1000,
-    elo_ratings: {
-      solo: { 现实: 1000, 历史: 1000, 幻想: 1000 },
-      team: { 现实: 1000, 历史: 1000, 幻想: 1000 }
-    },
     battle_chances: 2,
     sync_count_today: 0,
     sync_remaining_today: 3,
@@ -120,6 +114,31 @@ describe("patchUser", () => {
 
   it("does nothing when no user is logged in", () => {
     expect(patchUser(null, { diamonds: 900 })).toBeNull();
+  });
+});
+
+function makeLoadout(scene_id: string, character_id: number): Loadout {
+  return {
+    mode: "solo",
+    scene_id,
+    members: [{ character_id, equipment_ids: [] }],
+    review_status: scene_id === "casual" ? "not_required" : "approved",
+    review_reason: null,
+    updated_at: "2026-07-08T00:00:00Z"
+  };
+}
+
+describe("upsertLoadoutRow", () => {
+  it("keys loadouts by scene and mode", () => {
+    const casual = makeLoadout("casual", 1);
+    const strict = makeLoadout("pacific_1943", 2);
+    const updatedStrict = makeLoadout("pacific_1943", 3);
+
+    const rows = upsertLoadoutRow(upsertLoadoutRow([casual], strict), updatedStrict);
+
+    expect(rows).toHaveLength(2);
+    expect(rows.find((item) => item.scene_id === "casual")?.members[0]?.character_id).toBe(1);
+    expect(rows.find((item) => item.scene_id === "pacific_1943")?.members[0]?.character_id).toBe(3);
   });
 });
 

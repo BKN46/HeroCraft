@@ -1,8 +1,8 @@
 import { Gem, Search, Trash2, Users, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api";
-import { EmptyState, LoadingState, eloPairText, errorText } from "../../shared/common";
-import type { BattleMode, BattlePaymentMethod, Friend, User } from "../../types";
+import { EmptyState, LoadingState, errorText } from "../../shared/common";
+import type { BattleMode, BattlePaymentMethod, BattleScene, Friend, User } from "../../types";
 import { battleResultLabel } from "../battle/BattlePanel";
 
 export function SocialPanel({
@@ -17,6 +17,8 @@ export function SocialPanel({
   const [q, setQ] = useState("");
   const [results, setResults] = useState<Array<{ id: number; nickname: string }>>([]);
   const [friends, setFriends] = useState<Friend[]>([]);
+  const [scenes, setScenes] = useState<BattleScene[]>([]);
+  const [sceneId, setSceneId] = useState("casual");
   const [requests, setRequests] = useState<Array<{ id: number; from_user_id: number; from_nickname: string }>>([]);
   const [loading, setLoading] = useState(true);
   const [searching, setSearching] = useState(false);
@@ -27,9 +29,13 @@ export function SocialPanel({
     setLoading(true);
     setError("");
     try {
-      const [friendRows, incoming] = await Promise.all([api.friends(), api.incomingRequests()]);
+      const [friendRows, incoming, sceneRows] = await Promise.all([api.friends(), api.incomingRequests(), api.battleScenes()]);
       setFriends(friendRows);
       setRequests(incoming);
+      setScenes(sceneRows);
+      if (!sceneRows.some((item) => item.id === sceneId)) {
+        setSceneId(sceneRows[0]?.id ?? "casual");
+      }
     } finally {
       setLoading(false);
     }
@@ -57,7 +63,7 @@ export function SocialPanel({
     const actionKey = `challenge-${friend.id}-${mode}-${paymentMethod}`;
     setAction(actionKey);
     try {
-      const battle = await api.friendBattle(friend.id, mode, paymentMethod);
+      const battle = await api.friendBattle(friend.id, mode, sceneId, paymentMethod);
       await onUserChanged().catch(() => undefined);
       if (paymentMethod === "diamonds") {
         onToast(
@@ -94,6 +100,22 @@ export function SocialPanel({
       </div>
       {error && <p className="form-error">{error}</p>}
       {loading && <LoadingState label="读取好友" />}
+      <div className="scene-picker compact-scenes">
+        {scenes.map((scene) => (
+          <button
+            className={scene.id === sceneId ? "scene-option active" : "scene-option"}
+            key={scene.id}
+            onClick={() => setSceneId(scene.id)}
+            type="button"
+          >
+            <span className="scene-option-icon">{scene.icon}</span>
+            <span>
+              <strong>{scene.title}</strong>
+              <small>{scene.description}</small>
+            </span>
+          </button>
+        ))}
+      </div>
       <div className="social-grid">
         <section>
           <h3>搜索结果</h3>
@@ -128,7 +150,6 @@ export function SocialPanel({
           {friends.map((friend) => (
             <article className="friend-row" key={friend.id}>
               <span>{friend.nickname}</span>
-              <small>{eloPairText(friend, "现实")}</small>
               <div className="friend-actions">
                 <button className="icon-text-button" onClick={() => challenge(friend, "solo")} disabled={!!action}>
                   {action === `challenge-${friend.id}-solo-chance` ? "切磋中" : "Solo"}

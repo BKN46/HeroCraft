@@ -54,6 +54,7 @@ from backend.app.services.battle import (  # noqa: E402
     infer_creature_background,
     infer_equipment_background,
     loadout_background_pool,
+    loadout_review_snapshot,
     loadout_to_snapshot,
     reset_daily_counters,
 )
@@ -1458,6 +1459,64 @@ def test_loadout_snapshot_adds_equipment_battle_context():
         db.close()
 
 
+def test_loadout_review_snapshot_omits_equipment_background_context():
+    db = _memory_session()
+    try:
+        character = GameObject(
+            name="吕布",
+            emoji="🧑",
+            type="creature",
+            background="历史",
+            character_summary="东汉末年武将",
+            specialty="骑战突击",
+            weakness="阵营不稳",
+        )
+        equipment = GameObject(
+            name="方天画戟",
+            emoji="🗡️",
+            type="equipment",
+            description="东汉末年武将常见叙事中的长柄兵器。",
+            background="幻想",
+            specialty="长柄劈刺",
+            weakness="狭窄地形施展受限",
+        )
+        db.add_all([character, equipment])
+        db.flush()
+        loadout = Loadout(
+            user_id=1,
+            mode="solo",
+            data_json=json.dumps({"members": [{"character_id": character.id, "equipment_ids": [equipment.id]}]}),
+        )
+        db.add(loadout)
+        db.flush()
+
+        battle_snapshot = loadout_to_snapshot(db, loadout, "历史")
+        review_snapshot = loadout_review_snapshot(battle_snapshot)
+        battle_equipment = battle_snapshot["members"][0]["equipment"][0]
+        review_equipment = review_snapshot["members"][0]["equipment"][0]
+
+        assert battle_equipment["background"] == "幻想"
+        assert "inferred_background" in battle_equipment
+        for key in (
+            "background",
+            "inferred_background",
+            "battle_pool",
+            "effect_limited_by_background",
+            "effectiveness_hint",
+            "effect_note",
+            "usability_note",
+            "requires_operator_judgment",
+        ):
+            assert key not in review_equipment
+        assert review_equipment["name"] == "方天画戟"
+        assert review_equipment["description"]
+        assert review_equipment["specialty"] == "长柄劈刺"
+        assert review_equipment["weakness"] == "狭窄地形施展受限"
+        assert review_snapshot["members"][0]["character"]["background"] == "历史"
+    finally:
+        db.close()
+
+
 def test_battle_background_review_corrects_obviously_misclassified_creatures():
     db = _memory_session()
     try:
@@ -1987,7 +2046,7 @@ def test_balance_review_validation_rejects_unknown_config_object_adjust_and_non_
     assert creature_target_key(1) in prompt
 
 
-def test_active_balance_adjustment_enters_snapshot_and_battle_prompt():
+def test_active_balance_adjustment_no_longer_enters_snapshot_or_battle_prompt():
     db = _memory_session()
     try:
         character = GameObject(
@@ -2052,11 +2111,11 @@ def test_active_balance_adjustment_enters_snapshot_and_battle_prompt():
 
         snapshot = loadout_to_snapshot(db, loadout, "幻想")
         member = snapshot["members"][0]
-        assert member["balance_adjustments"][0]["adjustment_note"] == active.adjustment_note
+        assert "balance_adjustments" not in member
         prompt = build_battle_prompt(snapshot, {"mode": "solo", "battle_pool": "幻想", "members": []})
-        assert "balance_adjustments" in prompt
-        assert "当前版本的平衡约束" in prompt
-        assert active.adjustment_note in prompt
+        assert "balance_adjustments" not in prompt
+        assert "当前版本的平衡约束" not in prompt
+        assert active.adjustment_note not in prompt
     finally:
         db.close()
 

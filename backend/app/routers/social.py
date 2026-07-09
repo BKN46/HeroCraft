@@ -8,7 +8,7 @@ from ..db import get_db
 from ..models import FriendRequest, Friendship, Message, User
 from ..schemas import FriendOut, FriendRequestAction, FriendRequestCreate, FriendSearchResult, MessageOut, MessageReadResponse
 from ..security import get_current_user
-from ..services.battle import are_friends, elo_ratings_payload, friend_count
+from ..services.battle import are_friends, friend_count
 
 router = APIRouter(tags=["social"])
 
@@ -41,16 +41,7 @@ def list_friends(user: User = Depends(get_current_user), db: Session = Depends(g
     if not friend_ids:
         return []
     friends = db.scalars(select(User).where(User.id.in_(friend_ids)).order_by(User.nickname)).all()
-    return [
-        FriendOut(
-            id=item.id,
-            nickname=item.nickname,
-            solo_elo=item.solo_elo,
-            team_elo=item.team_elo,
-            elo_ratings=elo_ratings_payload(item),
-        )
-        for item in friends
-    ]
+    return [FriendOut(id=item.id, nickname=item.nickname) for item in friends]
 
 
 @router.post("/friends/requests")

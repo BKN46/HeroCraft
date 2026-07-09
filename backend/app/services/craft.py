@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from ..db import release_connection
 from ..models import GameObject, ObjectCategoryAssignment, PlazaCraftUse, Recipe, User
 from .bitmap import has_object
+from .bounties import consume_bounty_temp_material, get_valid_bounty_temp_material
 from .llm import LLMObjectResult, generate_craft_result
 from .language import to_simplified_text
 from .metrics import increment, observe
@@ -48,6 +49,13 @@ class PlazaIngredientInput:
     owned_object_id: int
     plaza_object_id: int
     plaza_display_id: int
+
+
+@dataclass(frozen=True)
+class BountyTempIngredientInput:
+    owned_object_id: int
+    temp_object_id: int
+    temp_material_id: int
 
 
 recipe_cache: dict[RecipeCacheKey, RecipeCacheValue] = {}
@@ -165,7 +173,12 @@ def _banned_result_failure_reason(obj: GameObject) -> str:
     return f"{obj.name}已被封禁，无法作为合成结果"
 
 
-def _response_from_cache(db: Session, user: User, cache_value: RecipeCacheValue) -> tuple[GameObject | None, bool, str | None]:
+def _response_from_cache(
+    db: Session,
+    user: User,
+    cache_value: RecipeCacheValue,
+    discovery_method: str = "recipe_cache",
+) -> tuple[GameObject | None, bool, str | None]:
     if cache_value.failed or cache_value.result_object_id is None:
         return None, False, cache_value.failure_reason
     obj = db.get(GameObject, cache_value.result_object_id)
@@ -173,7 +186,7 @@ def _response_from_cache(db: Session, user: User, cache_value: RecipeCacheValue)
         raise HTTPException(status_code=500, detail="合成缓存指向的对象不存在")
     if obj.is_banned:
         return None, False, _banned_result_failure_reason(obj)
-    new_discovery = grant_discovery(db, user, obj, "recipe_cache")
+    new_discovery = grant_discovery(db, user, obj, discovery_method)
     return obj, new_discovery, None
 
 
@@ -280,20 +293,36 @@ def _get_ingredients(
     user: User,
     key: RecipeCacheKey,
     plaza_input: PlazaIngredientInput | None,
+    bounty_temp_input: BountyTempIngredientInput | None,
 ) -> tuple[GameObject, GameObject]:
-    if plaza_input is None:
+    if plaza_input is not None and bounty_temp_input is not None:
+        raise HTTPException(status_code=400, detail="一次合成只能使用 1 个特殊材料")
+    if plaza_input is None and bounty_temp_input is None:
         return _get_discovered_object(db, user, key[1]), _get_discovered_object(db, user, key[2])
-    owned_id = plaza_input.owned_object_id
-    plaza_id = plaza_input.plaza_object_id
-    if key[1] == owned_id and key[2] == plaza_id:
+    if plaza_input is not None:
+        owned_id = plaza_input.owned_object_id
+        plaza_id = plaza_input.plaza_object_id
+        if key[1] == owned_id and key[2] == plaza_id:
+            owned = _get_discovered_object(db, user, owned_id)
+            _display, plaza_obj = get_valid_plaza_display(db, plaza_input.plaza_display_id, plaza_id, user.id)
+            return owned, plaza_obj
+        if key[1] == plaza_id and key[2] == owned_id:
+            _display, plaza_obj = get_valid_plaza_display(db, plaza_input.plaza_display_id, plaza_id, user.id)
+            owned = _get_discovered_object(db, user, owned_id)
+            return plaza_obj, owned
+        raise HTTPException(status_code=400, detail="广场合成材料无效")
+    assert bounty_temp_input is not None
+    owned_id = bounty_temp_input.owned_object_id
+    temp_id = bounty_temp_input.temp_object_id
+    if key[1] == owned_id and key[2] == temp_id:
         owned = _get_discovered_object(db, user, owned_id)
-        _display, plaza_obj = get_valid_plaza_display(db, plaza_input.plaza_display_id, plaza_id, user.id)
-        return owned, plaza_obj
-    if key[1] == plaza_id and key[2] == owned_id:
-        _display, plaza_obj = get_valid_plaza_display(db, plaza_input.plaza_display_id, plaza_id, user.id)
+        _material, temp_obj = get_valid_bounty_temp_material(db, user, bounty_temp_input.temp_material_id, temp_id)
+        return owned, temp_obj
+    if key[1] == temp_id and key[2] == owned_id:
+        _material, temp_obj = get_valid_bounty_temp_material(db, user, bounty_temp_input.temp_material_id, temp_id)
         owned = _get_discovered_object(db, user, owned_id)
-        return plaza_obj, owned
-    raise HTTPException(status_code=400, detail="广场合成材料无效")
+        return temp_obj, owned
+    raise HTTPException(status_code=400, detail="临时悬赏材料无效")
 
 
 def _validate_ingredients_after_generation(
@@ -301,13 +330,32 @@ def _validate_ingredients_after_generation(
     user: User,
     key: RecipeCacheKey,
     plaza_input: PlazaIngredientInput | None,
+    bounty_temp_input: BountyTempIngredientInput | None,
 ) -> None:
-    if plaza_input is None:
+    if plaza_input is None and bounty_temp_input is None:
         if not has_object(db, user.id, key[1]) or not has_object(db, user.id, key[2]):
             raise HTTPException(status_code=403, detail="对象尚未被该玩家发现")
         return
-    if not has_object(db, user.id, plaza_input.owned_object_id):
+    if plaza_input is not None:
+        if not has_object(db, user.id, plaza_input.owned_object_id):
+            raise HTTPException(status_code=403, detail="对象尚未被该玩家发现")
+        return
+    assert bounty_temp_input is not None
+    if not has_object(db, user.id, bounty_temp_input.owned_object_id):
         raise HTTPException(status_code=403, detail="对象尚未被该玩家发现")
+    get_valid_bounty_temp_material(db, user, bounty_temp_input.temp_material_id, bounty_temp_input.temp_object_id)
+
+
+def _consume_bounty_temp_on_success(
+    db: Session,
+    user: User,
+    bounty_temp_input: BountyTempIngredientInput | None,
+    operation: CraftOperation,
+    result_object_id: int | None,
+) -> None:
+    if bounty_temp_input is None:
+        return
+    consume_bounty_temp_material(db, user, bounty_temp_input.temp_material_id, operation, result_object_id)
 
 
 async def craft_objects(
@@ -316,14 +364,19 @@ async def craft_objects(
     ingredient_ids: list[int],
     operation: CraftOperation = "add",
     plaza_input: PlazaIngredientInput | None = None,
+    bounty_temp_input: BountyTempIngredientInput | None = None,
+    discovery_method: str = "craft",
+    cached_discovery_method: str = "recipe_cache",
 ) -> dict:
     user_id = user.id
     settle_stamina(user)
     if operation not in {"add", "subtract"}:
         raise HTTPException(status_code=400, detail="合成操作无效")
+    if plaza_input is not None and bounty_temp_input is not None:
+        raise HTTPException(status_code=400, detail="一次合成只能使用 1 个特殊材料")
     plaza_use = _record_plaza_use(db, user, plaza_input, operation)
     key = recipe_cache_key(operation, ingredient_ids[0], ingredient_ids[1])
-    a, b = _get_ingredients(db, user, key, plaza_input)
+    a, b = _get_ingredients(db, user, key, plaza_input, bounty_temp_input)
     ensure_object_not_banned(a, "合成")
     ensure_object_not_banned(b, "合成")
     shared_category_ids = _shared_category_ids_for_user(db, user, key[1], key[2])
@@ -331,11 +384,12 @@ async def craft_objects(
     cached = get_recipe_cache_value(key)
     if cached:
         increment("craft.cache_hits")
-        obj, new_discovery, failure_reason = _response_from_cache(db, user, cached)
+        obj, new_discovery, failure_reason = _response_from_cache(db, user, cached, cached_discovery_method)
         success = obj is not None
         if success:
             _inherit_shared_categories(db, user.id, obj.id, shared_category_ids)
             spend_stamina_for_successful_craft(user)
+            _consume_bounty_temp_on_success(db, user, bounty_temp_input, operation, obj.id)
         _finish_plaza_use(db, plaza_use, "success" if success else "failed", obj.id if obj else None)
         if plaza_use is not None and not success:
             db.commit()
@@ -358,11 +412,12 @@ async def craft_objects(
             cached = get_recipe_cache_value(key)
             if cached:
                 increment("craft.cache_hits")
-                obj, new_discovery, failure_reason = _response_from_cache(db, user, cached)
+                obj, new_discovery, failure_reason = _response_from_cache(db, user, cached, cached_discovery_method)
                 success = obj is not None
                 if success:
                     _inherit_shared_categories(db, user.id, obj.id, shared_category_ids)
                     spend_stamina_for_successful_craft(user)
+                    _consume_bounty_temp_on_success(db, user, bounty_temp_input, operation, obj.id)
                 _finish_plaza_use(db, plaza_use, "success" if success else "failed", obj.id if obj else None)
                 if success or plaza_use is not None:
                     db.commit()
@@ -427,11 +482,12 @@ async def craft_objects(
             if user is None:
                 raise HTTPException(status_code=401, detail="登录状态已失效")
             shared_category_ids = _shared_category_ids_for_user(db, user, key[1], key[2])
-            obj, new_discovery, failure_reason = _response_from_cache(db, user, cached)
+            obj, new_discovery, failure_reason = _response_from_cache(db, user, cached, cached_discovery_method)
             success = obj is not None
             if success:
                 _inherit_shared_categories(db, user.id, obj.id, shared_category_ids)
                 spend_stamina_for_successful_craft(user)
+                _consume_bounty_temp_on_success(db, user, bounty_temp_input, operation, obj.id)
             plaza_use = _reload_plaza_use(db, plaza_use)
             _finish_plaza_use(db, plaza_use, "success" if success else "failed", obj.id if obj else None)
             if success or plaza_use is not None:
@@ -475,7 +531,7 @@ async def craft_objects(
         user = db.get(User, user_id)
         if user is None:
             raise HTTPException(status_code=401, detail="登录状态已失效")
-        _validate_ingredients_after_generation(db, user, key, plaza_input)
+        _validate_ingredients_after_generation(db, user, key, plaza_input, bounty_temp_input)
         shared_category_ids = _shared_category_ids_for_user(db, user, key[1], key[2])
         a = db.get(GameObject, key[1])
         b = db.get(GameObject, key[2])
@@ -597,9 +653,10 @@ async def craft_objects(
             }
         obj, first_discovery = _object_from_llm(db, user, result)
         increment("craft.successes")
-        new_discovery = grant_discovery(db, user, obj, "craft")
+        new_discovery = grant_discovery(db, user, obj, discovery_method)
         inherited_category_ids = _inherit_shared_categories(db, user.id, obj.id, shared_category_ids)
         spend_stamina_for_successful_craft(user)
+        _consume_bounty_temp_on_success(db, user, bounty_temp_input, operation, obj.id)
         log_event(
             logging.INFO,
             "craft.success",

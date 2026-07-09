@@ -84,8 +84,8 @@ export function CraftPanel({
   onToast,
   isNarrowViewport,
   objectCardScale,
-  pendingPlazaSlot,
-  onPendingPlazaSlotConsumed,
+  pendingCraftSlot,
+  onPendingCraftSlotConsumed,
   sidePanel
 }: {
   active: boolean;
@@ -100,8 +100,8 @@ export function CraftPanel({
   onToast: (message: string) => void;
   isNarrowViewport: boolean;
   objectCardScale: number;
-  pendingPlazaSlot: CraftSlotItem | null;
-  onPendingPlazaSlotConsumed: () => void;
+  pendingCraftSlot: CraftSlotItem | null;
+  onPendingCraftSlotConsumed: () => void;
   sidePanel?: ReactNode;
 }) {
   const [slots, setSlots] = useState<[CraftSlotItem | null, CraftSlotItem | null]>([null, null]);
@@ -170,7 +170,10 @@ export function CraftPanel({
   const syncRemainingToday = user.sync_remaining_today;
   const selectedBannedObject = slots.map(slotObject).find((item): item is GameObject => Boolean(item?.is_banned));
   const plazaSlotCount = slots.filter((slot) => slot?.source.kind === "plaza").length;
+  const bountyTempSlotCount = slots.filter((slot) => slot?.source.kind === "bounty_temp").length;
+  const specialSlotCount = plazaSlotCount + bountyTempSlotCount;
   const hasPlazaSlot = plazaSlotCount > 0;
+  const hasBountyTempSlot = bountyTempSlotCount > 0;
   const availableStamina = user.stamina + user.stamina_reserve;
   const craftDisabled = !slots[0] || !slots[1] || busy || availableStamina <= 0 || Boolean(selectedBannedObject);
 
@@ -183,17 +186,18 @@ export function CraftPanel({
   }, [objects]);
 
   useEffect(() => {
-    if (!pendingPlazaSlot) return;
+    if (!pendingCraftSlot) return;
     setSlots(([first, second]) => {
       const next: [CraftSlotItem | null, CraftSlotItem | null] = [first, second];
       const replaceIndex = nextReplaceSlotRef.current;
-      next[replaceIndex] = pendingPlazaSlot;
+      next[replaceIndex] = pendingCraftSlot;
       nextReplaceSlotRef.current = replaceIndex === 0 ? 1 : 0;
       return next;
     });
-    onPendingPlazaSlotConsumed();
-    onToast(`已放入广场对象：${pendingPlazaSlot.object.emoji} ${pendingPlazaSlot.object.name}`);
-  }, [onPendingPlazaSlotConsumed, onToast, pendingPlazaSlot]);
+    onPendingCraftSlotConsumed();
+    const sourceLabel = pendingCraftSlot.source.kind === "plaza" ? "广场对象" : pendingCraftSlot.source.kind === "bounty_temp" ? "临时悬赏材料" : "对象";
+    onToast(`已放入${sourceLabel}：${pendingCraftSlot.object.emoji} ${pendingCraftSlot.object.name}`);
+  }, [onPendingCraftSlotConsumed, onToast, pendingCraftSlot]);
 
   useEffect(() => {
     setCategoryTabOrder((current) => {
@@ -1014,16 +1018,17 @@ export function CraftPanel({
     setResultKind("");
     setManualResultActive(false);
     try {
-      if (plazaSlotCount > 1) {
-        throw new Error("一次合成只能使用 1 个广场对象");
+      if (specialSlotCount > 1) {
+        throw new Error("一次合成只能使用 1 个特殊对象");
       }
       const ingredientIds: [number, number] = [first.object.id, second.object.id];
-      const response = hasPlazaSlot
+      const response = hasPlazaSlot || hasBountyTempSlot
         ? await api.plazaCraft(
             [first, second].map((slot): CraftIngredientSource => ({
               object_id: slot.object.id,
               source: slot.source.kind,
-              plaza_display_id: slot.source.kind === "plaza" ? slot.source.displayId : null
+              plaza_display_id: slot.source.kind === "plaza" ? slot.source.displayId : null,
+              bounty_temp_material_id: slot.source.kind === "bounty_temp" ? slot.source.tempMaterialId : null
             })),
             craftOperation
           )

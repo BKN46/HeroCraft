@@ -14,12 +14,6 @@ describe("api client", () => {
         nickname: "重置玩家",
         is_admin: false,
         is_banned: false,
-        solo_elo: 1000,
-        team_elo: 1000,
-        elo_ratings: {
-          solo: { "现实": 1000, "历史": 1000, "幻想": 1000 },
-          team: { "现实": 1000, "历史": 1000, "幻想": 1000 }
-        },
         battle_chances: 5,
         sync_count_today: 0,
         sync_remaining_today: 5,
@@ -61,12 +55,6 @@ describe("api client", () => {
         nickname: "新昵称",
         is_admin: false,
         is_banned: false,
-        solo_elo: 1000,
-        team_elo: 1000,
-        elo_ratings: {
-          solo: { "现实": 1000, "历史": 1000, "幻想": 1000 },
-          team: { "现实": 1000, "历史": 1000, "幻想": 1000 }
-        },
         battle_chances: 5,
         sync_count_today: 0,
         sync_remaining_today: 5,
@@ -170,6 +158,100 @@ describe("api client", () => {
     );
   });
 
+  it("calls bounty endpoints and bounty temp craft payload", async () => {
+    const object = {
+      id: 9,
+      name: "悬赏目标",
+      emoji: "🎯",
+      type: "item",
+      source: "llm",
+      is_banned: false,
+      created_at: "2026-07-08T00:00:00Z",
+      category_ids: []
+    };
+    const bounty = {
+      id: 3,
+      publisher_user_id: 1,
+      publisher_nickname: "发布者",
+      status: "active",
+      target_names: ["悬赏目标"],
+      reward_diamonds: 500,
+      payout_diamonds: 400,
+      claimer_user_id: null,
+      claimer_nickname: null,
+      claimed_object: null,
+      matched_target_name: null,
+      claimed_at: null,
+      created_at: "2026-07-08T00:00:00Z",
+      updated_at: "2026-07-08T00:00:00Z"
+    };
+    const status = {
+      publish_limit: 1,
+      published_today: 0,
+      remaining_today: 1,
+      temp_materials: [
+        {
+          id: 8,
+          bounty_id: 3,
+          object,
+          remaining_uses: 3,
+          total_uses: 3,
+          status: "active",
+          created_at: "2026-07-08T00:00:00Z",
+          updated_at: "2026-07-08T00:00:00Z"
+        }
+      ]
+    };
+    const list = { items: [bounty], total: 1, limit: 20, offset: 0 };
+    const mine = { published: list, completed: { items: [], total: 0, limit: 20, offset: 0 } };
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => status } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => list } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => mine } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => bounty } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ bounty, payout_diamonds: 400, diamonds: 900 }) } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ success: false, cached: true, new_discovery: false, first_discovery: false }) } as Response);
+
+    await expect(api.bountyStatus()).resolves.toEqual(status);
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/bounties/status", expect.any(Object));
+    await expect(api.bounties("?query=悬赏")).resolves.toEqual(list);
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/bounties?query=悬赏", expect.any(Object));
+    await expect(api.myBounties()).resolves.toEqual(mine);
+    await expect(api.createBounty(["悬赏目标"], 500)).resolves.toEqual(bounty);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/bounties",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ target_names: ["悬赏目标"], reward_diamonds: 500 })
+      })
+    );
+    await expect(api.submitBounty(3, 9)).resolves.toEqual({ bounty, payout_diamonds: 400, diamonds: 900 });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/bounties/3/submit",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ object_id: 9 })
+      })
+    );
+    await expect(api.plazaCraft([
+      { object_id: 1, source: "owned" },
+      { object_id: 9, source: "bounty_temp", bounty_temp_material_id: 8 }
+    ])).resolves.toEqual({ success: false, cached: true, new_discovery: false, first_discovery: false });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/craft",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          ingredient_sources: [
+            { object_id: 1, source: "owned" },
+            { object_id: 9, source: "bounty_temp", bounty_temp_material_id: 8 }
+          ],
+          operation: "add"
+        })
+      })
+    );
+  });
+
   it("posts friend battle payment method", async () => {
     const responseBody = {
       id: 12,
@@ -178,6 +260,8 @@ describe("api client", () => {
       payment_method: "diamonds",
       diamond_cost: 124,
       llm_total_tokens: 12345,
+      scene_id: "casual",
+      scene: { id: "casual", icon: "🎲", title: "休闲模式", description: "自由试阵", kind: "casual" },
       background_pool: "现实",
       attacker_id: 1,
       attacker_nickname: "好友甲",
@@ -196,6 +280,7 @@ describe("api client", () => {
       attacker_snapshot: { mode: "solo", members: [] },
       defender_snapshot: { mode: "solo", members: [] },
       trophy: { status: "not_applicable", object: null, reason: null },
+      wish_points_awarded: 0,
       created_at: "2026-07-07T00:00:00Z"
     };
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue({
@@ -204,14 +289,94 @@ describe("api client", () => {
       json: async () => responseBody
     } as Response);
 
-    await expect(api.friendBattle(2, "solo", "diamonds")).resolves.toEqual(responseBody);
+    await expect(api.friendBattle(2, "solo", "casual", "diamonds")).resolves.toEqual(responseBody);
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/battles/friend",
       expect.objectContaining({
         method: "POST",
-        body: JSON.stringify({ friend_id: 2, mode: "solo", payment_method: "diamonds" })
+        body: JSON.stringify({ friend_id: 2, mode: "solo", scene_id: "casual", payment_method: "diamonds" })
       })
     );
+  });
+
+  it("saves loadouts and starts battles with scene ids", async () => {
+    const loadoutBody = {
+      mode: "solo",
+      scene_id: "pacific_1943",
+      members: [{ character_id: 10, equipment_ids: [11] }],
+      review_status: "approved",
+      review_reason: "符合场景",
+      updated_at: "2026-07-08T00:00:00Z"
+    };
+    const battleBody = {
+      id: 13,
+      mode: "solo",
+      battle_type: "casual",
+      scene_id: "pacific_1943",
+      scene: { id: "pacific_1943", icon: "⚓", title: "1943年太平洋", description: "二战太平洋战场", kind: "strict" },
+      background_pool: "现实",
+      attacker_id: 1,
+      attacker_nickname: "甲",
+      defender_id: 2,
+      defender_nickname: "乙",
+      winner_user_id: 1,
+      environment: "1943年太平洋",
+      weather: "场景固定态势",
+      summary: "挑战方获胜。",
+      attacker_elo_before: null,
+      attacker_elo_after: null,
+      defender_elo_before: null,
+      defender_elo_after: null,
+      llm_raw_response: "{}",
+      llm_latency_ms: 10,
+      attacker_snapshot: { mode: "solo", members: [] },
+      defender_snapshot: { mode: "solo", members: [] },
+      trophy: { status: "not_applicable", object: null, reason: null },
+      wish_points_awarded: 1,
+      created_at: "2026-07-08T00:00:00Z"
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => loadoutBody } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => battleBody } as Response);
+
+    await expect(api.saveLoadout("solo", "pacific_1943", [{ character_id: 10, equipment_ids: [11] }])).resolves.toEqual(loadoutBody);
+    await expect(api.startBattle("solo", "pacific_1943")).resolves.toEqual(battleBody);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/loadouts/solo",
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({ scene_id: "pacific_1943", members: [{ character_id: 10, equipment_ids: [11] }] })
+      })
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/battles/match",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ mode: "solo", scene_id: "pacific_1943" })
+      })
+    );
+  });
+
+  it("loads battle scenes and scene leaderboards", async () => {
+    const scenesBody = [{ id: "casual", icon: "🎲", title: "休闲模式", description: "自由试阵", kind: "casual" }];
+    const leaderboardBody = {
+      scene: scenesBody[0],
+      generated_at: "2026-07-08T00:00:00Z",
+      entries: [{ rank: 1, user_id: 1, nickname: "玩家", wins: 3 }],
+      current_player: { rank: 1, user_id: 1, nickname: "玩家", wins: 3 }
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => scenesBody } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => leaderboardBody } as Response);
+
+    await expect(api.battleScenes()).resolves.toEqual(scenesBody);
+    await expect(api.sceneLeaderboard("casual")).resolves.toEqual(leaderboardBody);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/battle-scenes", expect.any(Object));
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/battle-scenes/casual/leaderboard", expect.any(Object));
   });
 
   it("posts object storage wallet exchange", async () => {
@@ -424,6 +589,115 @@ describe("api client", () => {
       expect.objectContaining({
         method: "PATCH",
         body: JSON.stringify(payload)
+      })
+    );
+  });
+
+  it("calls speedrun gameplay endpoints", async () => {
+    const object = { id: 9, name: "科比·布莱恩特", emoji: "🏀", type: "creature", source: "llm", is_banned: false, created_at: "2026-07-03T00:00:00Z", category_ids: [] };
+    const bootstrap = {
+      max_steps: 200,
+      initial_objects: [object],
+      main_challenge: { object_id: 9, object, detail: null },
+      leaderboard: { object, entries: [], current_player: null, total_challenge_count: 0, challenger_count: 0 }
+    };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => bootstrap
+    } as Response);
+
+    await expect(api.speedrunBootstrap()).resolves.toEqual(bootstrap);
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/speedruns/bootstrap", expect.any(Object));
+
+    const craftResponse = {
+      success: true,
+      result: object,
+      cached: false,
+      new_discovery: true,
+      first_discovery: false,
+      step_token: "token",
+      inventory_object_ids: [1, 2, 3, 4, 9],
+      step: {
+        step_index: 1,
+        operation: "add",
+        ingredient_a: object,
+        ingredient_b: object,
+        success: true,
+        result: object,
+        cached: false,
+        new_discovery: true,
+        first_discovery: false,
+        step_token: "token",
+        inventory_object_ids: [1, 2, 3, 4, 9]
+      }
+    };
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => craftResponse
+    } as Response);
+    await api.speedrunCraft({
+      step_index: 1,
+      inventory_object_ids: [1, 2, 3, 4],
+      previous_step_token: null,
+      ingredient_ids: [1, 2],
+      operation: "add"
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/speedruns/craft",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          step_index: 1,
+          inventory_object_ids: [1, 2, 3, 4],
+          previous_step_token: null,
+          ingredient_ids: [1, 2],
+          operation: "add"
+        })
+      })
+    );
+
+    const submitResponse = {
+      record: { id: 1, user_id: 2, nickname: "玩家", result_object: object, step_count: 1, challenge_count: 1, steps: [], created_at: "2026-07-03T00:00:00Z", updated_at: "2026-07-03T00:00:00Z" },
+      improved: true,
+      leaderboard: bootstrap.leaderboard
+    };
+    fetchMock.mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => submitResponse
+    } as Response);
+    await api.submitSpeedrun(9, ["token"]);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/speedruns/submit",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ result_object_id: 9, steps: [{ token: "token" }] })
+      })
+    );
+
+    await api.speedrunLeaderboard();
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/speedruns/leaderboard?limit=10", expect.any(Object));
+  });
+
+  it("calls admin speedrun main challenge endpoints", async () => {
+    const response = { main_challenge: { object_id: 96449, object: null, detail: "缺失" } };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => response
+    } as Response);
+
+    await expect(api.adminSpeedrunMainChallenge()).resolves.toEqual(response);
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/admin/speedruns/main-challenge", expect.any(Object));
+
+    await api.adminUpdateSpeedrunMainChallenge(96449);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/admin/speedruns/main-challenge",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ object_id: 96449 })
       })
     );
   });

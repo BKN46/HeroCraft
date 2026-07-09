@@ -1,7 +1,7 @@
 import { KeyRound, RotateCcw, Save } from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { api } from "../../api";
-import { DESKTOP_OBJECT_CARD_SCALE_STORAGE_KEY, MAX_OBJECT_CARD_SCALE, MIN_OBJECT_CARD_SCALE, MOBILE_OBJECT_CARD_SCALE_STORAGE_KEY, clamp, eloPairText, errorText, rankedBackgrounds } from "../../shared/common";
+import { DESKTOP_OBJECT_CARD_SCALE_STORAGE_KEY, MAX_OBJECT_CARD_SCALE, MIN_OBJECT_CARD_SCALE, MOBILE_OBJECT_CARD_SCALE_STORAGE_KEY, clamp, errorText } from "../../shared/common";
 import type { User } from "../../types";
 
 export function AccountPanel({
@@ -78,7 +78,7 @@ export function AccountPanel({
 
   async function resetObjectProgress() {
     setResetError("");
-    const confirmed = window.confirm("重置对象进度后仅保留水、火、土、风，阵容、分类和广场展示也会清空。体力、对战次数、ELO和钻石不变。确定继续？");
+    const confirmed = window.confirm("重置对象进度后仅保留水、火、土、风，阵容、分类和广场展示也会清空。体力、对战次数和钻石不变。确定继续？");
     if (!confirmed) return;
     setResetLoading(true);
     try {
@@ -140,9 +140,6 @@ export function AccountPanel({
             />
           </label>
           <div className="account-stat-row">
-            {rankedBackgrounds.map((background) => (
-              <span key={background}>{eloPairText(user, background)}</span>
-            ))}
             <span>钻石 {user.diamonds}</span>
             <span>许愿值 {user.wish_points}</span>
             <span>体力 {user.stamina}/{user.stamina_max} · 储备 {user.stamina_reserve}/{user.stamina_reserve_max}</span>

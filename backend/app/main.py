@@ -13,15 +13,14 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from .config import settings
 from .db import Base, engine, session_scope
-from .routers import admin, auth, battles, craft, daily_contest, loadouts, objects, plaza, redemption, social, wallet, wishing_lamp
+from .routers import admin, auth, battles, bounties, craft, daily_contest, loadouts, objects, plaza, redemption, scenes, social, speedruns, wallet, wishing_lamp
 from .services.bootstrap import bootstrap_database
 from .services.craft import load_recipe_cache
 from .services.metrics import increment, observe
 from .services.runtime_logging import configure_logging, log_event, log_exception_event, sanitize_for_log
 from .services.llm_usage import reset_current_request_id, set_current_request_id
-from .services.seasons import ensure_current_season, refresh_leaderboard
+from .services.scene_leaderboard import refresh_all_scene_leaderboards
 from .services.tasks import create_task_manager
-from .services.battle import RANKED_BACKGROUNDS
 
 
 def create_app() -> FastAPI:
@@ -33,10 +32,7 @@ def create_app() -> FastAPI:
         Base.metadata.create_all(bind=engine)
         with session_scope() as db:
             bootstrap_database(db)
-            ensure_current_season(db)
-            for mode in ("solo", "team"):
-                for background_pool in RANKED_BACKGROUNDS:
-                    refresh_leaderboard(db, mode, background_pool)
+            refresh_all_scene_leaderboards(db)
             load_recipe_cache(db)
         if task_manager is not None:
             task_manager.start()
@@ -171,10 +167,13 @@ def create_app() -> FastAPI:
     app.include_router(auth.router, prefix="/api")
     app.include_router(objects.router, prefix="/api")
     app.include_router(craft.router, prefix="/api")
+    app.include_router(speedruns.router, prefix="/api")
     app.include_router(loadouts.router, prefix="/api")
+    app.include_router(scenes.router, prefix="/api")
     app.include_router(battles.router, prefix="/api")
     app.include_router(daily_contest.router, prefix="/api")
     app.include_router(plaza.router, prefix="/api")
+    app.include_router(bounties.router, prefix="/api")
     app.include_router(social.router, prefix="/api")
     app.include_router(redemption.router, prefix="/api")
     app.include_router(wallet.router, prefix="/api")

@@ -4,10 +4,9 @@ export type BattleMode = "solo" | "team";
 export type BattleType = "ranked" | "casual" | "friend";
 export type BattlePaymentMethod = "chance" | "diamonds";
 export type CraftOperation = "add" | "subtract";
-export type CraftIngredientSourceType = "owned" | "plaza";
+export type CraftIngredientSourceType = "owned" | "plaza" | "bounty_temp";
 export type PlazaSortMode = "hot" | "recent";
-export type RankedBackground = "现实" | "历史" | "幻想";
-export type EloRatings = Record<BattleMode, Record<RankedBackground, number>>;
+export type BattleSceneKind = "strict" | "casual";
 
 export interface User {
   id: number;
@@ -15,9 +14,6 @@ export interface User {
   nickname: string;
   is_admin: boolean;
   is_banned: boolean;
-  solo_elo: number;
-  team_elo: number;
-  elo_ratings: EloRatings;
   battle_chances: number;
   sync_count_today: number;
   sync_remaining_today: number;
@@ -132,10 +128,108 @@ export interface CraftResponse {
   plaza_craft_remaining_today?: number | null;
 }
 
+export interface SpeedrunStep {
+  step_index: number;
+  operation: CraftOperation;
+  ingredient_a: GameObject;
+  ingredient_b: GameObject;
+  success: boolean;
+  result?: GameObject | null;
+  failure_reason?: string | null;
+  cached: boolean;
+  new_discovery: boolean;
+  first_discovery: boolean;
+  step_token: string;
+  inventory_object_ids: number[];
+}
+
+export interface SpeedrunCraftResponse extends CraftResponse {
+  step: SpeedrunStep;
+  step_token: string;
+  inventory_object_ids: number[];
+}
+
+export interface SpeedrunObjectSnapshot {
+  id: number;
+  name: string;
+  emoji: string;
+  type: ObjectType;
+  description?: string | null;
+  character_summary?: string | null;
+  background?: string | null;
+  specialty?: string | null;
+  weakness?: string | null;
+  is_banned: boolean;
+}
+
+export interface SpeedrunHistoryStep {
+  step_index: number;
+  operation: CraftOperation;
+  ingredient_a: SpeedrunObjectSnapshot;
+  ingredient_b: SpeedrunObjectSnapshot;
+  success: boolean;
+  result?: SpeedrunObjectSnapshot | null;
+  failure_reason?: string | null;
+}
+
+export interface SpeedrunRecord {
+  id: number;
+  user_id: number;
+  nickname: string;
+  result_object: SpeedrunObjectSnapshot;
+  step_count: number;
+  challenge_count: number;
+  steps: SpeedrunHistoryStep[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SpeedrunLeaderboardEntry {
+  rank: number;
+  record_id: number;
+  user_id: number;
+  nickname: string;
+  step_count: number;
+  challenge_count: number;
+  updated_at: string;
+}
+
+export interface SpeedrunLeaderboardResponse {
+  object: GameObject;
+  entries: SpeedrunLeaderboardEntry[];
+  current_player?: SpeedrunLeaderboardEntry | null;
+  total_challenge_count: number;
+  challenger_count: number;
+}
+
+export interface SpeedrunMainChallenge {
+  object_id?: number | null;
+  object?: GameObject | null;
+  detail?: string | null;
+}
+
+export interface SpeedrunBootstrapResponse {
+  max_steps: number;
+  initial_objects: GameObject[];
+  main_challenge: SpeedrunMainChallenge;
+  leaderboard?: SpeedrunLeaderboardResponse | null;
+}
+
+export interface SpeedrunSubmitResponse {
+  record: SpeedrunRecord;
+  improved: boolean;
+  leaderboard: SpeedrunLeaderboardResponse;
+}
+
+export interface AdminSpeedrunMainChallengeResponse {
+  main_challenge: SpeedrunMainChallenge;
+}
+
 export interface CraftIngredientSource {
   object_id: number;
   source: CraftIngredientSourceType;
   plaza_display_id?: number | null;
+  bounty_temp_material_id?: number | null;
 }
 
 export interface CraftFailure {
@@ -184,6 +278,59 @@ export interface PlazaDisplayListResponse {
   offset: number;
 }
 
+export interface Bounty {
+  id: number;
+  publisher_user_id: number;
+  publisher_nickname: string;
+  status: string;
+  target_names: string[];
+  reward_diamonds: number;
+  payout_diamonds: number;
+  claimer_user_id?: number | null;
+  claimer_nickname?: string | null;
+  claimed_object?: GameObject | null;
+  matched_target_name?: string | null;
+  claimed_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BountyListResponse {
+  items: Bounty[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface BountyMineResponse {
+  published: BountyListResponse;
+  completed: BountyListResponse;
+}
+
+export interface BountyTempMaterial {
+  id: number;
+  bounty_id: number;
+  object: GameObject;
+  remaining_uses: number;
+  total_uses: number;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BountyStatus {
+  publish_limit: number;
+  published_today: number;
+  remaining_today: number;
+  temp_materials: BountyTempMaterial[];
+}
+
+export interface BountySubmitResponse {
+  bounty: Bounty;
+  payout_diamonds: number;
+  diamonds: number;
+}
+
 export type WalletExchangeTarget = "stamina" | "battle_chance" | "plaza_craft" | "object_storage";
 
 export interface WalletExchangeResponse {
@@ -214,8 +361,33 @@ export interface LoadoutMember {
 
 export interface Loadout {
   mode: BattleMode;
+  scene_id: string;
   members: LoadoutMember[];
+  review_status: string;
+  review_reason?: string | null;
   updated_at?: string | null;
+}
+
+export interface BattleScene {
+  id: string;
+  icon: string;
+  title: string;
+  description: string;
+  kind: BattleSceneKind;
+}
+
+export interface SceneLeaderboardEntry {
+  rank: number;
+  user_id: number;
+  nickname: string;
+  wins: number;
+}
+
+export interface SceneLeaderboardResponse {
+  scene: BattleScene;
+  generated_at: string;
+  entries: SceneLeaderboardEntry[];
+  current_player?: SceneLeaderboardEntry | null;
 }
 
 export type TrophyStatus = "not_applicable" | "granted" | "no_candidate";
@@ -245,6 +417,8 @@ export interface Battle {
   payment_method: BattlePaymentMethod;
   diamond_cost: number;
   llm_total_tokens: number;
+  scene_id: string;
+  scene?: BattleScene | null;
   background_pool?: string | null;
   attacker_id: number;
   attacker_nickname: string;
@@ -263,35 +437,18 @@ export interface Battle {
   attacker_snapshot?: BattleSnapshot | null;
   defender_snapshot?: BattleSnapshot | null;
   trophy?: BattleTrophy | null;
+  wish_points_awarded: number;
   created_at: string;
 }
 
 export interface BattleSnapshot {
   mode: BattleMode;
   battle_pool?: string | null;
+  scene?: BattleScene | null;
   members: Array<{
     character?: Partial<GameObject>;
     equipment: Array<Partial<GameObject>>;
   }>;
-}
-
-export interface LeaderboardEntry {
-  rank: number;
-  user_id: number;
-  nickname: string;
-  elo: number;
-  wins: number;
-  draws: number;
-  losses: number;
-}
-
-export interface LeaderboardResponse {
-  mode: BattleMode;
-  background: RankedBackground;
-  season_month: string;
-  generated_at: string;
-  entries: LeaderboardEntry[];
-  current_player?: LeaderboardEntry | null;
 }
 
 export interface DailyContestTheme {
@@ -348,9 +505,6 @@ export interface AdminDailyContestUpdateResponse {
 export interface Friend {
   id: number;
   nickname: string;
-  solo_elo: number;
-  team_elo: number;
-  elo_ratings: EloRatings;
 }
 
 export interface Message {
@@ -488,9 +642,6 @@ export interface AdminPlayer {
   nickname: string;
   is_admin: boolean;
   is_banned: boolean;
-  solo_elo: number;
-  team_elo: number;
-  elo_ratings: EloRatings;
   battle_chances: number;
   stamina: number;
   stamina_max: number;

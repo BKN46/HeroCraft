@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import math
@@ -17,7 +18,6 @@ from ..config import settings
 from ..db import release_connection
 from ..models import AdminAudit, Battle, GameObject, Loadout, Message, User, utcnow
 from ..schemas import BattleMode
-from .auto_balance import active_balance_adjustments_for_member
 from .bitmap import bitmap_difference_ids, ensure_bitmap, has_object
 from .equipment_enrichment import (
     apply_equipment_enrichment_result,
@@ -42,11 +42,13 @@ from .metrics import increment
 from .object_bans import ensure_object_not_banned
 from .player_objects import grant_discovery
 from .runtime_logging import log_event, log_exception_event
+from .scenes import BattleScene, CASUAL_SCENE_ID, battle_scene_snapshot, require_battle_scene
 
 TROPHY_NOT_APPLICABLE = "not_applicable"
 TROPHY_GRANTED = "granted"
 TROPHY_NO_CANDIDATE = "no_candidate"
 NO_RANKED_OPPONENT_DETAIL = "暂时没有可对战的对象了，请稍后再看"
+NO_SCENE_OPPONENT_DETAIL = "暂时没有该场景的防守阵容"
 FRIEND_DIAMOND_CHALLENGE_MIN_BALANCE = 100
 DIAMOND_CHALLENGE_TOKENS_PER_DIAMOND = 100
 DIAMOND_BATTLE_TOKEN_FEATURES = ("battle", "equipment_enrichment")
@@ -59,6 +61,18 @@ ELO_FIELDS: dict[tuple[str, str], str] = {
     ("team", "历史"): "team_history_elo",
     ("team", "幻想"): "team_fantasy_elo",
 }
+LOADOUT_REVIEW_IGNORED_EQUIPMENT_KEYS = frozenset(
+    {
+        "background",
+        "inferred_background",
+        "battle_pool",
+        "effect_limited_by_background",
+        "effectiveness_hint",
+        "effect_note",
+        "usability_note",
+        "requires_operator_judgment",
+    }
+)
 battle_locks: dict[int, asyncio.Lock] = {}
 battle_locks_guard = asyncio.Lock()
 
@@ -163,12 +177,15 @@ def _battle_request_total_tokens(db: Session, attacker_id: int, fallback_tokens:
     return recorded_total or max(0, fallback_tokens)
 
 
-def loadout_to_snapshot(db: Session, loadout: Loadout, battle_pool: str | None = None) -> dict[str, Any]:
-    data = json.loads(loadout.data_json)
-    if battle_pool is None:
-        battle_pool = loadout_background_pool(db, loadout)
+def loadout_data_to_snapshot(
+    db: Session,
+    mode: str,
+    members_data: list[dict[str, Any]],
+    battle_pool: str,
+    scene: BattleScene | None = None,
+) -> dict[str, Any]:
     members = []
-    for member in data["members"]:
+    for member in members_data:
         character = db.get(GameObject, member["character_id"])
         if character is None:
             raise HTTPException(status_code=400, detail="阵容成员不存在，请重新保存阵容")
@@ -177,18 +194,40 @@ def loadout_to_snapshot(db: Session, loadout: Loadout, battle_pool: str | None =
         for item in equipment:
             if item is not None:
                 ensure_object_not_banned(item, "出战")
-        equipment_ids = [int(item.id) for item in equipment if item is not None]
         member_snapshot = {
             "character": object_snapshot(character),
             "equipment": [equipment_snapshot(item, character, battle_pool) for item in equipment if item],
         }
-        balance_adjustments = active_balance_adjustments_for_member(db, int(character.id), equipment_ids)
-        if balance_adjustments:
-            member_snapshot["balance_adjustments"] = balance_adjustments
         members.append(
             member_snapshot
         )
-    return {"mode": loadout.mode, "battle_pool": battle_pool, "members": members}
+    snapshot: dict[str, Any] = {"mode": mode, "battle_pool": battle_pool, "members": members}
+    if scene is not None:
+        snapshot["scene"] = battle_scene_snapshot(scene)
+    return snapshot
+
+
+def loadout_review_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
+    review_snapshot = copy.deepcopy(snapshot)
+    for member in review_snapshot.get("members", []):
+        if not isinstance(member, dict):
+            continue
+        equipment = member.get("equipment")
+        if not isinstance(equipment, list):
+            continue
+        for item in equipment:
+            if not isinstance(item, dict):
+                continue
+            for key in LOADOUT_REVIEW_IGNORED_EQUIPMENT_KEYS:
+                item.pop(key, None)
+    return review_snapshot
+
+
+def loadout_to_snapshot(db: Session, loadout: Loadout, battle_pool: str | None = None, scene: BattleScene | None = None) -> dict[str, Any]:
+    data = json.loads(loadout.data_json)
+    if battle_pool is None:
+        battle_pool = loadout_background_pool(db, loadout)
+    return loadout_data_to_snapshot(db, loadout.mode, data["members"], battle_pool, scene)
 
 
 def correct_creature_background_for_battle(db: Session, obj: GameObject) -> str | None:
@@ -349,6 +388,11 @@ def _candidate_loadout_pool(db: Session, loadout: Loadout) -> str | None:
         return None
 
 
+def ensure_loadout_scene_ready(loadout: Loadout, scene: BattleScene) -> None:
+    if scene.kind == "strict" and loadout.review_status != "approved":
+        raise HTTPException(status_code=400, detail="该场景阵容尚未通过审核，请先重新保存阵容")
+
+
 def object_snapshot(obj: GameObject | None) -> dict[str, Any]:
     if obj is None:
         return {}
@@ -381,14 +425,16 @@ def trophy_candidate_ids(db: Session, attacker_id: int, defender_id: int) -> lis
     return bitmap_difference_ids(defender_bitmap.bits, attacker_bitmap.bits)
 
 
-def grant_ranked_trophy(
+def grant_battle_trophy(
     db: Session,
     attacker: User,
     defender: User,
     battle_type: str,
+    scene: BattleScene,
     attacker_won: bool,
 ) -> tuple[str, GameObject | None]:
-    if battle_type != "ranked" or not attacker_won:
+    trophy_enabled = battle_type == "ranked" or (battle_type == "casual" and scene.kind == "strict")
+    if not trophy_enabled or not attacker_won:
         return TROPHY_NOT_APPLICABLE, None
     candidate_ids = trophy_candidate_ids(db, attacker.id, defender.id)
     random.shuffle(candidate_ids)
@@ -484,14 +530,31 @@ def find_match(
     mode: BattleMode,
     attacker_loadout: Loadout,
     *,
-    battle_type: str = "ranked",
+    scene: BattleScene | None = None,
+    battle_type: str = "casual",
 ) -> tuple[User, Loadout]:
+    scene_id = scene.id if scene is not None else getattr(attacker_loadout, "scene_id", CASUAL_SCENE_ID)
+    if scene is not None and scene.kind == "strict":
+        candidates = db.execute(
+            select(User, Loadout)
+            .join(Loadout, Loadout.user_id == User.id)
+            .where(
+                User.id != user.id,
+                Loadout.mode == mode,
+                Loadout.scene_id == scene_id,
+                Loadout.review_status == "approved",
+            )
+        ).all()
+        if not candidates:
+            raise HTTPException(status_code=404, detail=NO_SCENE_OPPONENT_DETAIL)
+        return random.choice(candidates)
+
     own_pool = loadout_background_pool(db, attacker_loadout)
-    own_elo = get_ranked_elo(user, mode, own_pool)
+    own_elo = get_ranked_elo(user, mode, own_pool) if battle_type == "ranked" else None
     all_candidates = db.execute(
         select(User, Loadout)
         .join(Loadout, Loadout.user_id == User.id)
-        .where(User.id != user.id, Loadout.mode == mode)
+        .where(User.id != user.id, Loadout.mode == mode, Loadout.scene_id == scene_id)
     ).all()
     same_pool_candidates = [
         (candidate, loadout)
@@ -532,30 +595,36 @@ def _load_battle_participants(
     db: Session,
     attacker_id: int,
     mode: BattleMode,
+    scene_id: str,
     battle_type: str,
     defender_id: int | None,
     *,
     review_objects: bool = True,
     require_battle_chance: bool = True,
-) -> tuple[User, User, Loadout, Loadout, str]:
+) -> tuple[User, User, Loadout, Loadout, str, BattleScene]:
+    scene = require_battle_scene(scene_id)
     attacker = db.get(User, attacker_id)
     if attacker is None:
         raise HTTPException(status_code=401, detail="登录状态已失效")
     reset_daily_counters(attacker)
     if require_battle_chance and attacker.battle_chances <= 0:
         raise HTTPException(status_code=400, detail="今日对战次数已用完")
-    attacker_loadout = db.scalar(select(Loadout).where(Loadout.user_id == attacker.id, Loadout.mode == mode))
+    attacker_loadout = db.scalar(
+        select(Loadout).where(Loadout.user_id == attacker.id, Loadout.mode == mode, Loadout.scene_id == scene.id)
+    )
     if not attacker_loadout:
         raise HTTPException(status_code=400, detail="请先设置出战阵容")
+    ensure_loadout_scene_ready(attacker_loadout, scene)
     if review_objects:
         prepare_battle_objects(db, attacker_loadout)
-    attacker_pool = loadout_background_pool(db, attacker_loadout)
+    attacker_pool = scene.battle_background if scene.kind == "strict" else loadout_background_pool(db, attacker_loadout)
     if defender_id is None:
         for _attempt in range(10):
-            defender, defender_loadout = find_match(db, attacker, mode, attacker_loadout, battle_type=battle_type)
+            defender, defender_loadout = find_match(db, attacker, mode, attacker_loadout, scene=scene, battle_type=battle_type)
             if review_objects:
                 prepare_battle_objects(db, defender_loadout)
-            defender_pool = loadout_background_pool(db, defender_loadout)
+            ensure_loadout_scene_ready(defender_loadout, scene)
+            defender_pool = scene.battle_background if scene.kind == "strict" else loadout_background_pool(db, defender_loadout)
             if defender_pool == attacker_pool:
                 break
         else:
@@ -565,39 +634,44 @@ def _load_battle_participants(
         if defender is None:
             detail = "好友不存在" if battle_type == "friend" else "对手不存在"
             raise HTTPException(status_code=404, detail=detail)
-        defender_loadout = db.scalar(select(Loadout).where(Loadout.user_id == defender.id, Loadout.mode == mode))
+        defender_loadout = db.scalar(
+            select(Loadout).where(Loadout.user_id == defender.id, Loadout.mode == mode, Loadout.scene_id == scene.id)
+        )
         if not defender_loadout:
-            detail = "好友尚未设置该模式阵容" if battle_type == "friend" else "对手尚未设置该模式阵容"
+            detail = "好友尚未设置该场景阵容" if battle_type == "friend" else "对手尚未设置该场景阵容"
             raise HTTPException(status_code=400, detail=detail)
+        ensure_loadout_scene_ready(defender_loadout, scene)
         if review_objects:
             prepare_battle_objects(db, defender_loadout)
-        defender_pool = loadout_background_pool(db, defender_loadout)
+        defender_pool = scene.battle_background if scene.kind == "strict" else loadout_background_pool(db, defender_loadout)
         if defender_pool != attacker_pool:
             detail = f"双方阵容背景池不一致：{attacker_pool} vs {defender_pool}"
             raise HTTPException(status_code=400, detail=detail)
-    return attacker, defender, attacker_loadout, defender_loadout, attacker_pool
+    return attacker, defender, attacker_loadout, defender_loadout, attacker_pool, scene
 
 
 def _prepare_battle_judgment(
     db: Session,
     attacker_id: int,
     mode: BattleMode,
+    scene_id: str,
     battle_type: str,
     defender_id: int | None,
     *,
     require_battle_chance: bool = True,
-) -> tuple[User, User, str, dict[str, Any], dict[str, Any]]:
-    attacker, defender, attacker_loadout, defender_loadout, attacker_pool = _load_battle_participants(
+) -> tuple[User, User, str, BattleScene, dict[str, Any], dict[str, Any]]:
+    attacker, defender, attacker_loadout, defender_loadout, attacker_pool, scene = _load_battle_participants(
         db,
         attacker_id,
         mode,
+        scene_id,
         battle_type,
         defender_id,
         require_battle_chance=require_battle_chance,
     )
-    attacker_snapshot = loadout_to_snapshot(db, attacker_loadout, attacker_pool)
-    defender_snapshot = loadout_to_snapshot(db, defender_loadout, attacker_pool)
-    return attacker, defender, attacker_pool, attacker_snapshot, defender_snapshot
+    attacker_snapshot = loadout_to_snapshot(db, attacker_loadout, attacker_pool, scene)
+    defender_snapshot = loadout_to_snapshot(db, defender_loadout, attacker_pool, scene)
+    return attacker, defender, attacker_pool, scene, attacker_snapshot, defender_snapshot
 
 
 async def _enrich_battle_equipment_preflight(
@@ -663,6 +737,7 @@ def _record_battle_result(
     defender: User,
     mode: BattleMode,
     battle_type: str,
+    scene: BattleScene,
     attacker_pool: str,
     attacker_snapshot: dict[str, Any],
     defender_snapshot: dict[str, Any],
@@ -686,7 +761,7 @@ def _record_battle_result(
     else:
         attacker.battle_chances -= 1
     winner = attacker if result.winner == "attacker" else defender if result.winner == "defender" else None
-    ranked_elo_enabled = battle_type == "ranked" and get_ranked_elo(attacker, mode, attacker_pool) is not None
+    ranked_elo_enabled = False
     attacker_elo_before = get_ranked_elo(attacker, mode, attacker_pool) if ranked_elo_enabled else None
     defender_elo_before = get_ranked_elo(defender, mode, attacker_pool) if ranked_elo_enabled else None
     attacker_elo_after = attacker_elo_before
@@ -706,7 +781,18 @@ def _record_battle_result(
         set_ranked_elo(attacker, mode, attacker_pool, attacker_elo_after)
         set_ranked_elo(defender, mode, attacker_pool, defender_elo_after)
 
-    trophy_status, trophy_object = grant_ranked_trophy(db, attacker, defender, battle_type, winner is not None and winner.id == attacker.id)
+    wish_points_awarded = 0
+    if battle_type == "casual" and winner is not None:
+        winner.wish_points = int(getattr(winner, "wish_points", 0) or 0) + 1
+        wish_points_awarded = 1
+    trophy_status, trophy_object = grant_battle_trophy(
+        db,
+        attacker,
+        defender,
+        battle_type,
+        scene,
+        winner is not None and winner.id == attacker.id,
+    )
     trophy_snapshot = json.dumps(object_snapshot(trophy_object), ensure_ascii=False) if trophy_object else None
     battle = Battle(
         attacker_id=attacker.id,
@@ -716,6 +802,8 @@ def _record_battle_result(
         background_pool=attacker_pool,
         attacker_snapshot=json.dumps(attacker_snapshot, ensure_ascii=False),
         defender_snapshot=json.dumps(defender_snapshot, ensure_ascii=False),
+        scene_id=scene.id,
+        scene_snapshot_json=json.dumps(battle_scene_snapshot(scene), ensure_ascii=False),
         environment=environment,
         weather=weather,
         winner_user_id=winner.id if winner is not None else None,
@@ -732,6 +820,7 @@ def _record_battle_result(
         trophy_status=trophy_status,
         trophy_object_id=trophy_object.id if trophy_object else None,
         trophy_snapshot=trophy_snapshot,
+        wish_points_awarded=wish_points_awarded,
     )
     db.add(battle)
     db.flush()
@@ -784,6 +873,8 @@ def _record_battle_result(
         trophy_line = trophy_message_line(trophy_status, trophy_object, recipient, attacker)
         result_line = "结果：平局" if winner is None else f"胜者：{winner.nickname}"
         body = f"{attacker.nickname} 对阵 {defender.nickname}，{result_line}"
+        if wish_points_awarded and winner is not None and recipient.id == winner.id:
+            body = f"{body}\n获得许愿值：+{wish_points_awarded}"
         if trophy_line:
             body = f"{body}\n{trophy_line}"
         db.add(
@@ -803,8 +894,10 @@ def _record_battle_result(
         mode=mode,
         battle_type=battle_type,
         payment_method=payment_method,
+        scene_id=scene.id,
         llm_total_tokens=llm_total_tokens,
         diamond_cost=diamond_cost,
+        wish_points_awarded=wish_points_awarded,
         winner_user_id=winner.id if winner is not None else None,
         winner_side=result.winner,
         latency_ms=timed.latency_ms,
@@ -816,12 +909,15 @@ async def run_battle_transaction(
     db: Session,
     attacker: User,
     mode: BattleMode,
-    battle_type: str,
+    scene_id: str = CASUAL_SCENE_ID,
+    battle_type: str = "casual",
     defender: User | None = None,
     payment_method: str = "chance",
 ) -> Battle:
     attacker_id = attacker.id
     fixed_defender_id = defender.id if defender is not None else None
+    if battle_type == "ranked":
+        raise HTTPException(status_code=400, detail="竞技模式已下线，请选择场景直接匹配")
     if payment_method not in {"chance", "diamonds"}:
         raise HTTPException(status_code=400, detail="支付方式错误")
     use_diamonds = payment_method == "diamonds"
@@ -832,10 +928,11 @@ async def run_battle_transaction(
         while True:
             selected_defender_id = fixed_defender_id
             if selected_defender_id is None:
-                _attacker, selected_defender, _attacker_loadout, _defender_loadout, _pool = _load_battle_participants(
+                _attacker, selected_defender, _attacker_loadout, _defender_loadout, _pool, _scene = _load_battle_participants(
                     db,
                     attacker_id,
                     mode,
+                    scene_id,
                     battle_type,
                     None,
                     require_battle_chance=not use_diamonds,
@@ -850,10 +947,12 @@ async def run_battle_transaction(
                     prepared_attacker_loadout,
                     prepared_defender_loadout,
                     prepared_pool,
+                    prepared_scene,
                 ) = _load_battle_participants(
                     db,
                     attacker_id,
                     mode,
+                    scene_id,
                     battle_type,
                     selected_defender_id,
                     require_battle_chance=not use_diamonds,
@@ -884,12 +983,14 @@ async def run_battle_transaction(
                     prepared_attacker,
                     prepared_defender,
                     attacker_pool,
+                    battle_scene,
                     attacker_snapshot,
                     defender_snapshot,
                 ) = _prepare_battle_judgment(
                     db,
                     attacker_id,
                     mode,
+                    scene_id,
                     battle_type,
                     selected_defender_id,
                     require_battle_chance=not use_diamonds,
@@ -905,6 +1006,7 @@ async def run_battle_transaction(
                     battle_type=battle_type,
                     payment_method=payment_method,
                     background_pool=attacker_pool,
+                    scene_id=battle_scene.id,
                 )
                 release_connection(db, commit=True)
                 try:
@@ -918,6 +1020,7 @@ async def run_battle_transaction(
                             "battle_type": battle_type,
                             "payment_method": payment_method,
                             "background_pool": attacker_pool,
+                            "scene_id": battle_scene.id,
                             "defender_id": selected_defender_id,
                         },
                     )
@@ -934,10 +1037,11 @@ async def run_battle_transaction(
                     )
                     raise HTTPException(status_code=502, detail="战斗判定暂时失败，请稍后重试") from exc
 
-                attacker, defender, _attacker_loadout, _defender_loadout, current_pool = _load_battle_participants(
+                attacker, defender, _attacker_loadout, _defender_loadout, current_pool, current_scene = _load_battle_participants(
                     db,
                     attacker_id,
                     mode,
+                    scene_id,
                     battle_type,
                     selected_defender_id,
                     review_objects=False,
@@ -954,6 +1058,7 @@ async def run_battle_transaction(
                     defender,
                     mode,
                     battle_type,
+                    current_scene,
                     attacker_pool,
                     attacker_snapshot,
                     defender_snapshot,

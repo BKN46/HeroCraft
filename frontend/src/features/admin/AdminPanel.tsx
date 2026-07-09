@@ -22,7 +22,8 @@ import type {
   AdminRecipe,
   GameObject,
   ObjectSource,
-  ObjectType
+  ObjectType,
+  SpeedrunMainChallenge
 } from "../../types";
 
 const objectTypes: ObjectType[] = ["element", "item", "equipment", "creature", "concept"];
@@ -87,6 +88,8 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
   const [dailyDescription, setDailyDescription] = useState("");
   const [dailyGoal, setDailyGoal] = useState("");
   const [dailyConstraints, setDailyConstraints] = useState("");
+  const [speedrunMainChallenge, setSpeedrunMainChallenge] = useState<SpeedrunMainChallenge | null>(null);
+  const [speedrunMainChallengeInput, setSpeedrunMainChallengeInput] = useState("");
   const [recipes, setRecipes] = useState<AdminRecipe[]>([]);
   const [recipeTotal, setRecipeTotal] = useState(0);
   const [recipePage, setRecipePage] = useState(0);
@@ -114,6 +117,8 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
   const [metricsLoading, setMetricsLoading] = useState(false);
   const [dailyLoading, setDailyLoading] = useState(false);
   const [dailySaving, setDailySaving] = useState(false);
+  const [speedrunChallengeLoading, setSpeedrunChallengeLoading] = useState(false);
+  const [speedrunChallengeSaving, setSpeedrunChallengeSaving] = useState(false);
   const [playerAction, setPlayerAction] = useState<string>("");
   const [objectAction, setObjectAction] = useState<string>("");
   const [diamondInputs, setDiamondInputs] = useState<Record<number, string>>({});
@@ -245,6 +250,7 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
     loadAudits();
     loadMetrics();
     loadDailyContest();
+    loadSpeedrunMainChallenge();
   }, []);
 
   useEffect(() => {
@@ -610,6 +616,37 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
       onToast(errorText(err));
     } finally {
       setDailyLoading(false);
+    }
+  }
+
+  async function loadSpeedrunMainChallenge() {
+    setSpeedrunChallengeLoading(true);
+    try {
+      const response = await api.adminSpeedrunMainChallenge();
+      setSpeedrunMainChallenge(response.main_challenge);
+      setSpeedrunMainChallengeInput(response.main_challenge.object_id ? String(response.main_challenge.object_id) : "");
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setSpeedrunChallengeLoading(false);
+    }
+  }
+
+  async function saveSpeedrunMainChallenge(event: FormEvent) {
+    event.preventDefault();
+    const objectId = parsePositiveInteger(speedrunMainChallengeInput, "主挑战对象 ID");
+    if (objectId === null) return;
+    setSpeedrunChallengeSaving(true);
+    try {
+      const response = await api.adminUpdateSpeedrunMainChallenge(objectId);
+      setSpeedrunMainChallenge(response.main_challenge);
+      setSpeedrunMainChallengeInput(response.main_challenge.object_id ? String(response.main_challenge.object_id) : "");
+      await loadAudits();
+      onToast("竞速主挑战已更新");
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setSpeedrunChallengeSaving(false);
     }
   }
 
@@ -1020,6 +1057,40 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
           <button className="primary-button" disabled={dailyLoading || dailySaving || !dailyTitle.trim() || !dailyDescription.trim() || !dailyGoal.trim()}>
             <Save size={18} />
             {dailySaving ? "保存中" : "保存并重置日赛"}
+          </button>
+        </form>
+      </section>
+
+      <section className="admin-subsection">
+        <div className="section-heading">
+          <h3>竞速主挑战</h3>
+          <button className="icon-text-button" onClick={loadSpeedrunMainChallenge} disabled={speedrunChallengeLoading || speedrunChallengeSaving}>
+            <RefreshCcw size={16} />
+            {speedrunChallengeLoading ? "读取中" : "刷新"}
+          </button>
+        </div>
+        <article className="admin-speedrun-challenge-card">
+          <strong>
+            {speedrunMainChallenge?.object
+              ? `${speedrunMainChallenge.object.emoji} ${speedrunMainChallenge.object.name}`
+              : speedrunMainChallenge?.detail ?? "尚未读取"}
+          </strong>
+          <span>当前 ID：{speedrunMainChallenge?.object_id ?? "未设置"}</span>
+        </article>
+        <form className="admin-daily-form" onSubmit={saveSpeedrunMainChallenge}>
+          <label>
+            主挑战对象 ID
+            <input
+              inputMode="numeric"
+              value={speedrunMainChallengeInput}
+              onChange={(event) => setSpeedrunMainChallengeInput(event.target.value)}
+              disabled={speedrunChallengeLoading || speedrunChallengeSaving}
+              required
+            />
+          </label>
+          <button className="primary-button" disabled={speedrunChallengeLoading || speedrunChallengeSaving || !speedrunMainChallengeInput.trim()}>
+            <Save size={18} />
+            {speedrunChallengeSaving ? "保存中" : "保存主挑战"}
           </button>
         </form>
       </section>

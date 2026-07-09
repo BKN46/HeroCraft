@@ -3,19 +3,20 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import { siQq } from "simple-icons";
 import { useGameStore } from "../gameStore";
 import { CraftPanel } from "../features/craft/CraftPanel";
+import { SpeedrunPanel } from "../features/speedrun/SpeedrunPanel";
 import { PlazaPanel } from "../features/plaza/PlazaPanel";
+import { BountyPanel } from "../features/bounties/BountyPanel";
 import { WishingLampPanel } from "../features/lamp/WishingLampPanel";
 import { LoadoutPanel } from "../features/loadouts/LoadoutPanel";
 import { BattlePanel } from "../features/battle/BattlePanel";
 import { DailyContestPanel } from "../features/daily/DailyContestPanel";
-import { LeaderboardPanel } from "../features/leaderboard/LeaderboardPanel";
 import { SocialPanel } from "../features/social/SocialPanel";
 import { MessagesPanel } from "../features/messages/MessagesPanel";
 import { RedeemPanel } from "../features/redeem/RedeemPanel";
 import { AccountPanel } from "../features/account/AccountPanel";
 import { AdminPanel } from "../features/admin/AdminPanel";
 import { AuthScreen } from "../features/auth/AuthScreen";
-import { DESKTOP_OBJECT_CARD_SCALE_STORAGE_KEY, MOBILE_OBJECT_CARD_SCALE_STORAGE_KEY, eloPairText, formatCompactCountdown, initialStoredScale, type CraftSlotItem, type Tab, useMediaQuery, useNow } from "../shared/common";
+import { DESKTOP_OBJECT_CARD_SCALE_STORAGE_KEY, MOBILE_OBJECT_CARD_SCALE_STORAGE_KEY, formatCompactCountdown, initialStoredScale, type CraftSlotItem, type Tab, useMediaQuery, useNow } from "../shared/common";
 import { navItems } from "./tabs";
 import { useHashTab } from "./useHashTab";
 
@@ -46,7 +47,7 @@ export function AppContent() {
   const [activeTab, setActiveTab] = useHashTab(user?.is_admin);
   const [mobileObjectCardScale, setMobileObjectCardScale] = useState(() => initialStoredScale(MOBILE_OBJECT_CARD_SCALE_STORAGE_KEY));
   const [desktopObjectCardScale, setDesktopObjectCardScale] = useState(() => initialStoredScale(DESKTOP_OBJECT_CARD_SCALE_STORAGE_KEY));
-  const [pendingPlazaSlot, setPendingPlazaSlot] = useState<CraftSlotItem | null>(null);
+  const [pendingCraftSlot, setPendingCraftSlot] = useState<CraftSlotItem | null>(null);
   const now = useNow();
   const isNarrowViewport = useMediaQuery("(max-width: 860px)");
   const staminaRefreshAtRef = useRef<number | null>(null);
@@ -99,8 +100,24 @@ export function AppContent() {
         objects={objects}
         user={user}
         onSetCraftSlot={(slot) => {
-          setPendingPlazaSlot(slot);
+          setPendingCraftSlot(slot);
           setActiveTab("craft");
+        }}
+        onToast={notify}
+      />
+    );
+  } else if (activeTab === "bounties") {
+    sidePanel = (
+      <BountyPanel
+        objects={objects}
+        user={user}
+        onSetCraftSlot={(slot) => {
+          setPendingCraftSlot(slot);
+          setActiveTab("craft");
+        }}
+        onUserPatched={patchCurrentUser}
+        onUserRefresh={async () => {
+          await refreshUser({ suppressRecoverableError: true });
         }}
         onToast={notify}
       />
@@ -145,8 +162,6 @@ export function AppContent() {
     );
   } else if (activeTab === "daily") {
     sidePanel = <DailyContestPanel objects={objects} onToast={notify} />;
-  } else if (activeTab === "leaderboard") {
-    sidePanel = <LeaderboardPanel />;
   } else if (activeTab === "social") {
     sidePanel = (
       <SocialPanel
@@ -184,7 +199,7 @@ export function AppContent() {
         onUserChanged={setCurrentUser}
         onObjectsReset={async (nextUser) => {
           setCurrentUser(nextUser);
-          setPendingPlazaSlot(null);
+          setPendingCraftSlot(null);
           await replaceObjects([]);
           setObjectCategories([]);
           await Promise.all([
@@ -221,7 +236,7 @@ export function AppContent() {
           <div className="brand-mark">HC</div>
           <div className="brand-copy">
             <h1>HeroCraft</h1>
-            <p>{user.nickname} · {eloPairText(user, "现实")}</p>
+            <p>{user.nickname}</p>
           </div>
         </div>
         <div className="top-actions">
@@ -273,23 +288,33 @@ export function AppContent() {
 
       <main className={showMobileFeaturePage ? "workspace mobile-workspace" : "workspace"}>
         <div className={showMobileFeaturePage ? "craft-panel-preserve mobile-hidden" : "craft-panel-preserve"}>
-          <CraftPanel
-            active={!showMobileFeaturePage}
-            user={user}
-            objects={objects}
-            objectCategories={objectCategories}
-            onObjectsChanged={replaceObjects}
-            onObjectCategoriesChanged={setObjectCategories}
-            onObjectCategoriesRefresh={loadObjectCategories}
-            onUserChanged={refreshUser}
-            onLoadoutsRefresh={loadLoadouts}
-            onToast={notify}
-            isNarrowViewport={isNarrowViewport}
-            objectCardScale={activeObjectCardScale}
-            pendingPlazaSlot={pendingPlazaSlot}
-            onPendingPlazaSlotConsumed={() => setPendingPlazaSlot(null)}
-            sidePanel={activeTab === "craft" || showMobileFeaturePage ? null : sidePanel}
-          />
+          {activeTab === "speedrun" ? (
+            <SpeedrunPanel
+              user={user}
+              objects={objects}
+              onObjectsChanged={replaceObjects}
+              onUserChanged={refreshUser}
+              onToast={notify}
+            />
+          ) : (
+            <CraftPanel
+              active={!showMobileFeaturePage}
+              user={user}
+              objects={objects}
+              objectCategories={objectCategories}
+              onObjectsChanged={replaceObjects}
+              onObjectCategoriesChanged={setObjectCategories}
+              onObjectCategoriesRefresh={loadObjectCategories}
+              onUserChanged={refreshUser}
+              onLoadoutsRefresh={loadLoadouts}
+              onToast={notify}
+              isNarrowViewport={isNarrowViewport}
+              objectCardScale={activeObjectCardScale}
+              pendingCraftSlot={pendingCraftSlot}
+              onPendingCraftSlotConsumed={() => setPendingCraftSlot(null)}
+              sidePanel={activeTab === "craft" || showMobileFeaturePage ? null : sidePanel}
+            />
+          )}
         </div>
         {showMobileFeaturePage && (
           <section className="mobile-feature-page" aria-label="功能页面">

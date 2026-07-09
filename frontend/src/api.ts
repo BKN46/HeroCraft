@@ -1,7 +1,13 @@
 import type {
   Battle,
+  BattleScene,
   BattleMode,
   BattlePaymentMethod,
+  Bounty,
+  BountyListResponse,
+  BountyMineResponse,
+  BountyStatus,
+  BountySubmitResponse,
   CraftIngredientSource,
   CraftOperation,
   CraftFailureListResponse,
@@ -19,14 +25,13 @@ import type {
   AdminRecipe,
   AdminRecipeCreatePayload,
   AdminCodeBatch,
+  AdminSpeedrunMainChallengeResponse,
   AdminAuditListResponse,
   AdminMetrics,
   AdminPlayerListResponse,
   AdminCraftPathResponse,
   AutoObjectCategoryResponse,
   GameObject,
-  LeaderboardEntry,
-  LeaderboardResponse,
   Loadout,
   LoadoutMember,
   Message,
@@ -37,7 +42,12 @@ import type {
   ObjectListResponse,
   PlazaDisplayListResponse,
   PlazaStatus,
-  RankedBackground,
+  SceneLeaderboardResponse,
+  SpeedrunBootstrapResponse,
+  SpeedrunCraftResponse,
+  SpeedrunLeaderboardResponse,
+  SpeedrunRecord,
+  SpeedrunSubmitResponse,
   User,
   WalletExchangeResponse,
   WalletExchangeTarget,
@@ -206,7 +216,44 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ ingredient_sources: ingredientSources, operation })
     }, options),
+  speedrunBootstrap: (options?: ApiRequestOptions) => request<SpeedrunBootstrapResponse>("/speedruns/bootstrap", {}, options),
+  speedrunCraft: (
+    payload: {
+      step_index: number;
+      inventory_object_ids: number[];
+      previous_step_token?: string | null;
+      ingredient_ids: number[];
+      operation: CraftOperation;
+    },
+    options?: ApiRequestOptions
+  ) =>
+    request<SpeedrunCraftResponse>("/speedruns/craft", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }, options),
+  submitSpeedrun: (result_object_id: number, tokens: string[], options?: ApiRequestOptions) =>
+    request<SpeedrunSubmitResponse>("/speedruns/submit", {
+      method: "POST",
+      body: JSON.stringify({ result_object_id, steps: tokens.map((token) => ({ token })) })
+    }, options),
+  speedrunLeaderboard: (limit = 10, options?: ApiRequestOptions) =>
+    request<SpeedrunLeaderboardResponse>(`/speedruns/leaderboard?limit=${limit}`, {}, options),
+  speedrunRecord: (recordId: number, options?: ApiRequestOptions) =>
+    request<SpeedrunRecord>(`/speedruns/records/${recordId}`, {}, options),
   craftFailures: (options?: ApiRequestOptions) => request<CraftFailureListResponse>("/craft/failures", {}, options),
+  bountyStatus: (options?: ApiRequestOptions) => request<BountyStatus>("/bounties/status", {}, options),
+  bounties: (params = "", options?: ApiRequestOptions) => request<BountyListResponse>(`/bounties${params}`, {}, options),
+  myBounties: (params = "", options?: ApiRequestOptions) => request<BountyMineResponse>(`/bounties/mine${params}`, {}, options),
+  createBounty: (target_names: string[], reward_diamonds: number, options?: ApiRequestOptions) =>
+    request<Bounty>("/bounties", {
+      method: "POST",
+      body: JSON.stringify({ target_names, reward_diamonds })
+    }, options),
+  submitBounty: (bountyId: number, object_id: number, options?: ApiRequestOptions) =>
+    request<BountySubmitResponse>(`/bounties/${bountyId}/submit`, {
+      method: "POST",
+      body: JSON.stringify({ object_id })
+    }, options),
   plazaStatus: (options?: ApiRequestOptions) => request<PlazaStatus>("/plaza/status", {}, options),
   plazaDisplays: (params = "", options?: ApiRequestOptions) => request<PlazaDisplayListResponse>(`/plaza/displays${params}`, {}, options),
   setPlazaDisplay: (object_id: number, options?: ApiRequestOptions) =>
@@ -221,27 +268,26 @@ export const api = {
       method: "DELETE"
     }, options),
   loadouts: (options?: ApiRequestOptions) => request<Loadout[]>("/loadouts", {}, options),
-  saveLoadout: (mode: BattleMode, members: LoadoutMember[], options?: ApiRequestOptions) =>
+  battleScenes: (options?: ApiRequestOptions) => request<BattleScene[]>("/battle-scenes", {}, options),
+  sceneLeaderboard: (sceneId: string, options?: ApiRequestOptions) =>
+    request<SceneLeaderboardResponse>(`/battle-scenes/${encodeURIComponent(sceneId)}/leaderboard`, {}, options),
+  saveLoadout: (mode: BattleMode, scene_id: string, members: LoadoutMember[], options?: ApiRequestOptions) =>
     request<Loadout>(`/loadouts/${mode}`, {
       method: "PUT",
-      body: JSON.stringify({ members })
+      body: JSON.stringify({ scene_id, members })
     }, options),
-  startBattle: (mode: BattleMode, battle_type: "ranked" | "casual", options?: ApiRequestOptions) =>
+  startBattle: (mode: BattleMode, scene_id: string, options?: ApiRequestOptions) =>
     request<Battle>("/battles/match", {
       method: "POST",
-      body: JSON.stringify({ mode, battle_type })
+      body: JSON.stringify({ mode, scene_id })
     }, options),
-  friendBattle: (friend_id: number, mode: BattleMode, payment_method: BattlePaymentMethod = "chance", options?: ApiRequestOptions) =>
+  friendBattle: (friend_id: number, mode: BattleMode, scene_id: string, payment_method: BattlePaymentMethod = "chance", options?: ApiRequestOptions) =>
     request<Battle>("/battles/friend", {
       method: "POST",
-      body: JSON.stringify({ friend_id, mode, payment_method })
+      body: JSON.stringify({ friend_id, mode, scene_id, payment_method })
     }, options),
   battles: (options?: ApiRequestOptions) => request<Battle[]>("/battles/mine", {}, options),
   battleDetail: (battleId: number, options?: ApiRequestOptions) => request<Battle>(`/battles/${battleId}`, {}, options),
-  leaderboard: (mode: BattleMode, background: RankedBackground = "现实", options?: ApiRequestOptions) =>
-    request<LeaderboardEntry[]>(`/leaderboard/${mode}?background=${encodeURIComponent(background)}`, {}, options),
-  leaderboardSnapshot: (mode: BattleMode, background: RankedBackground = "现实", options?: ApiRequestOptions) =>
-    request<LeaderboardResponse>(`/leaderboard/${mode}/snapshot?background=${encodeURIComponent(background)}`, {}, options),
   dailyContestToday: (options?: ApiRequestOptions) =>
     request<DailyContestTodayResponse>("/daily-contest/today", {}, options),
   submitDailyContest: (object_id: number, options?: ApiRequestOptions) =>
@@ -322,6 +368,13 @@ export const api = {
     request<AdminDailyContestUpdateResponse>("/admin/daily-contest/today", {
       method: "PATCH",
       body: JSON.stringify(payload)
+    }, options),
+  adminSpeedrunMainChallenge: (options?: ApiRequestOptions) =>
+    request<AdminSpeedrunMainChallengeResponse>("/admin/speedruns/main-challenge", {}, options),
+  adminUpdateSpeedrunMainChallenge: (object_id: number, options?: ApiRequestOptions) =>
+    request<AdminSpeedrunMainChallengeResponse>("/admin/speedruns/main-challenge", {
+      method: "PATCH",
+      body: JSON.stringify({ object_id })
     }, options),
   adminPlayers: (params = "", options?: ApiRequestOptions) => request<AdminPlayerListResponse>(`/admin/players${params}`, {}, options),
   adminObjects: (params = "", options?: ApiRequestOptions) => request<AdminObjectListResponse>(`/admin/objects${params}`, {}, options),

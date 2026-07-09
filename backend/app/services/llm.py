@@ -476,6 +476,21 @@ class LLMEquipmentEnrichmentResult(BaseModel):
             validate_no_china_sensitive_political_content(item.weakness, "weakness")
 
 
+class LLMLoadoutReviewResult(BaseModel):
+    approved: bool
+    reason: str = Field(min_length=1, max_length=240)
+
+    def validate_for_game(self) -> None:
+        self.reason = validate_simplified_chinese_text(
+            self.reason,
+            "loadout_review_reason",
+            required=True,
+            allow_english_proper_nouns=True,
+        ) or ""
+        validate_no_disallowed_adult_content(self.reason, "loadout_review_reason")
+        validate_no_china_sensitive_political_content(self.reason, "loadout_review_reason")
+
+
 class LLMBalanceDecision(BaseModel):
     target_key: str = Field(min_length=1, max_length=160)
     decision: BalanceDecisionKind
@@ -535,6 +550,7 @@ class TimedResult:
         | LLMDailyContestJudgment
         | LLMObjectCategoryResult
         | LLMEquipmentEnrichmentResult
+        | LLMLoadoutReviewResult
         | LLMBalanceReviewResult
         | LLMWishResult
     )
@@ -971,6 +987,172 @@ async def generate_equipment_enrichment(
             latency_ms=latency_ms,
         )
     raise RuntimeError(f"LLM equipment enrichment failed after retries: {_error_message(last_error)}")
+
+
+def _mock_loadout_review(scene: dict[str, Any], snapshot: dict[str, Any]) -> LLMLoadoutReviewResult:
+    member_count = len(snapshot.get("members", []))
+    title = str(scene.get("title") or "指定场景")
+    return LLMLoadoutReviewResult(
+        approved=True,
+        reason=f"模拟审核通过：{member_count}名成员与{title}按测试规则视为匹配。",
+    )
+
+
+def build_loadout_review_prompt(scene: dict[str, Any], snapshot: dict[str, Any]) -> str:
+    return json.dumps(
+        {
+            "task": "HeroCraft 场景阵容严格审核",
+            "scene": scene,
+            "loadout": snapshot,
+            "rules": [
+                CHINA_MODERN_POLITICAL_HISTORY_BAN,
+                "你必须严格判断每个出战生物和每件装备是否能在该精确场景中成立。",
+                "严格场景不是宽泛背景池。对象必须符合该场景的时代、地域、技术水平、世界观、物理规则、组织资源和叙事边界。",
+                "装备与生物都必须逐项审核；只要任一关键生物或装备明显不符合场景，就必须拒绝整个阵容。",
+                "不要因为对象描述强大就放行。跨时代、跨世界观、超技术、神话、魔法、虚构角色、现实不存在装备必须被拒绝，除非 scene.review_rules 明确允许。",
+                "如果对象只是在边缘合理，必须在 reason 中说明成立条件；如果拒绝，reason 要点名最关键的不匹配对象和原因。",
+                "只输出 JSON，不要输出 Markdown。",
+            ],
+            "schema": {
+                "approved": "布尔值，全部严格符合场景才为 true",
+                "reason": "1 到 240 个中文字符，说明通过或拒绝原因",
+            },
+        },
+        ensure_ascii=False,
+    )
+
+
+async def review_loadout_for_scene(
+    scene: dict[str, Any],
+    snapshot: dict[str, Any],
+    *,
+    user_id: int | None = None,
+    source: str = "player",
+    context: dict[str, Any] | None = None,
+) -> TimedResult:
+    increment("llm.loadout_review.calls")
+    start = time.perf_counter()
+    model = settings.llm_model
+    usage_context = {
+        "scene_id": scene.get("id"),
+        "mode": snapshot.get("mode"),
+        "member_count": len(snapshot.get("members", [])),
+        **(context or {}),
+    }
+    if settings.llm_mock:
+        result = _mock_loadout_review(scene, snapshot)
+        result.validate_for_game()
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        usage = zero_usage()
+        _record_llm_attempt(
+            feature="loadout_review",
+            model=model,
+            status="success",
+            source=source,
+            user_id=user_id,
+            is_mock=True,
+            usage=usage,
+            latency_ms=latency_ms,
+            context=usage_context,
+        )
+        observe("llm.loadout_review_ms", latency_ms)
+        log_event(
+            logging.INFO,
+            "llm.loadout_review_success",
+            mock=True,
+            model=model,
+            approved=result.approved,
+            scene_id=scene.get("id"),
+            latency_ms=latency_ms,
+            **_safe_usage_fields(usage),
+        )
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=latency_ms, usage=usage)
+
+    prompt = build_loadout_review_prompt(scene, snapshot)
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        usage: LLMTokenUsage | None = None
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                response = await client.post(
+                    f"{settings.deepseek_base_url.rstrip('/')}/chat/completions",
+                    headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
+                    json={
+                        "model": settings.llm_model,
+                        "messages": [
+                            {"role": "system", "content": f"你是严格的游戏场景阵容审核员，并且只输出严格 JSON。{STRICT_JSON_SYSTEM_PROMPT}"},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+                response.raise_for_status()
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
+            result = LLMLoadoutReviewResult.model_validate_json(content)
+            result.validate_for_game()
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="loadout_review",
+                model=model,
+                status="success",
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                context=usage_context,
+            )
+            observe("llm.loadout_review_ms", latency_ms)
+            log_event(
+                logging.INFO,
+                "llm.loadout_review_success",
+                mock=False,
+                model=model,
+                attempt=attempt,
+                approved=result.approved,
+                scene_id=scene.get("id"),
+                latency_ms=latency_ms,
+                **_safe_usage_fields(usage),
+            )
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms, usage=usage)
+        except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
+            last_error = exc
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="loadout_review",
+                model=model,
+                status=_llm_attempt_status(exc),
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=exc,
+                context=usage_context,
+            )
+            log_event(
+                logging.WARNING,
+                "llm.loadout_review_attempt_failed",
+                model=model,
+                attempt=attempt,
+                scene_id=scene.get("id"),
+                error_type=type(exc).__name__,
+                failure_reason=_error_message(exc),
+                **_safe_usage_fields(usage),
+            )
+    increment("llm.loadout_review.failures")
+    latency_ms = int((time.perf_counter() - start) * 1000)
+    observe("llm.loadout_review_ms", latency_ms)
+    if last_error is not None:
+        log_exception_event(
+            "llm.loadout_review_failed",
+            last_error,
+            scene_id=scene.get("id"),
+            latency_ms=latency_ms,
+        )
+    raise RuntimeError(f"LLM loadout review failed after retries: {_error_message(last_error)}")
 
 
 def _trivial_failure(a: GameObject, b: GameObject) -> LLMObjectResult:
@@ -1629,11 +1811,18 @@ def _snapshot_pool(attacker: dict[str, Any], defender: dict[str, Any]) -> str:
 def _mock_battle_result(attacker: dict[str, Any], defender: dict[str, Any]) -> LLMBattleResult:
     left = json.dumps(attacker, ensure_ascii=False, sort_keys=True)
     right = json.dumps(defender, ensure_ascii=False, sort_keys=True)
-    pool = _snapshot_pool(attacker, defender)
-    environments = MOCK_BATTLE_ENVIRONMENTS_BY_POOL[pool]
-    weathers = MOCK_BATTLE_WEATHERS_BY_POOL[pool]
-    environment = environments[_stable_index([left, right, pool, "environment"], len(environments))]
-    weather = weathers[_stable_index([left, right, pool, "weather"], len(weathers))]
+    scene = attacker.get("scene") or defender.get("scene") or {}
+    strict_scene = isinstance(scene, dict) and scene.get("kind") == "strict"
+    if strict_scene:
+        pool = str(attacker.get("battle_pool") or defender.get("battle_pool") or "现实")
+        environment = str(scene.get("title") or "指定场景")[:40]
+        weather = "场景固定态势"
+    else:
+        pool = _snapshot_pool(attacker, defender)
+        environments = MOCK_BATTLE_ENVIRONMENTS_BY_POOL[pool]
+        weathers = MOCK_BATTLE_WEATHERS_BY_POOL[pool]
+        environment = environments[_stable_index([left, right, pool, "environment"], len(environments))]
+        weather = weathers[_stable_index([left, right, pool, "weather"], len(weathers))]
     score = _stable_index([left, right, environment, weather], 100)
     if 45 <= score <= 54:
         winner = "draw"
@@ -1690,13 +1879,14 @@ def build_battle_prompt(
             "defender": defender,
             "rules": [
                 CHINA_MODERN_POLITICAL_HISTORY_BAN,
-                "先根据双方 battle_pool、角色画风、装备画风和可用性，生成一个具体战场 environment 与天气/态势 weather；不要从固定列表抽取，必须贴合双方画风但不能偏袒任一方。",
+                "如果双方 snapshot 中包含 scene 且 scene.kind=strict，战斗必须发生在该精确场景内，environment 必须使用该场景标题或其内部具体地点，不得另造无关战场。",
+                "如果是休闲模式或没有严格 scene，先根据双方 battle_pool、角色画风、装备画风和可用性，生成一个具体战场 environment 与天气/态势 weather；不要从固定列表抽取，必须贴合双方画风但不能偏袒任一方。",
                 "装备必须按使用者的形态、体型、知识、训练、感知方式、可操作器官、能源、弹药、维护、授权、载具条件、战斗背景、环境与天气判断可用性。",
                 "必须先逐件判断关键装备可用性：full 表示完整发挥，limited 表示只能作为普通器物、象征物、笨重材料或有限效果，invalid 表示无法启动/无法操作/场景不成立。",
                 "如果使用者或场景不能满足装备的明确前置条件，装备应无效或大幅折损；不要让不合适装备按完整设定生效。",
+                "严格场景阵容已在保存时审核过，但战斗裁决仍必须遵守 scene.review_rules 和 scene.description，不得让对象脱离该场景边界发挥。",
                 "背景等级为 现实 < 历史 < 幻想 < 神话。跨越背景时必须降权：现实或历史池中，幻想、神话、超科幻、因果律、星际火力和终极概念装备只能作为有限象征、材料、普通器物或失效物发挥，不能凭魔法、神力、因果律、传说设定、反物质、恒星、黑洞、奇点、歼星、黑暗森林、多元宇宙等设定直接获胜。",
                 "幻想池中也不得让神话级、全能级、终焉级装备或生物无条件碾压；只有使用者、背景与场景能合理承载时才可部分发挥，否则必须折损。",
-                "如果任一成员包含 balance_adjustments，这些内容是当前版本的平衡约束；必须作为条件、代价、克制或效果折损处理，不得被原始对象设定覆盖。",
                 "普通现实或历史装备如果形态和条件匹配，可以发挥合理效用；限制重点是使用条件和背景压制，不是随意否定所有装备。",
                 "如果双方关键优势和限制抵消，或战斗条件不足以支持任一方明确取胜，可以判定平局。",
                 "战报应具体描述关键装备是 full、limited 还是 invalid，对应原因、环境影响与胜负转折；避免秒杀、绝对、无视、必然碾压等不受约束的表述；不得超过 500 个中文字符。",

@@ -53,30 +53,17 @@ http://localhost:8000/docs
 
 后端启动时会创建后台调度器，默认任务：
 
-- 每 10 分钟刷新 Solo/小队排行榜缓存。
-- 每小时执行当前赛季维护，归档旧 active 赛季并在需要时重置 ELO。
+- 每 10 分钟刷新各战斗场景匹配胜场 TOP10 缓存。
 - 每 30 分钟执行 bitmap/发现事件与 recipe cache/SQLite 一致性检查。
-- 每 6 小时分析过去 6 小时有 ELO 的排位战斗，筛选高胜率生物、装备和生物+装备配置，并通过 LLM 写入可过期平衡备注或重复命中后的对象字段收紧。
+
+旧 ELO/赛季/自动平衡数据库结构保留历史兼容，但不再注册排行榜、赛季维护或自动平衡后台任务，战斗快照也不再注入平衡备注。
 
 可通过环境变量调整：
 
 ```bash
 HEROCRAFT_BACKGROUND_TASKS_ENABLED=true
-HEROCRAFT_LEADERBOARD_REFRESH_INTERVAL_SECONDS=600
-HEROCRAFT_SEASON_MAINTENANCE_INTERVAL_SECONDS=3600
+HEROCRAFT_SCENE_LEADERBOARD_REFRESH_INTERVAL_SECONDS=600
 HEROCRAFT_CONSISTENCY_CHECK_INTERVAL_SECONDS=1800
-HEROCRAFT_RANKED_REMATCH_COOLDOWN_SECONDS=1800
-HEROCRAFT_AUTO_BALANCE_ENABLED=true
-HEROCRAFT_AUTO_BALANCE_INTERVAL_SECONDS=21600
-HEROCRAFT_AUTO_BALANCE_WINDOW_SECONDS=21600
-HEROCRAFT_AUTO_BALANCE_MIN_APPEARANCES=8
-HEROCRAFT_AUTO_BALANCE_MIN_DISTINCT_OPPONENTS=4
-HEROCRAFT_AUTO_BALANCE_WIN_RATE_THRESHOLD=0.75
-HEROCRAFT_AUTO_BALANCE_MAX_CANDIDATES=30
-HEROCRAFT_AUTO_BALANCE_MAX_ADJUSTMENTS=10
-HEROCRAFT_AUTO_BALANCE_NOTE_TTL_SECONDS=259200
-HEROCRAFT_AUTO_BALANCE_ESCALATION_FLAGS=3
-HEROCRAFT_AUTO_BALANCE_OBJECT_COOLDOWN_SECONDS=604800
 HEROCRAFT_LOG_LEVEL=INFO
 HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true
 ```
@@ -141,6 +128,9 @@ curl -i http://127.0.0.1:36024/api/plaza/status
 - IndexedDB `client_schema_version` 应为 2，旧 v1 本地对象缓存升级后仍可见。
 - 合成失败后，只在合成结果区显示当前失败原因；前端不展示失败组合历史。
 - 销毁非初始对象后顶部许愿值应增加；神灯页 `#/lamp` 在余额不足时禁用许愿，余额足够时成功结果应加入对象库并显示扭曲说明。
+- 阵容页切换严格场景时保存按钮显示“审核并保存”，不合场景的生物或装备应展示 LLM 拒绝原因；休闲场景保存不触发审核。
+- 战斗页应只有场景选择和 Solo/小队选择，不再显示竞技/ELO入口；胜利后结果页和顶部余额应体现许愿值 +1，好友切磋不增加许愿值。
+- 战斗页同屏显示当前场景胜场 TOP10 和更新时间；榜单只统计匹配战胜利，好友战不计入。
 
 ## 回归
 
@@ -277,13 +267,13 @@ python tools/object_cluster_map.py \
 当前 smoke 测试覆盖：
 
 - 注册后获得水、火、土、风。
-- 账号对象进度重置会回到水、火、土、风，清空分类/偏好/广场展示/阵容，并保留体力、对战次数、ELO、钻石和同步次数。
+- 账号对象进度重置会回到水、火、土、风，清空分类/偏好/广场展示/阵容，并保留体力、对战次数、钻石、许愿值和同步次数；旧 ELO 字段仅在数据库中历史保留。
 - 注册会初始化最后登录时间，登录会刷新最后登录时间，管理员玩家摘要可查看该字段。
 - A+B 与 B+A 命中同一合成结果。
 - 缓存命中不重新生成新对象。
 - 合成出装备与生物后保存 Solo 阵容。
-- 两个玩家异步竞技战斗并更新 ELO；竞技匹配短时间内不重复同模式同背景池对手，休闲匹配不受该冷却影响。
-- 当前赛季榜单快照、管理员手动刷新、旧赛季归档与 ELO 重置。
+- 两个玩家可按场景异步匹配战斗；严格场景要求双方同场景同模式阵容审核通过，休闲场景继续按背景池匹配。
+- 旧排行榜与赛季接口下线；场景胜场榜只统计匹配战胜利，好友战不计入。
 - 管理员运营概览、合成数据库搜索、对象搜索/手动编辑、配方标记失败、重新生成并同步缓存。
 - 彩蛋对象从 `backend/app/data/easter_egg_objects.json` 启动加载，也可通过 `HEROCRAFT_EASTER_EGG_OBJECTS_PATH` 指向外部 JSON；JSON 是彩蛋事实源，重启会覆盖同 key 或同名同类型对象字段。彩蛋只通过管理员手工配方或后台发放进入玩家资产。
 - 管理员可手动新增/修改配方并立即同步 recipe cache；可给玩家发放已有未封禁对象，发放会写 bitmap、发现记录 `admin_grant` 和审计，且不受对象库容量上限限制。
@@ -295,10 +285,10 @@ python tools/object_cluster_map.py \
 - 管理员运行指标快照，包括 HTTP 状态段、LLM 调用、LLM token 用量聚合、合成缓存、战斗计数和 DB 连接池状态。
 - 战斗前会检查封禁对象，并对明显低估的生物背景执行自动纠偏，写入 `battle_background_correction` 审计；参战旧装备如果缺背景/特长/弱点，会先补齐并写入 `equipment_enrichment` 审计，装备快照随后会高置信重推 `inferred_background` 进入降权判定。
 - 幻想生物若呈现宇宙法则、因果命运、创世灭世、无限全能等神话级尺度，会在生成校验或战斗前纠偏中归入神话池；历史数据可用神话级尺度归池工具批量处理。
-- 自动平衡任务会排除双方同时出现的镜像目标，避免同生物/装备/配置互打稀释胜率；active 且未过期的 `battle_balance_adjustments` 会注入后续战斗 snapshot，LLM 判斗必须按当前版本平衡约束处理。
-- 战斗环境/天气由战斗 LLM 按双方阵容画风生成；mock 模式使用确定性环境/天气。
-- 休闲战斗不改变 ELO，战斗 LLM 判定失败会回滚次数扣减与战斗写入；战斗可判平局，平局 `winner_user_id` 为空，竞技平局按 0.5 分结算 ELO 且不发战利品；战斗前背景纠偏属于审查结果，会保留审计和对象背景更新。
-- 同一玩家参与的战斗写入会按用户 ID 加锁串行化，防止并发发起时重复消耗或 ELO 覆盖。
+- 自动平衡任务停用；新战斗快照不包含 `battle_balance_adjustments`。
+- 严格场景固定使用所选场景，休闲战斗环境/天气由战斗 LLM 按双方阵容画风生成；mock 模式使用确定性环境/天气。
+- 匹配战胜利方同事务获得 1 点许愿值；平局 `winner_user_id` 为空且不发许愿值，好友切磋也不发。
+- 同一玩家参与的战斗写入会按用户 ID 加锁串行化，防止并发发起时重复消耗或许愿值覆盖。
 - 对象 ID 必须保持 1 到 2,000,000 范围内连续；一致性检查发现 ID 缺口或越界会失败。
 - 并发相同合成只允许一次 LLM 生成；SQLite 提交成功后才刷新内存配方缓存。
 - 手动同步只在 `page=1` 计数，每日限 2 次；分页同步能覆盖大对象库。
@@ -307,16 +297,16 @@ python tools/object_cluster_map.py \
 
 - LLM 合成/战斗 schema、动态战斗环境、装备降权、内容边界与对象审查规则。
 - 合成配方 key 规范化和 recipe cache 加载。
-- ELO 差值计算。
+- 旧 ELO 差值 helper（仅历史兼容）。
 - 运营查询相关模型索引声明。
 - 每日战斗/同步次数重置。
 - bitmap set/has、重复设置、发现 ID 解析和范围校验。
 - 前端 IndexedDB 对象缓存、全量替换、meta 读写和发现数据导出。
 - 前端对象类型/名称筛选与 Solo/小队阵容合法性规则。
 
-## 自动平衡排障
+## 历史自动平衡数据排障
 
-自动平衡只统计有 ELO 的排位战斗；休闲、好友、神话池无 ELO 战斗不会进入候选。候选触发后会对相关生物/装备做高置信背景纠偏，现代/现役/近现代现实装备归 `现实`，幻想/神话装备会提升到对应背景，但装备仍不参与阵容/ELO 池匹配。LLM 失败会写 `auto_balance_review_failed` 审计并跳过本轮，不影响战斗服务。
+自动平衡任务已停用，不再分析新战斗，也不会把 `battle_balance_adjustments` 注入战斗快照。下列查询只用于排查旧数据或手工回滚历史自动平衡写入。
 
 ```sql
 -- 查看当前生效的平衡备注
@@ -345,7 +335,7 @@ set status = 'disabled', updated_at = now()
 where target_key = 'creature:123';
 ```
 
-对象字段自动收紧只会改 `objects.specialty` 和 `objects.weakness`。如需回滚，从 `auto_balance_object_adjust` 审计的 `old_specialty`/`old_weakness` 恢复对应对象，并将该 `target_key` 的 `status` 改为 `disabled` 或把 `expires_at` 调到过去。背景纠偏只改 `objects.background`；如需回滚，从 `auto_balance_background_correction` 审计的 `old_background` 恢复对应对象。
+历史对象字段自动收紧只会改 `objects.specialty` 和 `objects.weakness`。如需回滚，从 `auto_balance_object_adjust` 审计的 `old_specialty`/`old_weakness` 恢复对应对象，并将该 `target_key` 的 `status` 改为 `disabled` 或把 `expires_at` 调到过去。历史背景纠偏只改 `objects.background`；如需回滚，从 `auto_balance_background_correction` 审计的 `old_background` 恢复对应对象。
 
 ## 数据库连接池排障
 

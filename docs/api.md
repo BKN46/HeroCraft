@@ -12,7 +12,7 @@
 - `GET /auth/me`：当前用户；用户字段包含普通体力 `stamina/stamina_max/stamina_next_recovery_at`，以及满体后自然恢复写入的休息储备 `stamina_reserve/stamina_reserve_max/stamina_reserve_next_recovery_at`，还包含 `craft_category_inheritance_enabled` 合成分类继承偏好和 `wish_points` 许愿值。
 - `PATCH /auth/profile`：更新账号资料/偏好。请求体支持可选 `nickname` 和 `craft_category_inheritance_enabled`；传入昵称时同样执行昵称内容安全拦截和唯一性校验，传入分类继承偏好时保存布尔值。
 - `PATCH /auth/password`：修改密码。
-- `POST /auth/reset-objects`：重置当前玩家对象进度，清空额外解锁、对象分类/偏好、广场展示和阵容后重新发放水、火、土、风；体力、对战次数、ELO、钻石、账号资料和历史记录不变，返回 `{ user }`。
+- `POST /auth/reset-objects`：重置当前玩家对象进度，清空额外解锁、对象分类/偏好、广场展示和阵容后重新发放水、火、土、风；体力、对战次数、钻石、许愿值、账号资料和历史记录不变，返回 `{ user }`。
 
 ## 对象与同步
 
@@ -25,12 +25,21 @@
 - `GET /object-preferences`：读取当前玩家保存到服务器的对象库收纳信息，包含 `category_tab_order`、`object_order` 与 `object_groups`。
 - `PUT /object-preferences`：上传当前玩家对象库收纳信息；服务端会清理非法 tab、非本人分类、未发现对象 ID、重复项、非法收纳组和少于 2 个成员的组。
 - `GET /sync/pull`：手动分页同步，每天首个 page=1 调用计数，限 2 次。
-- 对象响应字段包含 `background`、`specialty`、`weakness`；生物与装备会使用这些字段，装备背景只用于展示、战斗审查和战斗裁决降权，不参与 ELO 池匹配。
+- 对象响应字段包含 `background`、`specialty`、`weakness`；生物与装备会使用这些字段。旧现实/历史/幻想/神话背景池只用于 `casual` 休闲场景匹配；严格场景保存和战斗按场景规则审核。
 - 对象响应字段包含 `source`，取值为 `system`、`llm` 或 `easter_egg`；彩蛋对象由启动 JSON 加载，不会作为未缓存合成的 LLM 输入或 LLM 结果复用对象。
 
 ## 合成
 
 - `POST /craft`：提交两个对象 ID。服务端校验 bitmap、查询全局缓存、未命中时调用 LLM/mock，并写入 recipe cache；若玩家的 `craft_category_inheritance_enabled` 开启且两个材料在当前玩家对象库中拥有共同自定义分类，成功产物会自动增量加入这些共同分类，关闭后只影响后续合成且不删除已有分类。新生成对象的名称、描述、角色简介、特长、弱点和依据说明强烈建议使用自然简体中文或通行中文译名，但服务端不再因为这些字段是英文或中英混合而拒绝；它们仍会拦截无效控制字符、色情/性化内容和中国政治敏感内容。新生成的 `equipment` 与 `creature` 都会带 `background`、`specialty`、`weakness`，装备不需要 `character_summary`。
+- `POST /craft` 带 `ingredient_sources` 时除广场材料外还支持 `source=bounty_temp`。临时悬赏材料必须携带 `bounty_temp_material_id`，且一次合成只能和 1 个自有对象搭配，不能与广场材料或另一个临时材料叠加；只有成功合成会扣 1 次临时使用次数，失败配方、缓存失败和 LLM 错误都不扣次数。
+
+## 竞速
+
+- `GET /speedruns/bootstrap`：返回竞速上限、当前玩家的基础四元素、官方主挑战和主挑战榜。主挑战默认对象 ID 为 `96449`；如果对象不存在或已封禁，返回空对象和可展示说明。
+- `POST /speedruns/craft`：竞速合成。请求体 `{ step_index, inventory_object_ids, previous_step_token, ingredient_ids, operation }`；服务端验证基础四元素起局、签名步骤链、材料属于当前竞速对象清单且不超过 200 步。成功和逻辑失败都会返回 `step_token` 并计入步数；体力不足、满仓、非法链路等错误不计步。竞速成功产物照常进入玩家对象库并受容量限制，发现方式为 `speedrun`。
+- `POST /speedruns/submit`：提交当前局产物。请求体 `{ result_object_id, steps: [{ token }] }`；后端验签并重放步骤链，只允许提交本局成功产出的非基础对象。同一玩家同一对象只保留最低步数，所有有效提交都会累计 `challenge_count`，响应返回本次提交对象的榜单。
+- `GET /speedruns/leaderboard`：读取官方主挑战最少步 TOP10，返回对象、榜单、当前玩家条目、总有效提交次数和挑战人数；排序为 `step_count asc, updated_at asc, id asc`。玩家端不支持通过对象 ID 查询任意竞速榜。
+- `GET /speedruns/records/{record_id}`：读取单条竞速最佳记录和完整合成顺序。
 
 ## 神灯
 
@@ -45,19 +54,24 @@
 - `POST /craft` 带 `ingredient_sources` 时支持广场材料；后端会校验展示记录仍有效、对象未封禁、且不能使用自己的展示对象作为广场材料。
 - 广场每日基础合成次数为 3 次；玩家可在兑换中购买额外广场合成次数，当天第 1/2/3 次购买价格分别为 1000/2000/4000 钻石，之后继续翻倍。
 
+## 悬赏
+
+- `GET /bounties/status`：返回当前玩家今日发布次数、剩余发布次数和仍可使用的临时悬赏材料。
+- `GET /bounties`：分页返回进行中的悬赏，支持 `query` 按目标名搜索。
+- `GET /bounties/mine`：分页返回我发布的悬赏和我完成的悬赏。
+- `POST /bounties`：发布悬赏，请求体 `{ target_names, reward_diamonds }`。每名玩家每天最多发布 1 个悬赏，目标名 1-5 个，发布时直接扣除全额钻石。
+- `POST /bounties/{bounty_id}/submit`：提交对象完成悬赏，请求体 `{ object_id }`。提交者必须拥有该对象，不能提交自己的悬赏；对象名经规范化后必须精确匹配任一目标名。首个有效提交者获得 `floor(reward_diamonds * 0.8)` 钻石，悬赏关闭，发布者获得该对象 3 次临时合成材料使用权。
+
 ## 阵容与战斗
 
-- `GET /loadouts`：获取 Solo/小队阵容。
-- `PUT /loadouts/{mode}`：保存阵容，校验生物/装备类型和发现权限。
-- `POST /battles/match`：异步匹配并战斗，支持 `casual` 与 `ranked`，战斗 LLM 根据双方阵容生成环境/天气并返回摘要、阵容快照、双方昵称、ELO 变化、挑战时间、判定耗时和支付字段；战斗前会拦截封禁对象、纠明显低估的生物背景池，并为参战的旧装备懒加载补齐背景/特长/弱点。装备快照会高置信重推 `inferred_background` 用于裁决降权，但装备不改变阵容/ELO 池；自动平衡候选命中后可持久纠正对象 `background` 并写审计。竞技匹配会避开短时间内同模式同背景池交手过的对手；休闲匹配不受该冷却影响。
-- `POST /battles/friend`：好友切磋。请求体 `{ friend_id, mode, payment_method? }`，`payment_method` 默认为 `chance`，成功后消耗发起方 1 次今日对战次数；传 `diamonds` 时仅限好友战，发起时要求发起方至少 100 钻石，不消耗今日对战次数。钻石挑战成功写入战斗后按本次请求实际 LLM token 总量扣费，公式为 `ceil(total_tokens / 100)` 钻石；费用会汇总同一 `request_id`、同一发起方、`battle` 与 `equipment_enrichment` feature 的 token 流水，单测/服务直调无 `request_id` 时使用 `TimedResult.usage` 兜底。实际费用可让钻石余额变为负数；LLM 失败、校验失败或未写入战斗都不扣费。成功会写 `friend_diamond_challenge_billed` 系统审计。
-- `GET /battles/mine`：战斗日志，返回 `created_at`、`attacker_nickname`、`defender_nickname`、`payment_method`、`diamond_cost`、`llm_total_tokens` 供前端展示挑战时间、对手昵称和钻石挑战费用；平局战斗的 `winner_user_id` 为 `null`。
-- `GET /battles/{battle_id}`：战斗详情，只有参战双方可见，包含双方昵称、双方阵容快照、支付字段与 LLM 审计字段；平局战斗的 `winner_user_id` 为 `null`。
-- `GET /leaderboard/{mode}`：读取最近一次全局刷新的 ELO TOP 100 缓存；普通玩家请求不会触发服务端重算。
-- `GET /leaderboard/{mode}/snapshot`：读取最近一次全局刷新的当前赛季榜单快照，包含更新时间、胜平负场与当前玩家缓存排名；普通玩家请求不会触发服务端重算。
-- `POST /admin/leaderboard/{mode}/refresh`：管理员手动刷新榜单快照。
-- `GET /seasons/current`：当前月赛季。
-- `GET /seasons/standings`：历史赛季归档排名。
+- `GET /battle-scenes`：返回可选战斗场景列表，字段为 `{ id, icon, title, description, kind }`。`kind=strict` 的 13 个具体场景会严格限制阵容背景；`casual` 为休闲场景，只使用旧现实/历史/幻想/神话背景池。
+- `GET /battle-scenes/{scene_id}/leaderboard`：读取该场景匹配战胜场 TOP10 缓存，返回 `{ scene, generated_at, entries, current_player }`。缓存每 10 分钟由后台任务刷新；统计只包含非好友匹配胜利，Solo/小队合并。
+- `GET /loadouts`：返回所有场景和 Solo/小队组合；未保存项返回 `members=[]`。
+- `PUT /loadouts/{mode}`：保存阵容。请求体 `{ scene_id, members }`；`mode` 为 `solo` 或 `team`。休闲场景只做常规生物/装备/发现权限校验。严格场景会先为缺少背景/特长/弱点的装备走补齐流程，再调用 LLM `loadout_review` 审核；审核输入会忽略装备 `background` 与背景推断降权字段，只按装备文本事实和场景规则判断。审核拒绝返回 400，LLM 或结构化失败返回 502，均不保存。
+- `POST /battles/match`：请求体 `{ mode, scene_id }`。竞技模式、ELO 和赛季榜单已下线；传旧 `battle_type=ranked` 会返回 400。严格场景只在同 `scene_id + mode` 且审核通过的阵容中匹配，不使用 ELO、排名、背景池或重复对手冷却；休闲场景继续按双方最高生物背景池匹配。非好友匹配战胜利方同事务获得 1 点许愿值，平局或失败不发；严格场景中挑战方获胜时，还会按旧竞技战利品规则从防守方对象库复制 1 个挑战方未拥有的未封禁对象。
+- `POST /battles/friend`：好友切磋。请求体 `{ friend_id, mode, scene_id, payment_method? }`，双方必须都有同场景同模式阵容；不发许愿值、不计场景榜。`payment_method=chance` 消耗发起方 1 次今日对战次数；`diamonds` 时发起方至少 100 钻石，不消耗今日对战次数，并按本次请求实际 LLM token 总量 `ceil(total_tokens / 100)` 扣钻石。LLM 失败、校验失败或未写入战斗都不扣费。
+- `GET /battles/mine`：战斗日志，返回场景信息、`created_at`、双方昵称、支付字段、`wish_points_awarded`、`trophy` 和阵容快照摘要；平局战斗的 `winner_user_id` 为 `null`。
+- `GET /battles/{battle_id}`：战斗详情，只有参战双方可见，包含双方昵称、双方阵容快照、场景、支付字段、许愿值奖励、战利品结果与 LLM 审计字段；新战斗的 ELO 变化字段固定为 `null`。
 
 ## 好友与消息
 
@@ -91,13 +105,14 @@
 - `DELETE /admin/plaza/displays/{display_id}`：管理员撤下指定广场展示，保留历史广场合成记录并写入审计日志。
 - `PATCH /admin/recipes/{recipe_id}`：管理员手动修改配方结果或标记失败，清空旧 LLM 原始响应/耗时并同步内存 recipe cache。
 - `POST /admin/recipes/{recipe_id}/regenerate`：管理员重新调用 LLM/mock 生成配方结果，并同步内存缓存。
-- `GET /admin/players`：管理员搜索玩家并查看登录名、昵称、ELO、钻石、许愿值、普通体力、休息储备、发现数、战斗数、好友数、最后登录时间和最后登录 IP；支持登录名、昵称、最近登录 IP 和数字 ID 搜索。
+- `GET /admin/players`：管理员搜索玩家并查看登录名、昵称、钻石、许愿值、普通体力、休息储备、发现数、战斗数、好友数、最后登录时间和最后登录 IP；支持登录名、昵称、最近登录 IP 和数字 ID 搜索。
 - `GET /admin/players/{user_id}`：管理员查看单个玩家摘要。
 - `POST /admin/players/{user_id}/objects`：管理员给玩家发放已有未封禁对象，忽略对象库容量上限，写入 bitmap、发现记录 `method=admin_grant` 和审计日志；重复发放返回 `granted=false`。
 - `POST /admin/players/{user_id}/wish-points`：管理员给指定玩家增加许愿值。请求体 `{ amount, note? }`，`amount` 必须为正整数；成功后返回后台玩家操作响应并写 `add_player_wish_points` 审计。
 - `PATCH /admin/players/{user_id}/ban`：管理员封禁或解封玩家，禁止封禁自己或管理员账号；被封禁玩家无法登录，现有登录态也无法继续调用接口。
-- `PATCH /admin/players/{user_id}/nickname`：管理员修改玩家昵称，复用昵称安全与唯一性校验，并同步首发现者、日赛提交和排行榜缓存。
+- `PATCH /admin/players/{user_id}/nickname`：管理员修改玩家昵称，复用昵称安全与唯一性校验，并同步首发现者、日赛提交和历史榜单缓存昵称。
 - `PATCH /admin/daily-contest/today`：管理员重置今日日赛主题，保存后会删除今日所有提交记录并恢复所有玩家今日可提交次数；日赛评审由 LLM 执行资格与排序判断，prompt 会把“日常用品”作为普通生活语境硬门槛，并要求拒绝缺少自洽依据的粗暴定语累加对象。
+- `GET /admin/speedruns/main-challenge` / `PATCH /admin/speedruns/main-challenge`：读取或切换官方竞速主挑战对象 ID；保存时要求对象存在且未封禁，并写入 `update_speedrun_main_challenge` 审计。
 - `GET /admin/audits`：管理员查看审计日志；离线工具产生的系统审计 `admin_user_id` 可为空。
 - `GET /admin/metrics`：管理员查看进程启动时间、HTTP/LLM/合成缓存/战斗计数、延迟聚合、`db_pool` 连接池实时状态和 LLM token 用量聚合；`db_pool` 包含 pool size、checked in/out、overflow、checkout 等待均值/最大值和 timeout 计数，`llm_token_usage` 包含 prompt/completion/total tokens 与按 feature 汇总的 total tokens。
 - `GET /admin/llm-token-usage`：管理员分页查询 LLM token 用量流水，支持 `user_id`、`feature`、`model`、`status`、`created_from`、`created_to`、`limit`、`offset` 过滤。流水按每一次实际发给模型供应商的请求尝试记录，包含 `request_id`、玩家归因、来源、feature、operation、model、mock 标记、attempt、status、token 数、延迟、错误和上下文摘要；普通玩家不可访问。

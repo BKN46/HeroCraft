@@ -121,7 +121,7 @@ HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true
 HEROCRAFT_ADMIN_LOGIN=admin
 HEROCRAFT_ADMIN_PASSWORD=<bootstrap-password>
 HEROCRAFT_ADMIN_NICKNAME=管理员
-HEROCRAFT_RANKED_REMATCH_COOLDOWN_SECONDS=1800
+HEROCRAFT_SCENE_LEADERBOARD_REFRESH_INTERVAL_SECONDS=600
 HEROCRAFT_DB_POOL_SIZE=40
 HEROCRAFT_DB_MAX_OVERFLOW=40
 HEROCRAFT_DB_POOL_TIMEOUT=20
@@ -132,7 +132,7 @@ HEROCRAFT_EASTER_EGG_OBJECTS_PATH=/ssd/herocraft/backend/app/data/easter_egg_obj
 VITE_API_BASE_URL=/api
 ```
 
-后台调度器默认启用；其中自动平衡任务默认每 6 小时分析过去 6 小时排位战斗。需要暂停时设置 `HEROCRAFT_AUTO_BALANCE_ENABLED=false`，需要调整节奏时使用 `HEROCRAFT_AUTO_BALANCE_INTERVAL_SECONDS` 和 `HEROCRAFT_AUTO_BALANCE_WINDOW_SECONDS`。竞技重复对手冷却默认 1800 秒，可通过 `HEROCRAFT_RANKED_REMATCH_COOLDOWN_SECONDS` 调整；该冷却不影响休闲战斗。
+后台调度器默认启用；当前只刷新场景胜场 TOP10 缓存并执行一致性检查。场景榜默认每 10 分钟刷新，可通过 `HEROCRAFT_SCENE_LEADERBOARD_REFRESH_INTERVAL_SECONDS` 调整。旧 ELO/赛季/自动平衡结构保留历史兼容，但不再注册活跃后台任务。
 
 标准合成、战斗、日赛等 LLM 流程继续使用 `HEROCRAFT_LLM_MODEL`。神灯许愿单独读取 `HEROCRAFT_WISH_LAMP_LLM_MODEL`，默认 `deepseek-v4-pro`，日志和指标使用 `llm.wish_lamp.*` 前缀并记录实际 model，便于排查是否误走标准模型。每次真实或 mock LLM provider 请求尝试会写入 `llm_token_usage_records`，用于未来按实际 token 用量计费；生产默认保持 `HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true`。
 

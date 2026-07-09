@@ -12,7 +12,7 @@ from ..models import User, utcnow
 from ..schemas import AuthRequest, AuthResponse, ChangePasswordRequest, ProfileUpdateRequest, RegisterRequest, UserPublic
 from ..security import clear_auth_cookie, get_current_user, hash_password, set_auth_cookie, verify_password
 from ..services.bootstrap import grant_initial_objects
-from ..services.battle import elo_ratings_payload, reset_daily_counters
+from ..services.battle import reset_daily_counters
 from ..services.economy import STAMINA_MAX, STAMINA_RESERVE_MAX, settle_stamina, stamina_next_recovery_at, stamina_reserve_next_recovery_at
 from ..services.client_ip import client_ip_from_request
 from ..services.nickname_review import validate_player_nickname
@@ -31,9 +31,6 @@ def user_public(db: Session, user: User) -> UserPublic:
         nickname=user.nickname,
         is_admin=user.is_admin,
         is_banned=user.is_banned,
-        solo_elo=user.solo_elo,
-        team_elo=user.team_elo,
-        elo_ratings=elo_ratings_payload(user),
         battle_chances=user.battle_chances,
         sync_count_today=user.sync_count,
         sync_remaining_today=max(0, SYNC_DAILY_LIMIT - user.sync_count),

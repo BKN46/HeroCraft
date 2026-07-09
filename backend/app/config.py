@@ -101,9 +101,16 @@ class Settings:
     admin_password: str = os.getenv("HEROCRAFT_ADMIN_PASSWORD", "")
     admin_nickname: str = os.getenv("HEROCRAFT_ADMIN_NICKNAME", "管理员")
     background_tasks_enabled: bool = _bool_env("HEROCRAFT_BACKGROUND_TASKS_ENABLED", True)
+    scene_leaderboard_refresh_interval_seconds: int = max(
+        1,
+        _int_env(
+            "HEROCRAFT_SCENE_LEADERBOARD_REFRESH_INTERVAL_SECONDS",
+            _int_env("HEROCRAFT_LEADERBOARD_REFRESH_INTERVAL_SECONDS", 600),
+        ),
+    )
     leaderboard_refresh_interval_seconds: int = max(
         1,
-        _int_env("HEROCRAFT_LEADERBOARD_REFRESH_INTERVAL_SECONDS", 600),
+        _int_env("HEROCRAFT_LEADERBOARD_REFRESH_INTERVAL_SECONDS", scene_leaderboard_refresh_interval_seconds),
     )
     season_maintenance_interval_seconds: int = max(
         1,

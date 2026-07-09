@@ -63,6 +63,13 @@ export function patchUser(currentUser: User | null, patch: Partial<User>): User 
   return currentUser ? { ...currentUser, ...patch } : currentUser;
 }
 
+export function upsertLoadoutRow(items: Loadout[], loadout: Loadout): Loadout[] {
+  return [
+    ...items.filter((item) => !(item.mode === loadout.mode && item.scene_id === loadout.scene_id)),
+    loadout
+  ];
+}
+
 export function GameStateProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -156,7 +163,7 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const upsertLoadout = useCallback((loadout: Loadout) => {
-    setLoadouts((items) => [...items.filter((item) => item.mode !== loadout.mode), loadout]);
+    setLoadouts((items) => upsertLoadoutRow(items, loadout));
   }, []);
 
   const setObjectCategories = useCallback((categories: ObjectCategory[]) => {

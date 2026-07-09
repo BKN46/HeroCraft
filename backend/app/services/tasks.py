@@ -7,38 +7,21 @@ from dataclasses import dataclass
 
 from ..config import settings
 from ..db import session_scope
-from .auto_balance import run_auto_balance_once
 from .consistency import combined_consistency_report
 from .metrics import increment
 from .runtime_logging import log_event, log_exception_event
-from .seasons import ensure_current_season, refresh_leaderboard
-from .battle import RANKED_BACKGROUNDS
+from .scene_leaderboard import refresh_all_scene_leaderboards
 
 
-def refresh_leaderboards_job() -> None:
+def refresh_scene_leaderboards_job() -> None:
     with session_scope() as db:
-        refreshed = [
-            refresh_leaderboard(db, mode, background_pool)
-            for mode in ("solo", "team")
-            for background_pool in RANKED_BACKGROUNDS
-        ]
-        increment("tasks.leaderboard_refresh.success")
+        refreshed = refresh_all_scene_leaderboards(db)
+        increment("tasks.scene_leaderboard_refresh.success")
         log_event(
             logging.INFO,
-            "task.leaderboard_refresh",
+            "task.scene_leaderboard_refresh",
+            scene_ids=[item.scene_id for item in refreshed],
             generated_at=[item.generated_at.isoformat() for item in refreshed],
-        )
-
-
-def season_maintenance_job() -> None:
-    with session_scope() as db:
-        season = ensure_current_season(db)
-        increment("tasks.season_maintenance.success")
-        log_event(
-            logging.INFO,
-            "task.season_maintenance",
-            season_month=season.month,
-            season_status=season.status,
         )
 
 
@@ -56,13 +39,6 @@ def consistency_check_job() -> None:
             errors=report.errors[:5],
             warnings=report.warnings[:5],
         )
-
-
-def auto_balance_job() -> None:
-    if not settings.auto_balance_enabled:
-        log_event(logging.INFO, "task.auto_balance_skipped", reason="disabled")
-        return
-    run_auto_balance_once()
 
 
 @dataclass(frozen=True)
@@ -123,24 +99,14 @@ def create_task_manager() -> ScheduledTaskManager:
     return ScheduledTaskManager(
         [
             ScheduledJob(
-                name="leaderboard_refresh",
-                interval_seconds=settings.leaderboard_refresh_interval_seconds,
-                callback=refresh_leaderboards_job,
-            ),
-            ScheduledJob(
-                name="season_maintenance",
-                interval_seconds=settings.season_maintenance_interval_seconds,
-                callback=season_maintenance_job,
+                name="scene_leaderboard_refresh",
+                interval_seconds=settings.scene_leaderboard_refresh_interval_seconds,
+                callback=refresh_scene_leaderboards_job,
             ),
             ScheduledJob(
                 name="consistency_check",
                 interval_seconds=settings.consistency_check_interval_seconds,
                 callback=consistency_check_job,
-            ),
-            ScheduledJob(
-                name="auto_balance",
-                interval_seconds=settings.auto_balance_interval_seconds,
-                callback=auto_balance_job,
             ),
         ]
     )

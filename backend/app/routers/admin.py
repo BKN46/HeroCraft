@@ -55,11 +55,13 @@ from ..schemas import (
     AdminRecipeUpdateRequest,
     AdminResetPasswordRequest,
     AdminRegenerateRecipeResponse,
+    AdminSpeedrunMainChallengeRequest,
+    AdminSpeedrunMainChallengeResponse,
     GameObjectOut,
     ObjectType,
+    SpeedrunMainChallengeOut,
 )
 from ..security import hash_password, require_admin
-from ..services.battle import elo_ratings_payload
 from ..services.craft import RecipeCacheValue, recipe_cache_key, set_recipe_cache_value
 from ..services.craft_path import CraftPathResult, CraftPathTreeNode, shortest_craft_path
 from ..services.daily_contest import contest_payload, ensure_daily_contest, update_today_contest_theme
@@ -74,6 +76,7 @@ from ..services.object_bans import ensure_object_not_banned
 from ..services.object_catalog import ObjectCatalogFull, create_game_object
 from ..services.player_objects import grant_discovery
 from ..services.plaza import detach_plaza_display_uses
+from ..services.speedruns import main_challenge_object, set_main_challenge_object
 from .objects import object_out
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -208,6 +211,15 @@ def _audit(db: Session, admin: User, action: str, target: str, detail: dict) -> 
     )
 
 
+def _admin_speedrun_main_challenge_out(db: Session) -> SpeedrunMainChallengeOut:
+    object_id, obj, detail = main_challenge_object(db)
+    return SpeedrunMainChallengeOut(
+        object_id=object_id,
+        object=object_out(obj) if obj is not None else None,
+        detail=detail,
+    )
+
+
 def _player_out(db: Session, user: User) -> AdminPlayerOut:
     settle_stamina(user)
     discovered_count = (
@@ -233,9 +245,6 @@ def _player_out(db: Session, user: User) -> AdminPlayerOut:
         nickname=user.nickname,
         is_admin=user.is_admin,
         is_banned=user.is_banned,
-        solo_elo=user.solo_elo,
-        team_elo=user.team_elo,
-        elo_ratings=elo_ratings_payload(user),
         battle_chances=user.battle_chances,
         stamina=user.stamina,
         stamina_max=STAMINA_MAX,
@@ -679,6 +688,32 @@ async def update_daily_contest_theme(
     _audit(db, admin, "update_daily_contest", f"daily_contest:{contest.id}", {"before": before, "after": after, "cleared": cleared})
     db.commit()
     return AdminDailyContestUpdateResponse(contest=after, cleared_submissions=cleared)
+
+
+@router.get("/speedruns/main-challenge", response_model=AdminSpeedrunMainChallengeResponse)
+def get_speedrun_main_challenge(
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminSpeedrunMainChallengeResponse:
+    return AdminSpeedrunMainChallengeResponse(main_challenge=_admin_speedrun_main_challenge_out(db))
+
+
+@router.patch("/speedruns/main-challenge", response_model=AdminSpeedrunMainChallengeResponse)
+def update_speedrun_main_challenge(
+    payload: AdminSpeedrunMainChallengeRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminSpeedrunMainChallengeResponse:
+    before = _admin_speedrun_main_challenge_out(db).model_dump(mode="json")
+    object_id, obj = set_main_challenge_object(db, admin, payload.object_id)
+    after = {
+        "object_id": object_id,
+        "object": object_out(obj).model_dump(mode="json"),
+        "detail": None,
+    }
+    _audit(db, admin, "update_speedrun_main_challenge", f"object:{object_id}", {"before": before, "after": after})
+    db.commit()
+    return AdminSpeedrunMainChallengeResponse(main_challenge=_admin_speedrun_main_challenge_out(db))
 
 
 @router.delete("/plaza/displays/{display_id}", response_model=AdminPlazaDisplayRemoveResponse)

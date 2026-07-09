@@ -4,6 +4,8 @@ import { hashForTab, tabFromHash } from "./tabs";
 describe("tab routing helpers", () => {
   it("parses known hash tabs", () => {
     expect(tabFromHash("#/plaza", false)).toBe("plaza");
+    expect(tabFromHash("#/bounties", false)).toBe("bounties");
+    expect(tabFromHash("#/speedrun", false)).toBe("speedrun");
     expect(tabFromHash("#/battle", false)).toBe("battle");
   });
 
@@ -14,6 +16,6 @@ describe("tab routing helpers", () => {
   });
 
   it("formats tab hashes", () => {
-    expect(hashForTab("daily")).toBe("#/daily");
+    expect(hashForTab("speedrun")).toBe("#/speedrun");
   });
 });

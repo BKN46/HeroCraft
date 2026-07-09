@@ -222,14 +222,112 @@ class PlazaCraftPurchase(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class Bounty(Base):
+    __tablename__ = "bounties"
+    __table_args__ = (
+        Index("ix_bounties_status_created", "status", "created_at"),
+        Index("ix_bounties_publisher_date", "publisher_user_id", "publish_date"),
+        Index("ix_bounties_claimer_created", "claimer_user_id", "claimed_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    publisher_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    publisher_nickname: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(16), default="active", index=True)
+    reward_diamonds: Mapped[int] = mapped_column(Integer)
+    payout_diamonds: Mapped[int] = mapped_column(Integer)
+    publish_date: Mapped[date] = mapped_column(Date, default=date.today, index=True)
+    claimer_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    claimer_nickname: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    claimed_object_id: Mapped[int | None] = mapped_column(ForeignKey("objects.id"), nullable=True)
+    matched_target_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    claimed_object_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class BountyTarget(Base):
+    __tablename__ = "bounty_targets"
+    __table_args__ = (
+        UniqueConstraint("bounty_id", "match_key", name="uq_bounty_target_match"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    bounty_id: Mapped[int] = mapped_column(ForeignKey("bounties.id"), index=True)
+    target_name: Mapped[str] = mapped_column(String(120))
+    match_key: Mapped[str] = mapped_column(String(120), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class BountyClaim(Base):
+    __tablename__ = "bounty_claims"
+    __table_args__ = (
+        UniqueConstraint("bounty_id", name="uq_bounty_claim_bounty"),
+        Index("ix_bounty_claims_submitter_created", "submitter_user_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    bounty_id: Mapped[int] = mapped_column(ForeignKey("bounties.id"), index=True)
+    submitter_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    submitter_nickname: Mapped[str] = mapped_column(String(40))
+    object_id: Mapped[int] = mapped_column(ForeignKey("objects.id"), index=True)
+    matched_target_name: Mapped[str] = mapped_column(String(120))
+    payout_diamonds: Mapped[int] = mapped_column(Integer)
+    object_snapshot_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class BountyTempMaterial(Base):
+    __tablename__ = "bounty_temp_materials"
+    __table_args__ = (
+        UniqueConstraint("bounty_id", name="uq_bounty_temp_material_bounty"),
+        Index("ix_bounty_temp_materials_user_status", "user_id", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    bounty_id: Mapped[int] = mapped_column(ForeignKey("bounties.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    object_id: Mapped[int] = mapped_column(ForeignKey("objects.id"), index=True)
+    object_snapshot_json: Mapped[str] = mapped_column(Text)
+    total_uses: Mapped[int] = mapped_column(Integer, default=3)
+    remaining_uses: Mapped[int] = mapped_column(Integer, default=3)
+    status: Mapped[str] = mapped_column(String(16), default="active", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class BountyTempMaterialUse(Base):
+    __tablename__ = "bounty_temp_material_uses"
+    __table_args__ = (
+        Index("ix_bounty_temp_material_uses_material_created", "temp_material_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    temp_material_id: Mapped[int] = mapped_column(ForeignKey("bounty_temp_materials.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    operation: Mapped[str] = mapped_column(String(16), default="add")
+    result_object_id: Mapped[int | None] = mapped_column(ForeignKey("objects.id"), nullable=True)
+    remaining_after: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class Loadout(Base):
     __tablename__ = "loadouts"
-    __table_args__ = (UniqueConstraint("user_id", "mode", name="uq_loadout_user_mode"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "scene_id", "mode", name="uq_loadout_user_scene_mode"),
+        Index("ix_loadouts_scene_mode", "scene_id", "mode"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    scene_id: Mapped[str] = mapped_column(String(64), default="casual", index=True)
     mode: Mapped[str] = mapped_column(String(12), index=True)
     data_json: Mapped[str] = mapped_column(Text)
+    review_status: Mapped[str] = mapped_column(String(24), default="not_required")
+    review_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    review_raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
@@ -249,6 +347,8 @@ class Battle(Base):
     background_pool: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
     attacker_snapshot: Mapped[str] = mapped_column(Text)
     defender_snapshot: Mapped[str] = mapped_column(Text)
+    scene_id: Mapped[str] = mapped_column(String(64), default="casual", index=True)
+    scene_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     environment: Mapped[str] = mapped_column(String(80))
     weather: Mapped[str] = mapped_column(String(80))
     winner_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
@@ -265,7 +365,45 @@ class Battle(Base):
     trophy_status: Mapped[str] = mapped_column(String(24), default="not_applicable")
     trophy_object_id: Mapped[int | None] = mapped_column(ForeignKey("objects.id"), nullable=True)
     trophy_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
+    wish_points_awarded: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SceneLeaderboardCache(Base):
+    __tablename__ = "scene_leaderboard_caches"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scene_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    entries_json: Mapped[str] = mapped_column(Text, default="[]")
+    generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SpeedrunRecord(Base):
+    __tablename__ = "speedrun_records"
+    __table_args__ = (
+        UniqueConstraint("user_id", "result_object_id", name="uq_speedrun_user_result"),
+        Index("ix_speedrun_records_result_rank", "result_object_id", "step_count", "updated_at", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    user_nickname: Mapped[str] = mapped_column(String(40))
+    result_object_id: Mapped[int] = mapped_column(ForeignKey("objects.id"), index=True)
+    result_snapshot_json: Mapped[str] = mapped_column(Text)
+    step_count: Mapped[int] = mapped_column(Integer)
+    challenge_count: Mapped[int] = mapped_column(Integer, default=1)
+    steps_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class SpeedrunChallengeSetting(Base):
+    __tablename__ = "speedrun_challenge_settings"
+
+    key: Mapped[str] = mapped_column(String(32), primary_key=True)
+    object_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class BattleBalanceAdjustment(Base):

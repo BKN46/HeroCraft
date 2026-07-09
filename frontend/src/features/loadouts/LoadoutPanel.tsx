@@ -1,9 +1,9 @@
-import { Search, Shield, Trash2, X } from "lucide-react";
+import { Map, Search, Shield, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, isAbortError, type ApiRequestOptions } from "../../api";
 import { expectedLoadoutMembers, isLoadoutValid, loadoutValidationMessage, objectBanLabel } from "../../gameRules";
 import { EmptyState, LoadingState, errorText, typeLabels } from "../../shared/common";
-import type { BattleMode, GameObject, Loadout, LoadoutMember } from "../../types";
+import type { BattleMode, BattleScene, GameObject, Loadout, LoadoutMember } from "../../types";
 
 type LoadoutPickerTarget = {
   memberIndex: number;
@@ -27,6 +27,9 @@ export function LoadoutPanel({
   onToast: (message: string) => void;
 }) {
   const [mode, setMode] = useState<BattleMode>("solo");
+  const [scenes, setScenes] = useState<BattleScene[]>([]);
+  const [sceneId, setSceneId] = useState("casual");
+  const [scenesLoading, setScenesLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [pickerTarget, setPickerTarget] = useState<LoadoutPickerTarget>(null);
@@ -34,7 +37,9 @@ export function LoadoutPanel({
   const creatures = objects.filter((item) => item.type === "creature");
   const equipment = objects.filter((item) => item.type === "equipment");
   const expected = expectedLoadoutMembers(mode);
-  const current = loadouts.find((item) => item.mode === mode)?.members ?? [];
+  const selectedScene = scenes.find((item) => item.id === sceneId) ?? scenes[0] ?? null;
+  const currentLoadout = loadouts.find((item) => item.mode === mode && item.scene_id === sceneId);
+  const current = currentLoadout?.members ?? [];
   const [members, setMembers] = useState<LoadoutMember[]>([]);
   const loadoutValid = isLoadoutValid(mode, members, objects);
 
@@ -51,10 +56,33 @@ export function LoadoutPanel({
   }, [onLoadoutsRefresh]);
 
   useEffect(() => {
-    const existing = loadouts.find((item) => item.mode === mode)?.members ?? [];
+    let alive = true;
+    setScenesLoading(true);
+    api
+      .battleScenes()
+      .then((rows) => {
+        if (!alive) return;
+        setScenes(rows);
+        if (!rows.some((item) => item.id === sceneId)) {
+          setSceneId(rows[0]?.id ?? "casual");
+        }
+      })
+      .catch((err) => {
+        if (alive) setError(errorText(err));
+      })
+      .finally(() => {
+        if (alive) setScenesLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const existing = loadouts.find((item) => item.mode === mode && item.scene_id === sceneId)?.members ?? [];
     const normalized = Array.from({ length: expected }, (_, index) => existing[index] ?? { character_id: 0, equipment_ids: [] });
     setMembers(normalized);
-  }, [loadouts, mode, expected]);
+  }, [loadouts, mode, sceneId, expected]);
 
   function updateMember(index: number, next: LoadoutMember) {
     setMembers((currentMembers) => currentMembers.map((member, idx) => (idx === index ? next : member)));
@@ -105,9 +133,9 @@ export function LoadoutPanel({
         character_id: member.character_id,
         equipment_ids: member.equipment_ids.filter(Boolean)
       }));
-      const response = await api.saveLoadout(mode, payload);
+      const response = await api.saveLoadout(mode, sceneId, payload);
       onLoadoutSaved(response);
-      onToast("阵容已保存");
+      onToast(selectedScene?.kind === "strict" ? "阵容已通过审核并保存" : "阵容已保存");
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -128,12 +156,36 @@ export function LoadoutPanel({
           </button>
         </div>
       </div>
-      {loading && <LoadingState label="读取阵容" />}
+      <div className="scene-picker">
+        {scenes.map((scene) => (
+          <button
+            key={scene.id}
+            className={scene.id === sceneId ? "scene-option active" : "scene-option"}
+            onClick={() => setSceneId(scene.id)}
+            type="button"
+          >
+            <span className="scene-option-icon">{scene.icon}</span>
+            <span>
+              <strong>{scene.title}</strong>
+              <small>{scene.description}</small>
+            </span>
+          </button>
+        ))}
+      </div>
+      {selectedScene && (
+        <div className="scene-summary">
+          <Map size={17} />
+          <span>
+            {selectedScene.icon} {selectedScene.title} · {selectedScene.kind === "strict" ? "严格审核场景" : "休闲模式"}
+          </span>
+        </div>
+      )}
+      {(loading || scenesLoading) && <LoadingState label={scenesLoading ? "读取场景" : "读取阵容"} />}
       {error && <p className="form-error">{error}</p>}
       {!loading && !creatures.length && <EmptyState text="还没有可出战生物" />}
       <div className="loadout-grid">
         {members.map((member, index) => (
-          <article className="loadout-card" key={`${mode}-${index}`}>
+          <article className="loadout-card" key={`${sceneId}-${mode}-${index}`}>
             <h3>{mode === "solo" ? "Solo" : `成员 ${index + 1}`}</h3>
             <LoadoutSelectionButton
               label="生物"
@@ -169,13 +221,14 @@ export function LoadoutPanel({
         ))}
       </div>
       <div className="action-row">
-        <button className="primary-button" onClick={save} disabled={saving || loading || !loadoutValid}>
+        <button className="primary-button" onClick={save} disabled={saving || loading || scenesLoading || !loadoutValid}>
           <Shield size={18} />
-          {saving ? "保存中" : "保存阵容"}
+          {saving ? "保存中" : selectedScene?.kind === "strict" ? "审核并保存" : "保存阵容"}
         </button>
         <span className="muted">
           当前已保存：{current.length ? "是" : "否"} · {mode === "solo" ? "1 个生物" : "3 个不同生物"}
         </span>
+        {currentLoadout?.review_reason && <span className="muted">{currentLoadout.review_reason}</span>}
       </div>
     </section>
   );
@@ -294,4 +347,3 @@ function LoadoutPicker({
     </div>
   );
 }
-

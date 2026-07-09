@@ -13,8 +13,9 @@ RankedBackground = Literal["现实", "历史", "幻想"]
 BattleMode = Literal["solo", "team"]
 BattleType = Literal["ranked", "casual", "friend"]
 BattlePaymentMethod = Literal["chance", "diamonds"]
+BattleSceneKind = Literal["strict", "casual"]
 CraftOperation = Literal["add", "subtract"]
-CraftIngredientSourceType = Literal["owned", "plaza"]
+CraftIngredientSourceType = Literal["owned", "plaza", "bounty_temp"]
 PlazaDisplaySort = Literal["hot", "recent"]
 TrophyStatus = Literal["not_applicable", "granted", "no_candidate"]
 
@@ -35,9 +36,6 @@ class UserPublic(BaseModel):
     nickname: str
     is_admin: bool
     is_banned: bool = False
-    solo_elo: int
-    team_elo: int
-    elo_ratings: EloRatings
     battle_chances: int
     sync_count_today: int
     sync_remaining_today: int
@@ -241,10 +239,19 @@ class WishLampResponse(BaseModel):
     twist_note: str
 
 
+class BattleSceneOut(BaseModel):
+    id: str
+    icon: str
+    title: str
+    description: str
+    kind: BattleSceneKind
+
+
 class CraftIngredientSource(BaseModel):
     object_id: int
     source: CraftIngredientSourceType = "owned"
     plaza_display_id: int | None = None
+    bounty_temp_material_id: int | None = None
 
     @field_validator("object_id")
     @classmethod
@@ -258,6 +265,13 @@ class CraftIngredientSource(BaseModel):
     def plaza_display_id_must_be_positive(cls, value: int | None) -> int | None:
         if value is not None and value <= 0:
             raise ValueError("plaza display id must be positive")
+        return value
+
+    @field_validator("bounty_temp_material_id")
+    @classmethod
+    def bounty_temp_material_id_must_be_positive(cls, value: int | None) -> int | None:
+        if value is not None and value <= 0:
+            raise ValueError("bounty temp material id must be positive")
         return value
 
 
@@ -286,6 +300,131 @@ class CraftResponse(BaseModel):
     plaza_craft_remaining_today: int | None = None
 
 
+class SpeedrunStepTokenIn(BaseModel):
+    token: str = Field(min_length=1, max_length=12000)
+
+
+class SpeedrunCraftRequest(BaseModel):
+    step_index: int = Field(ge=1)
+    inventory_object_ids: list[int] = Field(min_length=4, max_length=500)
+    previous_step_token: str | None = Field(default=None, max_length=12000)
+    ingredient_ids: list[int] = Field(min_length=2, max_length=2)
+    operation: CraftOperation = "add"
+
+    @field_validator("inventory_object_ids", "ingredient_ids")
+    @classmethod
+    def object_ids_must_be_positive(cls, value: list[int]) -> list[int]:
+        if any(item <= 0 for item in value):
+            raise ValueError("object ids must be positive")
+        return value
+
+
+class SpeedrunStepOut(BaseModel):
+    step_index: int
+    operation: CraftOperation = "add"
+    ingredient_a: GameObjectOut
+    ingredient_b: GameObjectOut
+    success: bool
+    result: GameObjectOut | None = None
+    failure_reason: str | None = None
+    cached: bool = False
+    new_discovery: bool = False
+    first_discovery: bool = False
+    step_token: str
+    inventory_object_ids: list[int]
+
+
+class SpeedrunCraftResponse(CraftResponse):
+    step: SpeedrunStepOut
+    step_token: str
+    inventory_object_ids: list[int]
+
+
+class SpeedrunSubmitRequest(BaseModel):
+    result_object_id: int = Field(gt=0)
+    steps: list[SpeedrunStepTokenIn] = Field(min_length=1, max_length=200)
+
+
+class SpeedrunObjectSnapshotOut(BaseModel):
+    id: int
+    name: str
+    emoji: str
+    type: ObjectType
+    description: str | None = None
+    character_summary: str | None = None
+    background: ObjectBackground | None = None
+    specialty: str | None = None
+    weakness: str | None = None
+    is_banned: bool = False
+
+
+class SpeedrunHistoryStepOut(BaseModel):
+    step_index: int
+    operation: CraftOperation = "add"
+    ingredient_a: SpeedrunObjectSnapshotOut
+    ingredient_b: SpeedrunObjectSnapshotOut
+    success: bool
+    result: SpeedrunObjectSnapshotOut | None = None
+    failure_reason: str | None = None
+
+
+class SpeedrunRecordOut(BaseModel):
+    id: int
+    user_id: int
+    nickname: str
+    result_object: SpeedrunObjectSnapshotOut
+    step_count: int
+    challenge_count: int
+    steps: list[SpeedrunHistoryStepOut] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class SpeedrunLeaderboardEntry(BaseModel):
+    rank: int
+    record_id: int
+    user_id: int
+    nickname: str
+    step_count: int
+    challenge_count: int
+    updated_at: datetime
+
+
+class SpeedrunLeaderboardResponse(BaseModel):
+    object: GameObjectOut
+    entries: list[SpeedrunLeaderboardEntry]
+    current_player: SpeedrunLeaderboardEntry | None = None
+    total_challenge_count: int
+    challenger_count: int
+
+
+class SpeedrunMainChallengeOut(BaseModel):
+    object_id: int | None = None
+    object: GameObjectOut | None = None
+    detail: str | None = None
+
+
+class SpeedrunBootstrapResponse(BaseModel):
+    max_steps: int
+    initial_objects: list[GameObjectOut]
+    main_challenge: SpeedrunMainChallengeOut
+    leaderboard: SpeedrunLeaderboardResponse | None = None
+
+
+class SpeedrunSubmitResponse(BaseModel):
+    record: SpeedrunRecordOut
+    improved: bool
+    leaderboard: SpeedrunLeaderboardResponse
+
+
+class AdminSpeedrunMainChallengeRequest(BaseModel):
+    object_id: int = Field(gt=0)
+
+
+class AdminSpeedrunMainChallengeResponse(BaseModel):
+    main_challenge: SpeedrunMainChallengeOut
+
+
 class CraftFailureOut(BaseModel):
     id: int
     operation: CraftOperation = "add"
@@ -301,6 +440,83 @@ class CraftFailureListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class BountyCreateRequest(BaseModel):
+    target_names: list[str] = Field(min_length=1, max_length=5)
+    reward_diamonds: int = Field(ge=100, le=1_000_000)
+
+    @field_validator("target_names")
+    @classmethod
+    def target_names_must_be_non_empty(cls, value: list[str]) -> list[str]:
+        normalized = [item.strip() for item in value if item.strip()]
+        if not 1 <= len(normalized) <= 5:
+            raise ValueError("target names must contain 1 to 5 values")
+        if any(len(item) > 120 for item in normalized):
+            raise ValueError("target name is too long")
+        return normalized
+
+
+class BountySubmitRequest(BaseModel):
+    object_id: int = Field(gt=0)
+
+
+class BountyTargetOut(BaseModel):
+    id: int
+    target_name: str
+
+
+class BountyOut(BaseModel):
+    id: int
+    publisher_user_id: int
+    publisher_nickname: str
+    status: str
+    target_names: list[str] = Field(default_factory=list)
+    reward_diamonds: int
+    payout_diamonds: int
+    claimer_user_id: int | None = None
+    claimer_nickname: str | None = None
+    claimed_object: GameObjectOut | None = None
+    matched_target_name: str | None = None
+    claimed_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class BountyListResponse(BaseModel):
+    items: list[BountyOut]
+    total: int
+    limit: int
+    offset: int
+
+
+class BountyMineResponse(BaseModel):
+    published: BountyListResponse
+    completed: BountyListResponse
+
+
+class BountyTempMaterialOut(BaseModel):
+    id: int
+    bounty_id: int
+    object: GameObjectOut
+    remaining_uses: int
+    total_uses: int
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class BountyStatusResponse(BaseModel):
+    publish_limit: int
+    published_today: int
+    remaining_today: int
+    temp_materials: list[BountyTempMaterialOut] = Field(default_factory=list)
+
+
+class BountySubmitResponse(BaseModel):
+    bounty: BountyOut
+    payout_diamonds: int
+    diamonds: int
 
 
 class PlazaDisplayOut(BaseModel):
@@ -342,12 +558,16 @@ class LoadoutMember(BaseModel):
 
 
 class LoadoutSaveRequest(BaseModel):
+    scene_id: str = "casual"
     members: list[LoadoutMember]
 
 
 class LoadoutOut(BaseModel):
     mode: BattleMode
+    scene_id: str = "casual"
     members: list[LoadoutMember]
+    review_status: str = "not_required"
+    review_reason: str | None = None
     updated_at: datetime | None = None
 
 
@@ -361,12 +581,14 @@ class SyncPullResponse(BaseModel):
 
 class BattleStartRequest(BaseModel):
     mode: BattleMode
-    battle_type: Literal["ranked", "casual"] = "casual"
+    scene_id: str = "casual"
+    battle_type: str | None = None
 
 
 class FriendChallengeRequest(BaseModel):
     friend_id: int
     mode: BattleMode
+    scene_id: str = "casual"
     payment_method: BattlePaymentMethod = "chance"
 
 
@@ -396,6 +618,8 @@ class BattleOut(BaseModel):
     id: int
     mode: BattleMode
     battle_type: BattleType
+    scene_id: str = "casual"
+    scene: BattleSceneOut | None = None
     background_pool: ObjectBackground | None = None
     attacker_id: int
     attacker_nickname: str
@@ -417,7 +641,22 @@ class BattleOut(BaseModel):
     attacker_snapshot: dict | None = None
     defender_snapshot: dict | None = None
     trophy: BattleTrophyOut
+    wish_points_awarded: int = 0
     created_at: datetime
+
+
+class SceneLeaderboardEntry(BaseModel):
+    rank: int
+    user_id: int
+    nickname: str
+    wins: int
+
+
+class SceneLeaderboardResponse(BaseModel):
+    scene: BattleSceneOut
+    generated_at: datetime
+    entries: list[SceneLeaderboardEntry]
+    current_player: SceneLeaderboardEntry | None = None
 
 
 class LeaderboardEntry(BaseModel):
@@ -552,9 +791,6 @@ class FriendRequestAction(BaseModel):
 class FriendOut(BaseModel):
     id: int
     nickname: str
-    solo_elo: int
-    team_elo: int
-    elo_ratings: EloRatings
 
 
 class MessageOut(BaseModel):
@@ -735,9 +971,6 @@ class AdminPlayerOut(BaseModel):
     nickname: str
     is_admin: bool
     is_banned: bool
-    solo_elo: int
-    team_elo: int
-    elo_ratings: EloRatings
     battle_chances: int
     stamina: int
     stamina_max: int

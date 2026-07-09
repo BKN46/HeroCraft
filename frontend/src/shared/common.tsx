@@ -3,11 +3,14 @@ import { useEffect, useState } from "react";
 import { ApiError } from "../api";
 import { cacheRecipes } from "../db";
 import type { ObjectBackgroundFilter, ObjectSortMode } from "../gameRules";
-import type { CraftOperation, GameObject, ObjectDetail as ObjectDetailData, ObjectType, RankedBackground, User } from "../types";
+import type { CraftOperation, GameObject, ObjectDetail as ObjectDetailData, ObjectType } from "../types";
 
-export type Tab = "craft" | "plaza" | "lamp" | "loadouts" | "battle" | "daily" | "leaderboard" | "social" | "messages" | "redeem" | "account" | "admin";
+export type Tab = "craft" | "speedrun" | "plaza" | "bounties" | "lamp" | "loadouts" | "battle" | "daily" | "social" | "messages" | "redeem" | "account" | "admin";
 export type ObjectViewMode = "standard" | "compact";
-export type CraftSlotSource = { kind: "owned" } | { kind: "plaza"; displayId: number; ownerNickname: string };
+export type CraftSlotSource =
+  | { kind: "owned" }
+  | { kind: "plaza"; displayId: number; ownerNickname: string }
+  | { kind: "bounty_temp"; tempMaterialId: number; remainingUses?: number };
 export type CraftSlotItem = { object: GameObject; source: CraftSlotSource };
 export type { ObjectCategoryFilter } from "../gameRules";
 
@@ -18,7 +21,6 @@ export const typeLabels: Record<ObjectType, string> = {
   creature: "生物",
   concept: "概念"
 };
-export const rankedBackgrounds: RankedBackground[] = ["现实", "历史", "幻想"];
 export const dailyBackgroundFilters: Array<{ value: ObjectBackgroundFilter; label: string }> = [
   { value: "all", label: "全部背景" },
   { value: "none", label: "无背景" },
@@ -27,10 +29,6 @@ export const dailyBackgroundFilters: Array<{ value: ObjectBackgroundFilter; labe
   { value: "幻想", label: "幻想" },
   { value: "神话", label: "神话" }
 ];
-
-export function eloPairText(user: { elo_ratings: User["elo_ratings"] }, background: RankedBackground) {
-  return `${background} Solo ${user.elo_ratings.solo[background]} · 小队 ${user.elo_ratings.team[background]}`;
-}
 
 export const typeFilterTabs: Array<{ value: ObjectType | "all"; label: string }> = [
   { value: "all", label: "全部" },
@@ -185,7 +183,12 @@ export function slotObject(slot?: CraftSlotItem | null): GameObject | null {
 
 export function slotTitle(slot?: CraftSlotItem | null): string {
   if (!slot) return "空";
-  const suffix = slot.source.kind === "plaza" ? " · 广场" : "";
+  const suffix =
+    slot.source.kind === "plaza"
+      ? " · 广场"
+      : slot.source.kind === "bounty_temp"
+        ? ` · 临时${slot.source.remainingUses != null ? ` ${slot.source.remainingUses}` : ""}`
+        : "";
   return `${slot.object.emoji} ${slot.object.name}${suffix}`;
 }
 
