@@ -1,6 +1,9 @@
 import type {
   Battle,
   BattleScene,
+  CustomBattleScene,
+  CustomBattleSceneMutationResponse,
+  CustomBattleScenePayload,
   BattleMode,
   BattlePaymentMethod,
   Bounty,
@@ -33,6 +36,7 @@ import type {
   AutoObjectCategoryResponse,
   GameObject,
   Loadout,
+  LoadoutDeleteResponse,
   LoadoutMember,
   Message,
   ObjectDetail,
@@ -269,12 +273,35 @@ export const api = {
     }, options),
   loadouts: (options?: ApiRequestOptions) => request<Loadout[]>("/loadouts", {}, options),
   battleScenes: (options?: ApiRequestOptions) => request<BattleScene[]>("/battle-scenes", {}, options),
+  myBattleScenes: (options?: ApiRequestOptions) => request<CustomBattleScene[]>("/battle-scenes/mine", {}, options),
+  createCustomBattleScene: (payload: CustomBattleScenePayload, options?: ApiRequestOptions) =>
+    request<CustomBattleSceneMutationResponse>("/battle-scenes/custom", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }, options),
+  updateCustomBattleScene: (sceneId: string, payload: CustomBattleScenePayload, options?: ApiRequestOptions) =>
+    request<CustomBattleSceneMutationResponse>(`/battle-scenes/custom/${encodeURIComponent(sceneId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload)
+    }, options),
+  archiveCustomBattleScene: (sceneId: string, options?: ApiRequestOptions) =>
+    request<CustomBattleSceneMutationResponse>(`/battle-scenes/custom/${encodeURIComponent(sceneId)}/archive`, {
+      method: "POST"
+    }, options),
+  restoreCustomBattleScene: (sceneId: string, options?: ApiRequestOptions) =>
+    request<CustomBattleSceneMutationResponse>(`/battle-scenes/custom/${encodeURIComponent(sceneId)}/restore`, {
+      method: "POST"
+    }, options),
   sceneLeaderboard: (sceneId: string, options?: ApiRequestOptions) =>
     request<SceneLeaderboardResponse>(`/battle-scenes/${encodeURIComponent(sceneId)}/leaderboard`, {}, options),
   saveLoadout: (mode: BattleMode, scene_id: string, members: LoadoutMember[], options?: ApiRequestOptions) =>
     request<Loadout>(`/loadouts/${mode}`, {
       method: "PUT",
       body: JSON.stringify({ scene_id, members })
+    }, options),
+  deleteLoadout: (mode: BattleMode, sceneId: string, options?: ApiRequestOptions) =>
+    request<LoadoutDeleteResponse>(`/loadouts/${mode}/${encodeURIComponent(sceneId)}`, {
+      method: "DELETE"
     }, options),
   startBattle: (mode: BattleMode, scene_id: string, options?: ApiRequestOptions) =>
     request<Battle>("/battles/match", {
@@ -288,6 +315,17 @@ export const api = {
     }, options),
   battles: (options?: ApiRequestOptions) => request<Battle[]>("/battles/mine", {}, options),
   battleDetail: (battleId: number, options?: ApiRequestOptions) => request<Battle>(`/battles/${battleId}`, {}, options),
+  adminCustomBattleScenes: (options?: ApiRequestOptions) =>
+    request<CustomBattleScene[]>("/admin/battle-scenes/custom", {}, options),
+  adminSetCustomBattleSceneStatus: (
+    sceneId: number,
+    status: "active" | "admin_disabled",
+    reason: string,
+    options?: ApiRequestOptions
+  ) => request<CustomBattleScene>(`/admin/battle-scenes/custom/${sceneId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ status, reason })
+  }, options),
   dailyContestToday: (options?: ApiRequestOptions) =>
     request<DailyContestTodayResponse>("/daily-contest/today", {}, options),
   submitDailyContest: (object_id: number, options?: ApiRequestOptions) =>
@@ -313,6 +351,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ request_id })
     }, options),
+  deleteFriend: (friend_id: number, options?: ApiRequestOptions) =>
+    request<{ ok: boolean }>(`/friends/${friend_id}`, { method: "DELETE" }, options),
   messages: (options?: ApiRequestOptions) => request<Message[]>("/messages", {}, options),
   markMessageRead: (messageId: number, options?: ApiRequestOptions) => request<{ ok: boolean }>(`/messages/${messageId}/read`, { method: "POST" }, options),
   redeem: (code: string, options?: ApiRequestOptions) =>

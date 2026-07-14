@@ -6,28 +6,32 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import Battle, SceneLeaderboardCache, User, utcnow
-from .scenes import BATTLE_SCENES, get_battle_scene
+from .scenes import all_battle_scenes, get_battle_scene
 
 
 SCENE_LEADERBOARD_LIMIT = 10
 
 
-def _scene_win_filter(scene_id: str):
-    return (
+def _scene_win_filter(scene_id: str, ranking_started_at=None):
+    filters = [
         Battle.scene_id == scene_id,
         Battle.scene_snapshot_json.is_not(None),
         Battle.battle_type == "casual",
         Battle.winner_user_id.is_not(None),
-    )
+    ]
+    if ranking_started_at is not None:
+        filters.append(Battle.created_at >= ranking_started_at)
+    return tuple(filters)
 
 
 def build_scene_leaderboard_entries(db: Session, scene_id: str, limit: int = SCENE_LEADERBOARD_LIMIT) -> list[dict]:
-    if get_battle_scene(scene_id) is None:
+    scene = get_battle_scene(scene_id, db)
+    if scene is None:
         return []
     rows = db.execute(
         select(User.id, User.nickname, func.count(Battle.id).label("wins"))
         .join(Battle, Battle.winner_user_id == User.id)
-        .where(*_scene_win_filter(scene_id))
+        .where(*_scene_win_filter(scene_id, scene.ranking_started_at if scene.source == "custom" else None))
         .group_by(User.id, User.nickname)
         .order_by(func.count(Battle.id).desc(), User.id.asc())
         .limit(limit)
@@ -55,7 +59,7 @@ def refresh_scene_leaderboard(db: Session, scene_id: str) -> SceneLeaderboardCac
 
 
 def refresh_all_scene_leaderboards(db: Session) -> list[SceneLeaderboardCache]:
-    return [refresh_scene_leaderboard(db, scene.id) for scene in BATTLE_SCENES]
+    return [refresh_scene_leaderboard(db, scene.id) for scene in all_battle_scenes(db)]
 
 
 def get_scene_leaderboard_cache(db: Session, scene_id: str) -> SceneLeaderboardCache:
@@ -78,10 +82,14 @@ def cached_scene_leaderboard_entries(cache: SceneLeaderboardCache) -> list[dict]
 
 
 def current_player_scene_entry(db: Session, scene_id: str, user: User) -> dict | None:
+    scene = get_battle_scene(scene_id, db)
+    if scene is None:
+        return None
+    filters = _scene_win_filter(scene_id, scene.ranking_started_at if scene.source == "custom" else None)
     wins = (
         db.scalar(
             select(func.count(Battle.id)).where(
-                *_scene_win_filter(scene_id),
+                *filters,
                 Battle.winner_user_id == user.id,
             )
         )
@@ -92,7 +100,7 @@ def current_player_scene_entry(db: Session, scene_id: str, user: User) -> dict |
         return None
     ahead_rows = db.execute(
         select(Battle.winner_user_id, func.count(Battle.id).label("wins"))
-        .where(*_scene_win_filter(scene_id))
+        .where(*filters)
         .group_by(Battle.winner_user_id)
         .having(
             (func.count(Battle.id) > wins)

@@ -1,8 +1,15 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import json
+import re
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta
 
 from fastapi import HTTPException
+from sqlalchemy import func, select, union_all
+from sqlalchemy.orm import Session
+
+from ..models import Battle, CustomBattleScene, User, utcnow
 
 
 CASUAL_SCENE_ID = "casual"
@@ -17,6 +24,14 @@ class BattleScene:
     kind: str
     battle_background: str
     review_rules: tuple[str, ...] = ()
+    source: str = "official"
+    creator_user_id: int | None = None
+    creator_nickname: str | None = None
+    heat: int = 0
+    revision: int = 1
+    ranking_started_at: datetime | None = None
+    created_at: datetime | None = None
+    status: str = "active"
 
 
 BATTLE_SCENES: tuple[BattleScene, ...] = (
@@ -149,12 +164,13 @@ BATTLE_SCENES: tuple[BattleScene, ...] = (
 
 SCENES_BY_ID = {scene.id: scene for scene in BATTLE_SCENES}
 STRICT_SCENE_IDS = tuple(scene.id for scene in BATTLE_SCENES if scene.kind == "strict")
+CUSTOM_SCENE_ID_PATTERN = re.compile(r"^custom-(\d+)$")
 
 
 def scene_payload(scene: BattleScene) -> dict:
     payload = asdict(scene)
-    payload.pop("battle_background", None)
-    payload.pop("review_rules", None)
+    for key in ("battle_background", "review_rules", "ranking_started_at", "created_at", "status"):
+        payload.pop(key, None)
     return payload
 
 
@@ -170,23 +186,116 @@ def battle_scene_snapshot(scene: BattleScene) -> dict:
     return scene_review_payload(scene)
 
 
-def all_scene_payloads() -> list[dict]:
-    return [scene_payload(scene) for scene in BATTLE_SCENES]
+def custom_scene_external_id(scene_id: int) -> str:
+    return f"custom-{scene_id}"
 
 
-def get_battle_scene(scene_id: str | None) -> BattleScene | None:
-    return SCENES_BY_ID.get((scene_id or CASUAL_SCENE_ID).strip() or CASUAL_SCENE_ID)
+def custom_scene_database_id(scene_id: str | None) -> int | None:
+    match = CUSTOM_SCENE_ID_PATTERN.fullmatch((scene_id or "").strip())
+    return int(match.group(1)) if match else None
 
 
-def require_battle_scene(scene_id: str | None) -> BattleScene:
-    scene = get_battle_scene(scene_id)
+def _custom_scene_from_row(row: CustomBattleScene, creator_nickname: str | None = None) -> BattleScene:
+    try:
+        parsed_rules = json.loads(row.review_rules_json)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        parsed_rules = []
+    rules = tuple(str(item) for item in parsed_rules if isinstance(item, str) and item.strip())
+    return BattleScene(
+        id=custom_scene_external_id(row.id),
+        icon=row.icon,
+        title=row.title,
+        description=row.description,
+        kind="strict",
+        battle_background=row.battle_background,
+        review_rules=rules,
+        source="custom",
+        creator_user_id=row.creator_user_id,
+        creator_nickname=creator_nickname,
+        revision=row.revision,
+        ranking_started_at=row.ranking_started_at,
+        created_at=row.created_at,
+        status=row.status,
+    )
+
+
+def scene_heat_counts(db: Session) -> dict[str, int]:
+    cutoff = utcnow() - timedelta(days=7)
+    attacker_rows = select(
+        Battle.scene_id.label("scene_id"),
+        Battle.attacker_id.label("user_id"),
+    ).where(Battle.battle_type == "casual", Battle.created_at >= cutoff)
+    defender_rows = select(
+        Battle.scene_id.label("scene_id"),
+        Battle.defender_id.label("user_id"),
+    ).where(Battle.battle_type == "casual", Battle.created_at >= cutoff)
+    participants = union_all(attacker_rows, defender_rows).subquery()
+    rows = db.execute(
+        select(participants.c.scene_id, func.count(func.distinct(participants.c.user_id)))
+        .group_by(participants.c.scene_id)
+    ).all()
+    return {str(scene_id): int(count) for scene_id, count in rows}
+
+
+def all_battle_scenes(db: Session, *, include_inactive: bool = False) -> list[BattleScene]:
+    heat = scene_heat_counts(db)
+    official = [replace(scene, heat=heat.get(scene.id, 0)) for scene in BATTLE_SCENES]
+    query = select(CustomBattleScene, User.nickname).join(User, User.id == CustomBattleScene.creator_user_id)
+    if not include_inactive:
+        query = query.where(CustomBattleScene.status == "active")
+    custom = [
+        replace(_custom_scene_from_row(row, nickname), heat=heat.get(custom_scene_external_id(row.id), 0))
+        for row, nickname in db.execute(query).all()
+    ]
+    official_order = {scene.id: index for index, scene in enumerate(BATTLE_SCENES)}
+    return sorted(
+        [*official, *custom],
+        key=lambda scene: (
+            -scene.heat,
+            0 if scene.source == "official" else 1,
+            official_order.get(scene.id, 0) if scene.source == "official" else -int(scene.created_at.timestamp()),
+            0 if scene.source == "official" else -(custom_scene_database_id(scene.id) or 0),
+        ),
+    )
+
+
+def all_scene_payloads(db: Session) -> list[dict]:
+    return [scene_payload(scene) for scene in all_battle_scenes(db)]
+
+
+def get_battle_scene(
+    scene_id: str | None,
+    db: Session | None = None,
+    *,
+    include_inactive: bool = False,
+) -> BattleScene | None:
+    normalized = (scene_id or CASUAL_SCENE_ID).strip() or CASUAL_SCENE_ID
+    official = SCENES_BY_ID.get(normalized)
+    if official is not None:
+        return official
+    database_id = custom_scene_database_id(normalized)
+    if database_id is None or db is None:
+        return None
+    query = (
+        select(CustomBattleScene, User.nickname)
+        .join(User, User.id == CustomBattleScene.creator_user_id)
+        .where(CustomBattleScene.id == database_id)
+    )
+    if not include_inactive:
+        query = query.where(CustomBattleScene.status == "active")
+    row = db.execute(query).first()
+    return _custom_scene_from_row(row[0], row[1]) if row else None
+
+
+def require_battle_scene(scene_id: str | None, db: Session | None = None) -> BattleScene:
+    scene = get_battle_scene(scene_id, db)
     if scene is None:
         raise HTTPException(status_code=400, detail="战斗场景不存在")
     return scene
 
 
-def is_strict_scene(scene: BattleScene | str | None) -> bool:
+def is_strict_scene(scene: BattleScene | str | None, db: Session | None = None) -> bool:
     if isinstance(scene, BattleScene):
         return scene.kind == "strict"
-    found = get_battle_scene(scene)
+    found = get_battle_scene(scene, db)
     return bool(found and found.kind == "strict")

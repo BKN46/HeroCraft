@@ -337,6 +337,7 @@ class Battle(Base):
         Index("ix_battles_attacker_created", "attacker_id", "created_at"),
         Index("ix_battles_defender_created", "defender_id", "created_at"),
         Index("ix_battles_mode_created", "mode", "created_at"),
+        Index("ix_battles_scene_created", "scene_id", "created_at"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -376,6 +377,35 @@ class SceneLeaderboardCache(Base):
     scene_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     entries_json: Mapped[str] = mapped_column(Text, default="[]")
     generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CustomBattleScene(Base):
+    __tablename__ = "custom_battle_scenes"
+    __table_args__ = (
+        Index("ix_custom_battle_scenes_creator_status", "creator_user_id", "status"),
+        Index("ix_custom_battle_scenes_status_created", "status", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    creator_user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    icon: Mapped[str] = mapped_column(String(64))
+    title: Mapped[str] = mapped_column(String(60))
+    description: Mapped[str] = mapped_column(Text)
+    battle_background: Mapped[str] = mapped_column(String(20))
+    review_rules_json: Mapped[str] = mapped_column(Text, default="[]")
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    creation_cost_diamonds: Mapped[int] = mapped_column(Integer, default=5000)
+    review_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    review_raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ranking_started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    admin_disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    admin_disabled_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    admin_disabled_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class SpeedrunRecord(Base):

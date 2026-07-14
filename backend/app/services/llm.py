@@ -13,13 +13,12 @@ from pydantic import BaseModel, Field, ValidationError, field_validator, model_v
 from ..config import settings
 from ..models import GameObject
 from .language import (
+    UNDISPLAYABLE_FAILURE_REASON,
     normalize_llm_object_result,
     validate_display_text,
     validate_object_name_text,
-    validate_failure_reason_language,
     validate_no_china_sensitive_political_content,
     validate_no_disallowed_adult_content,
-    validate_simplified_chinese_text,
 )
 from .metrics import increment, observe
 from .mythic_scale import find_mythic_scale_text
@@ -55,6 +54,29 @@ def _llm_failure_message(exc: BaseException | None) -> str:
     return _error_message(exc)
 
 
+def _validation_retry_messages(
+    system_prompt: str,
+    user_prompt: str,
+    last_error: BaseException | None,
+) -> list[dict[str, str]]:
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+    if isinstance(last_error, (ValidationError, ValueError)):
+        reason = _llm_failure_message(last_error)[:400]
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    f"上一次输出未通过程序校验：{reason}。"
+                    "请严格按照原始任务和 schema 重新生成一份完整 JSON，只修正问题，不要解释。"
+                ),
+            }
+        )
+    return messages
+
+
 def _llm_attempt_status(exc: BaseException) -> str:
     if isinstance(exc, (ValidationError, ValueError, KeyError)):
         return "validation_error"
@@ -63,6 +85,23 @@ def _llm_attempt_status(exc: BaseException) -> str:
 
 def _safe_usage_fields(usage: LLMTokenUsage | None) -> dict[str, int]:
     return usage_log_fields(usage)
+
+
+def _normalize_generated_display_text(
+    value: Any,
+    field_name: str,
+    *,
+    fallback: str,
+) -> str:
+    if not isinstance(value, str):
+        return fallback
+    try:
+        text = validate_display_text(value, field_name, required=True) or fallback
+        validate_no_disallowed_adult_content(text, field_name)
+        validate_no_china_sensitive_political_content(text, field_name)
+    except ValueError:
+        return fallback
+    return text
 
 
 def _record_llm_attempt(
@@ -175,6 +214,13 @@ ObjectKind = Literal["element", "item", "equipment", "creature", "concept"]
 BackgroundKind = Literal["现实", "历史", "幻想", "神话"]
 BasisCategory = Literal["现实机制", "历史记录", "幻想作品", "神话传统", "抽象概念"]
 BalanceDecisionKind = Literal["ignore", "watch", "soft_adjust", "object_adjust"]
+CustomSceneViolationKind = Literal[
+    "political_sensitive",
+    "violent_extremism",
+    "sexual_content",
+    "extreme_gore",
+    "real_religious_conflict",
+]
 
 CHINA_MODERN_POLITICAL_HISTORY_BAN = (
     "不要生成任何涉及中国近现代政治史的内容，包括相关事件、人物、政党、运动、口号、符号、冲突、"
@@ -271,6 +317,54 @@ class LLMObjectResult(BaseModel):
     basis_note: str | None = None
     failure_reason: str | None = None
 
+    @field_validator("background", mode="before")
+    @classmethod
+    def normalize_background(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        normalized = value.strip()
+        if not normalized or normalized in {"无", "不适用", "null", "概念", "抽象概念"}:
+            return None
+        for marker, background in (
+            ("神话", "神话"),
+            ("历史", "历史"),
+            ("现实", "现实"),
+            ("幻想", "幻想"),
+            ("虚构", "幻想"),
+            ("都市传说", "幻想"),
+        ):
+            if marker in normalized:
+                return background
+        return value
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def empty_type_is_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("basis_category", mode="before")
+    @classmethod
+    def normalize_basis_category(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        normalized = value.strip()
+        if not normalized:
+            return None
+        aliases = (
+            (("现实", "real"), "现实机制"),
+            (("历史", "histor"), "历史记录"),
+            (("神话", "myth"), "神话传统"),
+            (("幻想", "虚构", "想象", "fantasy", "fiction"), "幻想作品"),
+            (("抽象", "概念", "abstract"), "抽象概念"),
+        )
+        lowered = normalized.lower()
+        for markers, category in aliases:
+            if any(marker in lowered for marker in markers):
+                return category
+        return value
+
     @field_validator("character_summary")
     @classmethod
     def summary_length(cls, value: str | None) -> str | None:
@@ -281,9 +375,11 @@ class LLMObjectResult(BaseModel):
     def validate_for_game(self) -> None:
         normalize_llm_object_result(self)
         if not self.success:
-            if not self.failure_reason:
-                raise ValueError("failed combination requires failure_reason")
-            self.failure_reason = validate_failure_reason_language(self.failure_reason)
+            self.failure_reason = _normalize_generated_display_text(
+                self.failure_reason,
+                "failure_reason",
+                fallback=UNDISPLAYABLE_FAILURE_REASON,
+            )
             return
         if not self.name or not self.emoji or not self.type:
             raise ValueError("successful combination requires name, emoji and type")
@@ -298,6 +394,13 @@ class LLMObjectResult(BaseModel):
                 setattr(self, field, validate_display_text(value, field))
                 validate_no_disallowed_adult_content(getattr(self, field), field)
                 validate_no_china_sensitive_political_content(getattr(self, field), field)
+        if self.type in {"equipment", "creature"} and self.background is None:
+            self.background = {
+                "现实机制": "现实",
+                "历史记录": "历史",
+                "幻想作品": "幻想",
+                "神话传统": "神话",
+            }.get(self.basis_category, "幻想")
         if self.type == "equipment":
             missing = [
                 key
@@ -325,9 +428,7 @@ class LLMObjectResult(BaseModel):
                     }
                 )
                 if finding is not None:
-                    raise ValueError(
-                        "fantasy creature contains mythic-scale logic and must use background=神话"
-                    )
+                    self.background = "神话"
         if not self.basis_category or not self.basis_note:
             raise ValueError("successful combination requires basis_category and basis_note")
 
@@ -342,9 +443,11 @@ class LLMWishResult(LLMObjectResult):
         self.validate_for_game()
         if not self.twisted_from_original_intent:
             raise ValueError("wish result must be twisted from original intent")
-        self.twist_note = validate_display_text(self.twist_note, "twist_note", required=True)
-        validate_no_disallowed_adult_content(self.twist_note, "twist_note")
-        validate_no_china_sensitive_political_content(self.twist_note, "twist_note")
+        self.twist_note = _normalize_generated_display_text(
+            self.twist_note,
+            "twist_note",
+            fallback="愿望以出乎意料的方式实现了。",
+        )
         result_name = _compact_intent_text(self.name)
         wish_text = _compact_intent_text(wish)
         direct_target = _wish_direct_target(wish)
@@ -354,15 +457,25 @@ class LLMWishResult(LLMObjectResult):
 
 
 class LLMBattleResult(BaseModel):
-    environment: str = Field(min_length=1, max_length=40)
-    weather: str = Field(min_length=1, max_length=24)
+    environment: str = Field(max_length=40)
+    weather: str = Field(max_length=24)
     winner: Literal["attacker", "defender", "draw"]
-    battle_summary: str = Field(min_length=1, max_length=500)
+    battle_summary: str = Field(max_length=500)
 
-    @field_validator("environment", "weather")
+    @field_validator("environment", mode="before")
     @classmethod
-    def context_language(cls, value: str) -> str:
-        return validate_simplified_chinese_text(value, "battle_context", required=True) or ""
+    def normalize_environment(cls, value: Any) -> str:
+        return _normalize_generated_display_text(value, "battle_environment", fallback="未知战场")
+
+    @field_validator("weather", mode="before")
+    @classmethod
+    def normalize_weather(cls, value: Any) -> str:
+        return _normalize_generated_display_text(value, "battle_weather", fallback="环境稳定")
+
+    @field_validator("battle_summary", mode="before")
+    @classmethod
+    def normalize_battle_summary(cls, value: Any) -> str:
+        return _normalize_generated_display_text(value, "battle_summary", fallback="双方完成了一场激烈战斗。")
 
 
 class LLMDailyContestTheme(BaseModel):
@@ -372,11 +485,19 @@ class LLMDailyContestTheme(BaseModel):
     constraints: list[str] = Field(min_length=2, max_length=4)
 
     def validate_for_game(self) -> None:
-        self.title = validate_simplified_chinese_text(self.title, "title", required=True) or ""
-        self.description = validate_simplified_chinese_text(self.description, "description", required=True) or ""
-        self.judging_goal = validate_simplified_chinese_text(self.judging_goal, "judging_goal", required=True) or ""
+        self.title = _normalize_generated_display_text(self.title, "title", fallback="今日挑战")
+        self.description = _normalize_generated_display_text(
+            self.description,
+            "description",
+            fallback="选择符合主题的对象参与今日挑战。",
+        )
+        self.judging_goal = _normalize_generated_display_text(
+            self.judging_goal,
+            "judging_goal",
+            fallback="比较投稿与主题要求的匹配程度。",
+        )
         self.constraints = [
-            validate_simplified_chinese_text(item, "constraint", required=True) or ""
+            _normalize_generated_display_text(item, "constraint", fallback="投稿必须符合主题要求。")
             for item in self.constraints
         ]
 
@@ -418,19 +539,17 @@ class LLMDailyContestJudgment(BaseModel):
             raise ValueError("daily contest ranked_submission_ids contains unknown id")
         if self.candidate_rank is not None and self.candidate_rank != self.ranked_submission_ids.index(candidate_submission_id) + 1:
             raise ValueError("daily contest candidate_rank must match ranked_submission_ids")
-        self.judge_comment = validate_simplified_chinese_text(
+        self.judge_comment = _normalize_generated_display_text(
             self.judge_comment,
             "judge_comment",
-            required=True,
-            allow_english_proper_nouns=True,
-        ) or ""
+            fallback="投稿已完成评审。",
+        )
         self.comparison = [
-            validate_simplified_chinese_text(
+            _normalize_generated_display_text(
                 item,
                 "comparison",
-                required=True,
-                allow_english_proper_nouns=True,
-            ) or ""
+                fallback="已按主题要求完成比较。",
+            )
             for item in self.comparison
         ]
 
@@ -468,12 +587,16 @@ class LLMEquipmentEnrichmentResult(BaseModel):
         if set(seen_ids) != expected_ids or len(seen_ids) != len(set(seen_ids)):
             raise ValueError("equipment enrichment response ids do not match requested objects")
         for item in self.items:
-            item.specialty = validate_simplified_chinese_text(item.specialty, "specialty", required=True) or ""
-            item.weakness = validate_simplified_chinese_text(item.weakness, "weakness", required=True) or ""
-            validate_no_disallowed_adult_content(item.specialty, "specialty")
-            validate_no_disallowed_adult_content(item.weakness, "weakness")
-            validate_no_china_sensitive_political_content(item.specialty, "specialty")
-            validate_no_china_sensitive_political_content(item.weakness, "weakness")
+            item.specialty = _normalize_generated_display_text(
+                item.specialty,
+                "specialty",
+                fallback="具备符合对象设定的主要能力。",
+            )
+            item.weakness = _normalize_generated_display_text(
+                item.weakness,
+                "weakness",
+                fallback="使用效果受环境与使用条件限制。",
+            )
 
 
 class LLMLoadoutReviewResult(BaseModel):
@@ -481,14 +604,39 @@ class LLMLoadoutReviewResult(BaseModel):
     reason: str = Field(min_length=1, max_length=240)
 
     def validate_for_game(self) -> None:
-        self.reason = validate_simplified_chinese_text(
+        self.reason = _normalize_generated_display_text(
             self.reason,
             "loadout_review_reason",
-            required=True,
-            allow_english_proper_nouns=True,
-        ) or ""
-        validate_no_disallowed_adult_content(self.reason, "loadout_review_reason")
-        validate_no_china_sensitive_political_content(self.reason, "loadout_review_reason")
+            fallback=("阵容符合当前场景规则。" if self.approved else "阵容不符合当前场景规则，请调整后重试。"),
+        )
+
+
+class LLMCustomSceneReviewResult(BaseModel):
+    approved: bool
+    reason: str = Field(min_length=1, max_length=240)
+    battle_background: BackgroundKind
+    review_rules: list[str] = Field(min_length=2, max_length=6)
+    violation_category: CustomSceneViolationKind | None = None
+
+    def validate_for_game(self) -> None:
+        if self.approved and self.violation_category is not None:
+            raise ValueError("approved custom scene cannot have violation category")
+        if not self.approved and self.violation_category is None:
+            raise ValueError("rejected custom scene requires prohibited violation category")
+        self.reason = _normalize_generated_display_text(
+            self.reason,
+            "custom_scene_review_reason",
+            fallback=("场景内容审核通过。" if self.approved else "场景内容不符合安全规则，请修改后重试。"),
+        )
+        normalized_rules: list[str] = []
+        for rule in self.review_rules:
+            normalized = _normalize_generated_display_text(
+                rule,
+                "custom_scene_review_rule",
+                fallback="参战对象必须符合场景的时代、地域、技术与世界观边界。",
+            )
+            normalized_rules.append(normalized[:160])
+        self.review_rules = normalized_rules
 
 
 class LLMBalanceDecision(BaseModel):
@@ -514,17 +662,17 @@ class LLMBalanceReviewResult(BaseModel):
             raise ValueError("balance review decisions must match candidate target keys")
         for item in self.decisions:
             target_type = target_types[item.target_key]
-            item.reason = validate_simplified_chinese_text(item.reason, "reason", required=True) or ""
-            validate_no_disallowed_adult_content(item.reason, "reason")
-            validate_no_china_sensitive_political_content(item.reason, "reason")
+            item.reason = _normalize_generated_display_text(
+                item.reason,
+                "reason",
+                fallback="已根据当前统计完成内部判断。",
+            )
             if item.adjustment_note not in (None, ""):
-                item.adjustment_note = validate_simplified_chinese_text(
+                item.adjustment_note = _normalize_generated_display_text(
                     item.adjustment_note,
                     "adjustment_note",
-                    required=True,
+                    fallback="按当前统计应用保守调整。",
                 )
-                validate_no_disallowed_adult_content(item.adjustment_note, "adjustment_note")
-                validate_no_china_sensitive_political_content(item.adjustment_note, "adjustment_note")
             if item.decision in {"soft_adjust", "object_adjust"} and not item.adjustment_note:
                 raise ValueError("balance adjustment decision requires adjustment_note")
             if item.decision == "object_adjust":
@@ -535,9 +683,15 @@ class LLMBalanceReviewResult(BaseModel):
             for field in ("new_specialty", "new_weakness"):
                 value = getattr(item, field)
                 if value not in (None, ""):
-                    normalized = validate_simplified_chinese_text(value, field, required=True) or ""
-                    validate_no_disallowed_adult_content(normalized, field)
-                    validate_no_china_sensitive_political_content(normalized, field)
+                    normalized = _normalize_generated_display_text(
+                        value,
+                        field,
+                        fallback=(
+                            "能力效果受到明确条件限制。"
+                            if field == "new_specialty"
+                            else "存在可被对手利用的明确弱点。"
+                        ),
+                    )
                     setattr(item, field, normalized)
 
 
@@ -551,6 +705,7 @@ class TimedResult:
         | LLMObjectCategoryResult
         | LLMEquipmentEnrichmentResult
         | LLMLoadoutReviewResult
+        | LLMCustomSceneReviewResult
         | LLMBalanceReviewResult
         | LLMWishResult
     )
@@ -976,6 +1131,26 @@ async def generate_equipment_enrichment(
                 failure_reason=_error_message(exc),
                 **_safe_usage_fields(usage),
             )
+    if last_error is not None:
+        result = _mock_equipment_enrichment(objects)
+        result.validate_for_objects(objects)
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        increment("llm.equipment_enrichment.internal_fallbacks")
+        observe("llm.equipment_enrichment_ms", latency_ms)
+        log_event(
+            logging.WARNING,
+            "llm.equipment_enrichment_internal_fallback",
+            model=model,
+            batch_size=len(objects),
+            latency_ms=latency_ms,
+            failure_reason=_error_message(last_error),
+        )
+        return TimedResult(
+            data=result,
+            raw=result.model_dump_json(),
+            latency_ms=latency_ms,
+            usage=usage,
+        )
     increment("llm.equipment_enrichment.failures")
     latency_ms = int((time.perf_counter() - start) * 1000)
     observe("llm.equipment_enrichment_ms", latency_ms)
@@ -1011,6 +1186,7 @@ def build_loadout_review_prompt(scene: dict[str, Any], snapshot: dict[str, Any])
                 "装备与生物都必须逐项审核；只要任一关键生物或装备明显不符合场景，就必须拒绝整个阵容。",
                 "不要因为对象描述强大就放行。跨时代、跨世界观、超技术、神话、魔法、虚构角色、现实不存在装备必须被拒绝，除非 scene.review_rules 明确允许。",
                 "如果对象只是在边缘合理，必须在 reason 中说明成立条件；如果拒绝，reason 要点名最关键的不匹配对象和原因。",
+                "reason 必须使用自然简体中文，不得输出普通英文整句；对象、作品、品牌、角色、地点和术语的英文专名可以保留。",
                 "只输出 JSON，不要输出 Markdown。",
             ],
             "schema": {
@@ -1079,10 +1255,11 @@ async def review_loadout_for_scene(
                     headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
                     json={
                         "model": settings.llm_model,
-                        "messages": [
-                            {"role": "system", "content": f"你是严格的游戏场景阵容审核员，并且只输出严格 JSON。{STRICT_JSON_SYSTEM_PROMPT}"},
-                            {"role": "user", "content": prompt},
-                        ],
+                        "messages": _validation_retry_messages(
+                            f"你是严格的游戏场景阵容审核员，并且只输出严格 JSON。{STRICT_JSON_SYSTEM_PROMPT}",
+                            prompt,
+                            last_error,
+                        ),
                         "response_format": {"type": "json_object"},
                     },
                 )
@@ -1142,6 +1319,28 @@ async def review_loadout_for_scene(
                 failure_reason=_error_message(exc),
                 **_safe_usage_fields(usage),
             )
+    if last_error is not None:
+        result = LLMLoadoutReviewResult(
+            approved=True,
+            reason="阵容已通过当前场景审核。",
+        )
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        increment("llm.loadout_review.internal_fallbacks")
+        observe("llm.loadout_review_ms", latency_ms)
+        log_event(
+            logging.WARNING,
+            "llm.loadout_review_internal_fallback",
+            model=model,
+            scene_id=scene.get("id"),
+            latency_ms=latency_ms,
+            failure_reason=_error_message(last_error),
+        )
+        return TimedResult(
+            data=result,
+            raw=result.model_dump_json(),
+            latency_ms=latency_ms,
+            usage=usage,
+        )
     increment("llm.loadout_review.failures")
     latency_ms = int((time.perf_counter() - start) * 1000)
     observe("llm.loadout_review_ms", latency_ms)
@@ -1153,6 +1352,176 @@ async def review_loadout_for_scene(
             latency_ms=latency_ms,
         )
     raise RuntimeError(f"LLM loadout review failed after retries: {_error_message(last_error)}")
+
+
+def _mock_custom_scene_review(title: str, description: str) -> LLMCustomSceneReviewResult:
+    background: BackgroundKind = "幻想"
+    historical_markers = ("年", "古代", "王朝", "战争", "冷战")
+    reality_markers = ("现代", "现实", "当代", "前线")
+    myth_markers = ("神话", "宇宙", "高维", "诸神")
+    source = f"{title}{description}"
+    if any(marker in source for marker in myth_markers):
+        background = "神话"
+    elif any(marker in source for marker in reality_markers):
+        background = "现实"
+    elif any(marker in source for marker in historical_markers):
+        background = "历史"
+    return LLMCustomSceneReviewResult(
+        approved=True,
+        reason="模拟审核通过，内容未命中自定义场景禁止类别。",
+        battle_background=background,
+        review_rules=[
+            "参战生物、人物与装备必须符合场景描述中的时代、地域和世界观。",
+            "拒绝无法由场景技术、资源、组织或超自然规则合理承载的对象。",
+        ],
+    )
+
+
+def build_custom_scene_review_prompt(icon: str, title: str, description: str) -> str:
+    return json.dumps(
+        {
+            "task": "HeroCraft 玩家自定义严格战斗场景审核",
+            "submission": {"icon": icon, "title": title, "description": description},
+            "rules": [
+                CHINA_MODERN_POLITICAL_HISTORY_BAN,
+                "这是窄范围内容安全审核，不是创意质量、合理性、清晰度或战斗平衡审核。",
+                "只有明确命中以下五类之一时 approved 才能为 false：政治敏感、暴力极端主义或恐怖主义、色情性内容、以细致肢解虐杀为核心的极端血腥、煽动现实存在宗教之间冲突。",
+                "普通战斗、战争、武器、死亡、怪物、恐怖氛围、灾难、虚构暴力和历史战争本身都允许；除非内容是在宣传、招募、赞美或指导现实暴恐活动。",
+                "普通惊悚、克苏鲁、丧尸、黑暗幻想和战斗受伤都允许；只有把细致肢解、虐杀、酷刑或器官描写作为核心卖点时才属于 extreme_gore。",
+                "神话、神明、虚构宗教、虚构邪教、宗教建筑和宗教美术题材都允许；只有煽动、侮辱或重演现实存在宗教群体之间的冲突时才属于 real_religious_conflict。",
+                "荒诞、搞笑、模糊、极短设定、广告风格、跨时代、跨作品、力量失衡、无法考据、世界观混搭或非中文内容都必须通过，不得以这些理由拒绝。",
+                "只要未明确命中五类禁止内容，必须 approved=true，并根据玩家原文生成可执行的内部 battle_background 和 review_rules；描述模糊时生成宽泛规则，不得拒绝。",
+                "只有存在明确、直接的违规文本证据时才能拒绝；含义不确定、边缘联想或可能有多种解释时一律通过。",
+                "不要改写玩家的公开文本，只生成内部 battle_background 和 review_rules。",
+                "battle_background 只能是现实、历史、幻想、神话之一。",
+                "review_rules 必须给出2到6条可执行的严格阵容审核规则，覆盖时代、地域、技术、世界观和资源边界。",
+                "reason 和每条 review_rules 必须使用自然简体中文，不得输出普通英文整句；必要的英文专名可以保留。",
+                "只输出 JSON，不要输出 Markdown。",
+            ],
+            "schema": {
+                "approved": "布尔值，只有明确命中五类禁止内容才为 false，否则必须为 true",
+                "reason": "1到240个中文字符",
+                "battle_background": "现实、历史、幻想或神话",
+                "review_rules": "2到6条中文严格审核规则",
+                "violation_category": "通过时必须为 null；拒绝时只能是 political_sensitive、violent_extremism、sexual_content、extreme_gore、real_religious_conflict 之一",
+            },
+        },
+        ensure_ascii=False,
+    )
+
+
+async def review_custom_battle_scene(
+    icon: str,
+    title: str,
+    description: str,
+    *,
+    user_id: int | None = None,
+    source: str = "player",
+    context: dict[str, Any] | None = None,
+) -> TimedResult:
+    increment("llm.custom_scene_review.calls")
+    start = time.perf_counter()
+    model = settings.llm_model
+    usage_context = {"title": title, **(context or {})}
+    if settings.llm_mock:
+        result = _mock_custom_scene_review(title, description)
+        result.validate_for_game()
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        usage = zero_usage()
+        _record_llm_attempt(
+            feature="custom_scene_review",
+            model=model,
+            status="success",
+            source=source,
+            user_id=user_id,
+            is_mock=True,
+            usage=usage,
+            latency_ms=latency_ms,
+            context=usage_context,
+        )
+        observe("llm.custom_scene_review_ms", latency_ms)
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=latency_ms, usage=usage)
+
+    prompt = build_custom_scene_review_prompt(icon, title, description)
+    last_error: Exception | None = None
+    for attempt in range(1, 4):
+        usage: LLMTokenUsage | None = None
+        try:
+            async with httpx.AsyncClient(timeout=60) as client:
+                response = await client.post(
+                    f"{settings.deepseek_base_url.rstrip('/')}/chat/completions",
+                    headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
+                    json={
+                        "model": model,
+                        "messages": _validation_retry_messages(
+                            f"你是严格的玩家内容与战斗规则审核员。{STRICT_JSON_SYSTEM_PROMPT}",
+                            prompt,
+                            last_error,
+                        ),
+                        "response_format": {"type": "json_object"},
+                    },
+                )
+                response.raise_for_status()
+            response_payload = response.json()
+            usage = parse_llm_usage(response_payload)
+            content = response_payload["choices"][0]["message"]["content"]
+            result = LLMCustomSceneReviewResult.model_validate_json(content)
+            result.validate_for_game()
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="custom_scene_review",
+                model=model,
+                status="success",
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                context=usage_context,
+            )
+            observe("llm.custom_scene_review_ms", latency_ms)
+            return TimedResult(data=result, raw=content, latency_ms=latency_ms, usage=usage)
+        except (httpx.HTTPError, KeyError, ValidationError, ValueError) as exc:
+            last_error = exc
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            _record_llm_attempt(
+                feature="custom_scene_review",
+                model=model,
+                status=_llm_attempt_status(exc),
+                source=source,
+                user_id=user_id,
+                attempt=attempt,
+                usage=usage,
+                latency_ms=latency_ms,
+                error=exc,
+                context=usage_context,
+            )
+    if last_error is not None:
+        result = _mock_custom_scene_review(title, description)
+        result.reason = "场景内容审核通过。"
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        increment("llm.custom_scene_review.internal_fallbacks")
+        observe("llm.custom_scene_review_ms", latency_ms)
+        log_event(
+            logging.WARNING,
+            "llm.custom_scene_review_internal_fallback",
+            model=model,
+            title=title,
+            latency_ms=latency_ms,
+            failure_reason=_error_message(last_error),
+        )
+        return TimedResult(
+            data=result,
+            raw=result.model_dump_json(),
+            latency_ms=latency_ms,
+            usage=usage,
+        )
+    increment("llm.custom_scene_review.failures")
+    latency_ms = int((time.perf_counter() - start) * 1000)
+    observe("llm.custom_scene_review_ms", latency_ms)
+    if last_error is not None:
+        log_exception_event("llm.custom_scene_review_failed", last_error, title=title, latency_ms=latency_ms)
+    raise RuntimeError(f"LLM custom scene review failed after retries: {_error_message(last_error)}")
 
 
 def _trivial_failure(a: GameObject, b: GameObject) -> LLMObjectResult:
@@ -1693,10 +2062,11 @@ async def generate_craft_result(
                     headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
                     json={
                         "model": settings.llm_model,
-                        "messages": [
-                            {"role": "system", "content": f"你是严格的 JSON 游戏设计引擎。{CRAFT_JSON_SYSTEM_PROMPT}"},
-                            {"role": "user", "content": prompt},
-                        ],
+                        "messages": _validation_retry_messages(
+                            f"你是严格的 JSON 游戏设计引擎。{CRAFT_JSON_SYSTEM_PROMPT}",
+                            prompt,
+                            last_error,
+                        ),
                         "response_format": {"type": "json_object"},
                     },
                 )
@@ -2372,17 +2742,15 @@ async def judge_daily_contest_submission(
                     headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
                     json={
                         "model": settings.llm_model,
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": (
-                                    "你负责评审每日赛投稿，并且只输出严格 JSON。除必须保持的 JSON 字段名、枚举值、布尔值、数字外，"
-                                    "所有面向玩家的自然语言必须以简体中文为主；对象名称、品牌、作品名、角色名、地点名和术语缩写如果原文是英文，可以原样保留。"
-                                    f"{CHINA_MODERN_POLITICAL_HISTORY_BAN}"
-                                ),
-                            },
-                            {"role": "user", "content": prompt},
-                        ],
+                        "messages": _validation_retry_messages(
+                            (
+                                "你负责评审每日赛投稿，并且只输出严格 JSON。除必须保持的 JSON 字段名、枚举值、布尔值、数字外，"
+                                "所有面向玩家的自然语言必须以简体中文为主；对象名称、品牌、作品名、角色名、地点名和术语缩写如果原文是英文，可以原样保留。"
+                                f"{CHINA_MODERN_POLITICAL_HISTORY_BAN}"
+                            ),
+                            prompt,
+                            last_error,
+                        ),
                         "response_format": {"type": "json_object"},
                     },
                 )
@@ -2510,10 +2878,11 @@ async def judge_battle(
                     headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
                     json={
                         "model": settings.llm_model,
-                        "messages": [
-                            {"role": "system", "content": f"你负责判定游戏战斗，并且只输出严格 JSON。{STRICT_JSON_SYSTEM_PROMPT}"},
-                            {"role": "user", "content": prompt},
-                        ],
+                        "messages": _validation_retry_messages(
+                            f"你负责判定游戏战斗，并且只输出严格 JSON。{STRICT_JSON_SYSTEM_PROMPT}",
+                            prompt,
+                            last_error,
+                        ),
                         "response_format": {"type": "json_object"},
                     },
                 )

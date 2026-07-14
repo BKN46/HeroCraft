@@ -26,7 +26,7 @@ from sqlalchemy import func, inspect, select  # noqa: E402
 
 from backend.app.db import Base, SessionLocal, engine  # noqa: E402
 from backend.app.main import app  # noqa: E402
-from backend.app.models import AdminAudit, Battle, Bounty, BountyClaim, BountyTempMaterial, BountyTempMaterialUse, DailyContest, DailyContestSubmission, GameObject, LeaderboardCache, LLMTokenUsageRecord, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerBitmap, PlayerDiscovery, PlayerObjectPreference, PlazaCraftPurchase, PlazaCraftUse, PlazaDisplay, Recipe, Season, SpeedrunChallengeSetting, SpeedrunRecord, User  # noqa: E402
+from backend.app.models import AdminAudit, Battle, Bounty, BountyClaim, BountyTempMaterial, BountyTempMaterialUse, CustomBattleScene, DailyContest, DailyContestSubmission, Friendship, GameObject, LeaderboardCache, LLMTokenUsageRecord, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerBitmap, PlayerDiscovery, PlayerObjectPreference, PlazaCraftPurchase, PlazaCraftUse, PlazaDisplay, Recipe, SceneLeaderboardCache, Season, SpeedrunChallengeSetting, SpeedrunRecord, User  # noqa: E402
 from backend.app.services import battle as battle_service, craft as craft_service, equipment_enrichment as equipment_enrichment_service, object_catalog, player_objects  # noqa: E402
 from backend.app.services import daily_contest as daily_contest_service  # noqa: E402
 from backend.app.routers import plaza as plaza_router  # noqa: E402
@@ -35,7 +35,7 @@ from backend.app.services.consistency import combined_consistency_report  # noqa
 from backend.app.services.craft import load_recipe_cache, recipe_cache_key, recipe_cache_snapshot  # noqa: E402
 from backend.app.services.easter_eggs import EASTER_EGG_SOURCE, EASTER_EGG_UNOPENED_REASON  # noqa: E402
 from backend.app.services.economy import STAMINA_MAX  # noqa: E402
-from backend.app.services.llm import DailyContestJudgmentValidationError, LLMBattleResult, LLMDailyContestJudgment, LLMEquipmentEnrichmentResult, LLMObjectCategoryResult, LLMObjectResult, LLMWishResult, TimedResult  # noqa: E402
+from backend.app.services.llm import DailyContestJudgmentValidationError, LLMBattleResult, LLMCustomSceneReviewResult, LLMDailyContestJudgment, LLMDailyContestTheme, LLMEquipmentEnrichmentResult, LLMObjectCategoryResult, LLMObjectResult, LLMWishResult, TimedResult  # noqa: E402
 from backend.app.services.llm_usage import LLMTokenUsage, record_llm_usage  # noqa: E402
 from backend.app.services.metrics import snapshot as metrics_snapshot  # noqa: E402
 from backend.app.services.player_objects import PLAYER_OBJECT_STORAGE_LIMIT  # noqa: E402
@@ -929,6 +929,7 @@ def test_subtract_craft_is_directional_and_cached():
 def test_object_detail_lists_only_discovered_craft_sources():
     with TestClient(app) as client:
         cookies = _register(client, "detail-source-user", "来源玩家")
+        outsider_cookies = _register(client, "detail-source-outsider", "来源外部玩家")
         crafted = _craft(client, cookies, "水", "火")
         steam = crafted["result"]
         water = _object_named(client, cookies, "水")
@@ -951,6 +952,11 @@ def test_object_detail_lists_only_discovered_craft_sources():
                 )
             )
             db.commit()
+            hidden_id = hidden.id
+
+        hidden_response = client.get(f"/api/objects/{hidden_id}", cookies=outsider_cookies)
+        assert hidden_response.status_code == 403, hidden_response.text
+        assert hidden_response.json()["detail"] == "对象尚未被该玩家发现"
 
         response = client.get(f"/api/objects/{steam['id']}", cookies=cookies)
         assert response.status_code == 200, response.text
@@ -959,6 +965,29 @@ def test_object_detail_lists_only_discovered_craft_sources():
         assert [(source["ingredient_a"]["id"], source["ingredient_b"]["id"]) for source in body["craft_sources"]] == [
             (water["id"], fire["id"])
         ]
+
+
+def test_object_detail_rate_limit_is_per_player_and_suppresses_rejection_logs(caplog):
+    with TestClient(app) as client:
+        first_cookies = _register(client, "detail-rate-first", "详情限流甲")
+        second_cookies = _register(client, "detail-rate-second", "详情限流乙")
+        first_object = _object_named(client, first_cookies, "水")
+        second_object = _object_named(client, second_cookies, "水")
+
+        first = client.get(f"/api/objects/{first_object['id']}", cookies=first_cookies)
+        assert first.status_code == 200, first.text
+
+        caplog.clear()
+        rejected = client.get(f"/api/objects/{first_object['id']}", cookies=first_cookies)
+        assert rejected.status_code == 429, rejected.text
+        assert rejected.headers["retry-after"] == "1"
+        assert not any(
+            record.name == "herocraft" and '"status_code": 429' in record.getMessage()
+            for record in caplog.records
+        )
+
+        other_player = client.get(f"/api/objects/{second_object['id']}", cookies=second_cookies)
+        assert other_player.status_code == 200, other_player.text
 
 
 def test_auth_tracks_last_login_and_admin_player_summary():
@@ -1089,6 +1118,101 @@ def test_auth_rejects_sensitive_nicknames_and_keeps_duplicate_errors():
         duplicate = client.patch("/api/auth/profile", json={"nickname": "重复昵称玩家"}, cookies=cookies)
         assert duplicate.status_code == 409
         assert duplicate.json()["detail"] == "昵称已存在"
+
+
+def test_profile_rename_updates_public_nickname_snapshots():
+    with TestClient(app) as client:
+        label = _unique_label()
+        old_nickname = f"改名前{label}"
+        new_nickname = f"改名后{label}"
+        conflicting_nickname = f"已存在昵称{label}"
+        cookies = _register(client, f"profile-rename-{label}", old_nickname)
+        _register(client, f"profile-rename-conflict-{label}", conflicting_nickname)
+        user_id = client.get("/api/auth/me", cookies=cookies).json()["user"]["id"]
+
+        with SessionLocal() as db:
+            obj = GameObject(
+                name=f"改名首发对象{label}",
+                emoji="✨",
+                type="concept",
+                description="验证玩家改名后首发昵称同步。",
+                first_discoverer_id=user_id,
+                first_discoverer_nickname=old_nickname,
+            )
+            contest = DailyContest(
+                contest_date=date(1900, 1, 1),
+                title="改名同步测试",
+                description="验证日赛公开昵称同步。",
+                judging_goal="昵称一致",
+                constraints_json="[]",
+            )
+            season = Season(
+                month=f"n{label[-6:]}",
+                starts_at=datetime(1900, 1, 1, tzinfo=timezone.utc),
+                ends_at=datetime(1900, 2, 1, tzinfo=timezone.utc),
+                status="archived",
+            )
+            db.add_all([obj, contest, season])
+            db.flush()
+            assert set_object(db, user_id, obj.id)
+            db.add(PlayerDiscovery(user_id=user_id, object_id=obj.id, method="craft"))
+            db.add(
+                DailyContestSubmission(
+                    contest_id=contest.id,
+                    user_id=user_id,
+                    user_nickname=old_nickname,
+                    object_id=obj.id,
+                    object_snapshot_json="{}",
+                    eligible=True,
+                    entered_leaderboard=True,
+                    final_rank=1,
+                    judge_comment="测试",
+                    comparison_json="[]",
+                )
+            )
+            db.add(LeaderboardCache(season_id=season.id, mode="solo", background_pool="现实", entries_json="[]"))
+            scene_cache_id = f"nickname-{label}"
+            db.add(SceneLeaderboardCache(scene_id=scene_cache_id, entries_json="[]"))
+            db.commit()
+            object_id = obj.id
+            contest_id = contest.id
+            season_id = season.id
+
+        conflict = client.patch("/api/auth/profile", json={"nickname": conflicting_nickname}, cookies=cookies)
+        assert conflict.status_code == 409, conflict.text
+        with SessionLocal() as db:
+            obj = db.get(GameObject, object_id)
+            assert obj is not None
+            assert obj.first_discoverer_nickname == old_nickname
+            assert db.scalar(select(LeaderboardCache).where(LeaderboardCache.season_id == season_id)) is not None
+            assert db.scalar(select(SceneLeaderboardCache).where(SceneLeaderboardCache.scene_id == scene_cache_id)) is not None
+
+        unchanged = client.patch("/api/auth/profile", json={"nickname": old_nickname}, cookies=cookies)
+        assert unchanged.status_code == 200, unchanged.text
+        with SessionLocal() as db:
+            assert db.scalar(select(LeaderboardCache).where(LeaderboardCache.season_id == season_id)) is not None
+            assert db.scalar(select(SceneLeaderboardCache).where(SceneLeaderboardCache.scene_id == scene_cache_id)) is not None
+
+        renamed = client.patch("/api/auth/profile", json={"nickname": new_nickname}, cookies=cookies)
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["user"]["nickname"] == new_nickname
+        listed = _object_named(client, cookies, f"改名首发对象{label}")
+        assert listed["first_discoverer_nickname"] == new_nickname
+        detail = client.get(f"/api/objects/{object_id}", cookies=cookies)
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["first_discoverer_nickname"] == new_nickname
+
+        with SessionLocal() as db:
+            obj = db.get(GameObject, object_id)
+            assert obj is not None
+            assert obj.first_discoverer_nickname == new_nickname
+            submission = db.scalar(
+                select(DailyContestSubmission).where(DailyContestSubmission.contest_id == contest_id)
+            )
+            assert submission is not None
+            assert submission.user_nickname == new_nickname
+            assert db.scalar(select(LeaderboardCache).where(LeaderboardCache.season_id == season_id)) is None
+            assert db.scalar(select(SceneLeaderboardCache).where(SceneLeaderboardCache.scene_id == scene_cache_id)) is None
 
 
 def test_profile_updates_craft_category_inheritance_preference():
@@ -1822,6 +1946,47 @@ def test_daily_contest_today_generates_and_reuses_theme():
         assert first_body["leaderboard"] == []
 
 
+def test_concurrent_daily_contest_theme_waiter_releases_transaction(monkeypatch):
+    _clear_daily_contests()
+    calls = 0
+
+    async def scenario():
+        nonlocal calls
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def fake_generate(_contest_date, **_kwargs):
+            nonlocal calls
+            calls += 1
+            started.set()
+            await finish.wait()
+            result = LLMDailyContestTheme(
+                title="并发日赛主题",
+                description="验证等待主题锁时不会占用数据库事务。",
+                judging_goal="测试并发主题复用。",
+                constraints=["限制一", "限制二"],
+            )
+            return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=10)
+
+        monkeypatch.setattr(daily_contest_service, "generate_daily_contest_theme", fake_generate)
+        with SessionLocal() as first_db, SessionLocal() as second_db:
+            first_task = asyncio.create_task(daily_contest_service.ensure_daily_contest(first_db))
+            await started.wait()
+            second_task = asyncio.create_task(daily_contest_service.ensure_daily_contest(second_db))
+            await asyncio.sleep(0.01)
+            assert not second_db.in_transaction()
+            finish.set()
+            first, second = await asyncio.gather(first_task, second_task)
+            return first.id, second.id
+
+    try:
+        first_id, second_id = asyncio.run(scenario())
+        assert calls == 1
+        assert first_id == second_id
+    finally:
+        _clear_daily_contests()
+
+
 def test_daily_contest_rejects_undiscovered_object_without_consuming_attempts():
     _clear_daily_contests()
     with TestClient(app) as client:
@@ -2365,6 +2530,85 @@ def test_concurrent_same_craft_combination_calls_llm_once(monkeypatch):
         assert first_result["result"].id == second_result["result"].id
 
 
+def test_craft_rehydrates_database_recipe_without_calling_llm(monkeypatch):
+    async def unexpected_generate(*_args, **_kwargs):
+        raise AssertionError("LLM should not be called when the recipe already exists in the database")
+
+    with TestClient(app) as client:
+        cookies = _register(client, "craft-db-cache-user", "合成数据库缓存玩家")
+        user_id = client.get("/api/auth/me", cookies=cookies).json()["user"]["id"]
+        with SessionLocal() as db:
+            user = db.get(User, user_id)
+            assert user is not None
+            first = object_catalog.create_game_object(
+                db,
+                name=f"数据库缓存原料甲{_unique_label()}",
+                emoji="🧱",
+                type="item",
+                description="数据库缓存回查测试原料甲。",
+            )
+            second = object_catalog.create_game_object(
+                db,
+                name=f"数据库缓存原料乙{_unique_label()}",
+                emoji="🪵",
+                type="item",
+                description="数据库缓存回查测试原料乙。",
+            )
+            result = object_catalog.create_game_object(
+                db,
+                name=f"数据库缓存产物{_unique_label()}",
+                emoji="🏠",
+                type="item",
+                description="数据库中已存在的合成产物。",
+            )
+            for ingredient in (first, second):
+                assert set_object(db, user_id, ingredient.id)
+                db.add(PlayerDiscovery(user_id=user_id, object_id=ingredient.id, method="test"))
+            key = craft_service.recipe_cache_key("add", first.id, second.id)
+            db.add(
+                Recipe(
+                    operation="add",
+                    ingredient_a_id=key[1],
+                    ingredient_b_id=key[2],
+                    result_object_id=result.id,
+                    failed=False,
+                )
+            )
+            stamina_before = user.stamina
+            ingredient_ids = [first.id, second.id]
+            result_id = result.id
+            db.commit()
+
+        craft_service.recipe_cache.pop(key, None)
+        monkeypatch.setattr(craft_service, "generate_craft_result", unexpected_generate)
+        with SessionLocal() as db:
+            user = db.get(User, user_id)
+            assert user is not None
+            response = asyncio.run(craft_service.craft_objects(db, user, ingredient_ids))
+
+        assert response["success"] is True
+        assert response["cached"] is True
+        assert response["result"].id == result_id
+        assert response["new_discovery"] is True
+        with SessionLocal() as db:
+            assert db.scalar(
+                select(func.count(Recipe.id)).where(
+                    Recipe.operation == key[0],
+                    Recipe.ingredient_a_id == key[1],
+                    Recipe.ingredient_b_id == key[2],
+                )
+            ) == 1
+            assert db.scalar(
+                select(func.count(PlayerDiscovery.id)).where(
+                    PlayerDiscovery.user_id == user_id,
+                    PlayerDiscovery.object_id == result_id,
+                )
+            ) == 1
+            user = db.get(User, user_id)
+            assert user is not None
+            assert user.stamina == stamina_before - 1
+
+
 def test_craft_llm_failure_returns_clear_error_without_recipe(monkeypatch, caplog):
     async def fail_generate(_a, _b, _operation="add", **_kwargs):
         raise RuntimeError("mock craft failure")
@@ -2611,6 +2855,70 @@ def test_strict_scene_loadout_review_saves_per_scene_and_rejects_failure(monkeyp
                 )
                 is None
             )
+
+
+def test_delete_loadout_removes_defender_from_scene_matching():
+    with TestClient(app) as client:
+        label = _unique_label()
+        attacker_login = f"clear-loadout-attacker-{label}"
+        defender_login = f"clear-loadout-defender-{label}"
+        attacker = _register(client, attacker_login, f"清阵挑战者{label}")
+        defender = _register(client, defender_login, f"清阵防守者{label}")
+        _prepare_solo_loadout(client, attacker)
+        _prepare_solo_loadout(client, defender)
+        defender_id = _befriend(client, attacker, defender)
+        _keep_only_solo_loadouts(attacker_login, defender_login)
+
+        before_chances = _current_user(client, attacker)["battle_chances"]
+        cleared = client.delete("/api/loadouts/solo/casual", cookies=defender)
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json() == {"mode": "solo", "scene_id": "casual", "deleted": True}
+
+        repeated = client.delete("/api/loadouts/solo/casual", cookies=defender)
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["deleted"] is False
+
+        rows = client.get("/api/loadouts", cookies=defender)
+        assert rows.status_code == 200, rows.text
+        casual_solo = next(
+            item for item in rows.json() if item["mode"] == "solo" and item["scene_id"] == "casual"
+        )
+        assert casual_solo["members"] == []
+
+        unmatched = client.post(
+            "/api/battles/match",
+            json={"mode": "solo", "scene_id": "casual"},
+            cookies=attacker,
+        )
+        assert unmatched.status_code == 404, unmatched.text
+        friend_challenge = client.post(
+            "/api/battles/friend",
+            json={"friend_id": defender_id, "mode": "solo", "scene_id": "casual"},
+            cookies=attacker,
+        )
+        assert friend_challenge.status_code == 400, friend_challenge.text
+        assert friend_challenge.json()["detail"] == "好友尚未设置该场景阵容"
+        assert _current_user(client, attacker)["battle_chances"] == before_chances
+
+        with SessionLocal() as db:
+            attacker_user = db.scalar(select(User).where(User.login == attacker_login))
+            defender_user = db.scalar(select(User).where(User.login == defender_login))
+            assert attacker_user is not None
+            assert defender_user is not None
+            assert db.scalar(
+                select(Loadout).where(
+                    Loadout.user_id == attacker_user.id,
+                    Loadout.mode == "solo",
+                    Loadout.scene_id == "casual",
+                )
+            ) is not None
+            assert db.scalar(
+                select(Loadout).where(
+                    Loadout.user_id == defender_user.id,
+                    Loadout.mode == "solo",
+                    Loadout.scene_id == "casual",
+                )
+            ) is None
 
 
 def test_strict_scene_loadout_enriches_only_missing_equipment(monkeypatch):
@@ -3508,6 +3816,64 @@ def test_concurrent_redeem_same_code_only_succeeds_once():
         for thread in threads:
             thread.join(timeout=10)
         assert sorted(results) == [200, 409]
+
+
+def test_friend_delete_and_fifty_friend_limit():
+    with TestClient(app) as client:
+        label = _unique_label()
+        alice = _register(client, f"friend-limit-alice-{label}", f"好友上限甲{label}")
+        bob = _register(client, f"friend-limit-bob-{label}", f"好友上限乙{label}")
+        charlie = _register(client, f"friend-limit-charlie-{label}", f"好友上限丙{label}")
+        alice_id = _current_user(client, alice)["id"]
+        bob_id = _current_user(client, bob)["id"]
+        charlie_id = _current_user(client, charlie)["id"]
+
+        with SessionLocal() as db:
+            fake_friends = [
+                User(login=f"friend-limit-fake-{label}-{index}", nickname=f"上限好友{label}-{index}", password_hash="test")
+                for index in range(49)
+            ]
+            db.add_all(fake_friends)
+            db.flush()
+            for fake in fake_friends:
+                low, high = sorted((alice_id, fake.id))
+                db.add(Friendship(user_a_id=low, user_b_id=high))
+            db.commit()
+
+        request = client.post("/api/friends/requests", json={"to_user_id": bob_id}, cookies=alice)
+        assert request.status_code == 200, request.text
+        accepted = client.post("/api/friends/requests/accept", json={"request_id": request.json()["request_id"]}, cookies=bob)
+        assert accepted.status_code == 200, accepted.text
+
+        full_list = client.get("/api/friends", cookies=alice)
+        assert full_list.status_code == 200, full_list.text
+        assert len(full_list.json()) == 50
+        assert any(item["id"] == bob_id for item in full_list.json())
+
+        overflow = client.post("/api/friends/requests", json={"to_user_id": charlie_id}, cookies=alice)
+        assert overflow.status_code == 400
+        assert overflow.json()["detail"] == "好友数量已达上限"
+
+        deleted = client.delete(f"/api/friends/{bob_id}", cookies=alice)
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json() == {"ok": True}
+        after_delete = client.get("/api/friends", cookies=alice)
+        assert after_delete.status_code == 200, after_delete.text
+        assert len(after_delete.json()) == 49
+        assert all(item["id"] != bob_id for item in after_delete.json())
+
+        next_request = client.post("/api/friends/requests", json={"to_user_id": charlie_id}, cookies=alice)
+        assert next_request.status_code == 200, next_request.text
+        next_accepted = client.post(
+            "/api/friends/requests/accept",
+            json={"request_id": next_request.json()["request_id"]},
+            cookies=charlie,
+        )
+        assert next_accepted.status_code == 200, next_accepted.text
+        refilled_list = client.get("/api/friends", cookies=alice)
+        assert refilled_list.status_code == 200, refilled_list.text
+        assert len(refilled_list.json()) == 50
+        assert any(item["id"] == charlie_id for item in refilled_list.json())
 
 
 def test_friend_challenge_consumes_only_attacker_chance_and_battle_detail_is_private():
@@ -4702,6 +5068,272 @@ def test_speedrun_craft_submit_tokens_and_leaderboard(monkeypatch):
             record = db.scalar(select(SpeedrunRecord).where(SpeedrunRecord.user_id == submit_body["record"]["user_id"]))
             assert record is not None
             assert record.challenge_count == 2
+
+
+def test_custom_battle_scene_charges_after_review_and_deduplicates_requests(monkeypatch):
+    from backend.app.routers import scenes as scenes_router
+
+    async def approve_review(*_args, **_kwargs):
+        result = LLMCustomSceneReviewResult(
+            approved=True,
+            reason="场景边界清晰，可以用于严格战斗审核。",
+            battle_background="幻想",
+            review_rules=["只允许蒸汽技术和群岛航海体系内的对象。", "拒绝现代军械和无关神话力量。"],
+        )
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    async def reject_review(*_args, **_kwargs):
+        result = LLMCustomSceneReviewResult(
+            approved=False,
+            reason="场景以极端血腥细节作为核心展示。",
+            battle_background="幻想",
+            review_rules=["对象必须符合场景边界。", "拒绝无关对象。"],
+            violation_category="extreme_gore",
+        )
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    monkeypatch.setattr(scenes_router, "review_custom_battle_scene", approve_review)
+    with TestClient(app) as client:
+        login = f"custom-scene-create-{_unique_label()}"
+        cookies = _register(client, login, f"造景者{_unique_label()}")
+        _set_diamonds(login, 10_000)
+        payload = {
+            "icon": "🏝️",
+            "title": "蒸汽群岛争夺战",
+            "description": "浮空群岛由蒸汽舰队和机械工坊争夺，补给航线与高空风暴决定战局走向。",
+        }
+        invalid_icon = client.post("/api/battle-scenes/custom", json={**payload, "icon": "A"}, cookies=cookies)
+        assert invalid_icon.status_code == 400
+        assert _current_user(client, cookies)["diamonds"] == 10_000
+        created = client.post("/api/battle-scenes/custom", json=payload, cookies=cookies)
+        assert created.status_code == 200, created.text
+        body = created.json()
+        assert body["diamonds"] == 5_000
+        assert body["scene"]["source"] == "custom"
+        assert body["scene"]["revision"] == 1
+        assert body["scene"]["status"] == "active"
+
+        duplicate = client.post("/api/battle-scenes/custom", json=payload, cookies=cookies)
+        assert duplicate.status_code == 200, duplicate.text
+        assert duplicate.json()["scene"]["id"] == body["scene"]["id"]
+        assert duplicate.json()["diamonds"] == 5_000
+
+        public = client.get("/api/battle-scenes", cookies=cookies)
+        assert public.status_code == 200, public.text
+        custom = next(item for item in public.json() if item["id"] == body["scene"]["id"])
+        assert custom["creator_nickname"].startswith("造景者")
+        assert custom["heat"] == 0
+
+        monkeypatch.setattr(scenes_router, "review_custom_battle_scene", reject_review)
+        rejected = client.post(
+            "/api/battle-scenes/custom",
+            json={**payload, "description": "场景把细致肢解、虐杀和器官展示作为核心卖点，并持续描写极端血腥过程。"},
+            cookies=cookies,
+        )
+        assert rejected.status_code == 400
+        assert _current_user(client, cookies)["diamonds"] == 5_000
+
+        async def fail_review(*_args, **_kwargs):
+            raise RuntimeError("provider unavailable")
+
+        monkeypatch.setattr(scenes_router, "review_custom_battle_scene", fail_review)
+        failed = client.post(
+            "/api/battle-scenes/custom",
+            json={**payload, "title": "另一座蒸汽群岛"},
+            cookies=cookies,
+        )
+        assert failed.status_code == 502
+        assert _current_user(client, cookies)["diamonds"] == 5_000
+
+
+def test_custom_scene_update_invalidates_loadouts_and_archive_blocks_battle(monkeypatch):
+    from backend.app.routers import loadouts as loadouts_router
+    from backend.app.routers import scenes as scenes_router
+    from backend.app.services.llm import LLMLoadoutReviewResult
+
+    async def approve_scene(*_args, **_kwargs):
+        result = LLMCustomSceneReviewResult(
+            approved=True,
+            reason="测试场景审核通过。",
+            battle_background="幻想",
+            review_rules=["只允许雾都工业时代能够承载的对象。", "拒绝现代和神话级对象。"],
+        )
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    async def approve_loadout(*_args, **_kwargs):
+        result = LLMLoadoutReviewResult(approved=True, reason="测试阵容审核通过。")
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    monkeypatch.setattr(scenes_router, "review_custom_battle_scene", approve_scene)
+    monkeypatch.setattr(loadouts_router, "review_loadout_for_scene", approve_loadout)
+    with TestClient(app) as client:
+        login = f"custom-scene-update-{_unique_label()}"
+        cookies = _register(client, login, f"改景者{_unique_label()}")
+        _set_diamonds(login, 5_000)
+        payload = {
+            "icon": "🌫️",
+            "title": "蒸汽雾都夜战",
+            "description": "煤烟覆盖的雾都由齿轮警备队巡逻，蒸汽管网、狭窄街巷和钟楼构成战场。",
+        }
+        created = client.post("/api/battle-scenes/custom", json=payload, cookies=cookies)
+        assert created.status_code == 200, created.text
+        scene_id = created.json()["scene"]["id"]
+        database_id = int(scene_id.removeprefix("custom-"))
+        _prepare_solo_loadout(client, cookies)
+        character = _object_named(client, cookies, "人")
+        equipment = _object_named(client, cookies, "剑")
+        saved = client.put(
+            "/api/loadouts/solo",
+            json={"scene_id": scene_id, "members": [{"character_id": character["id"], "equipment_ids": [equipment["id"]]}]},
+            cookies=cookies,
+        )
+        assert saved.status_code == 200, saved.text
+
+        with SessionLocal() as db:
+            scene = db.get(CustomBattleScene, database_id)
+            assert scene is not None
+            scene.last_published_at = datetime.now(timezone.utc) - timedelta(days=8)
+            cache = db.scalar(select(SceneLeaderboardCache).where(SceneLeaderboardCache.scene_id == scene_id))
+            assert cache is not None
+            cache.entries_json = '[{"rank": 1}]'
+            db.commit()
+
+        updated = client.patch(
+            f"/api/battle-scenes/custom/{scene_id}",
+            json={**payload, "description": "煤烟覆盖的雾都进入宵禁，蒸汽警备队、地下管网和移动钟楼重新划定战斗边界。"},
+            cookies=cookies,
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["scene"]["revision"] == 2
+        with SessionLocal() as db:
+            loadout = db.scalar(select(Loadout).where(Loadout.scene_id == scene_id, Loadout.user_id == _current_user(client, cookies)["id"]))
+            assert loadout is not None
+            assert loadout.review_status == "stale"
+            cache = db.scalar(select(SceneLeaderboardCache).where(SceneLeaderboardCache.scene_id == scene_id))
+            assert cache is not None
+            assert cache.entries_json == "[]"
+
+        archived = client.post(f"/api/battle-scenes/custom/{scene_id}/archive", cookies=cookies)
+        assert archived.status_code == 200, archived.text
+        assert archived.json()["scene"]["status"] == "archived"
+        blocked = client.post("/api/battles/match", json={"mode": "solo", "scene_id": scene_id}, cookies=cookies)
+        assert blocked.status_code == 400
+        restore = client.post(f"/api/battle-scenes/custom/{scene_id}/restore", cookies=cookies)
+        assert restore.status_code == 429
+
+
+def test_admin_disabled_custom_scene_cannot_be_restored_by_owner(monkeypatch):
+    from backend.app.routers import scenes as scenes_router
+
+    async def approve_scene(*_args, **_kwargs):
+        result = LLMCustomSceneReviewResult(
+            approved=True,
+            reason="测试场景审核通过。",
+            battle_background="历史",
+            review_rules=["只允许古代港口范围内的对象。", "拒绝现代科技。"],
+        )
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    monkeypatch.setattr(scenes_router, "review_custom_battle_scene", approve_scene)
+    with TestClient(app) as client:
+        owner_login = f"custom-scene-owner-{_unique_label()}"
+        owner = _register(client, owner_login, f"港主{_unique_label()}")
+        _set_diamonds(owner_login, 5_000)
+        admin_login = f"custom-scene-admin-{_unique_label()}"
+        admin = _register(client, admin_login, f"场景管理员{_unique_label()}")
+        _make_admin(admin_login)
+        created = client.post(
+            "/api/battle-scenes/custom",
+            json={
+                "icon": "⛵",
+                "title": "古港风暴争夺",
+                "description": "季风抵达古代港口，商船、岸防弩炮、仓库守卫和狭窄水道共同限制交战方式。",
+            },
+            cookies=owner,
+        )
+        assert created.status_code == 200, created.text
+        scene_id = created.json()["scene"]["id"]
+        database_id = int(scene_id.removeprefix("custom-"))
+        disabled = client.patch(
+            f"/api/admin/battle-scenes/custom/{database_id}",
+            json={"status": "admin_disabled", "reason": "测试强制下架"},
+            cookies=admin,
+        )
+        assert disabled.status_code == 200, disabled.text
+        assert disabled.json()["status"] == "admin_disabled"
+        owner_restore = client.post(f"/api/battle-scenes/custom/{scene_id}/restore", cookies=owner)
+        assert owner_restore.status_code == 403
+        restored = client.patch(
+            f"/api/admin/battle-scenes/custom/{database_id}",
+            json={"status": "active", "reason": "测试恢复公开"},
+            cookies=admin,
+        )
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["status"] == "active"
+
+
+def test_custom_scene_matches_strict_battle_and_reports_unique_heat(monkeypatch):
+    from backend.app.routers import loadouts as loadouts_router
+    from backend.app.routers import scenes as scenes_router
+    from backend.app.services.llm import LLMLoadoutReviewResult
+
+    async def approve_scene(*_args, **_kwargs):
+        result = LLMCustomSceneReviewResult(
+            approved=True,
+            reason="测试场景审核通过。",
+            battle_background="幻想",
+            review_rules=["只允许月面采矿城能够承载的对象。", "必须考虑真空和低重力。"],
+        )
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    async def approve_loadout(*_args, **_kwargs):
+        result = LLMLoadoutReviewResult(approved=True, reason="测试阵容审核通过。")
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    async def attacker_wins(*_args, **_kwargs):
+        result = _battle_result("attacker", "挑战方控制了月面采矿城。")
+        return TimedResult(data=result, raw=result.model_dump_json(), latency_ms=1)
+
+    monkeypatch.setattr(scenes_router, "review_custom_battle_scene", approve_scene)
+    monkeypatch.setattr(loadouts_router, "review_loadout_for_scene", approve_loadout)
+    monkeypatch.setattr(battle_service, "judge_battle", attacker_wins)
+    with TestClient(app) as client:
+        owner_login = f"custom-heat-owner-{_unique_label()}"
+        rival_login = f"custom-heat-rival-{_unique_label()}"
+        owner = _register(client, owner_login, f"月城甲{_unique_label()}")
+        rival = _register(client, rival_login, f"月城乙{_unique_label()}")
+        _set_diamonds(owner_login, 5_000)
+        created = client.post(
+            "/api/battle-scenes/custom",
+            json={
+                "icon": "🌕",
+                "title": "月面采矿城断电夜",
+                "description": "月面采矿城突然断电，低重力隧道、氧气储备和工程车辆成为双方争夺的关键资源。",
+            },
+            cookies=owner,
+        )
+        assert created.status_code == 200, created.text
+        scene_id = created.json()["scene"]["id"]
+        for cookies in (owner, rival):
+            _prepare_solo_loadout(client, cookies)
+            character = _object_named(client, cookies, "人")
+            saved = client.put(
+                "/api/loadouts/solo",
+                json={"scene_id": scene_id, "members": [{"character_id": character["id"], "equipment_ids": []}]},
+                cookies=cookies,
+            )
+            assert saved.status_code == 200, saved.text
+        _force_match(monkeypatch, rival_login)
+        battle = client.post("/api/battles/match", json={"mode": "solo", "scene_id": scene_id}, cookies=owner)
+        assert battle.status_code == 200, battle.text
+        body = battle.json()
+        assert body["scene"]["source"] == "custom"
+        assert body["scene"]["revision"] == 1
+        assert body["wish_points_awarded"] == 1
+        scenes = client.get("/api/battle-scenes", cookies=owner)
+        assert scenes.status_code == 200, scenes.text
+        custom = next(item for item in scenes.json() if item["id"] == scene_id)
+        assert custom["heat"] == 2
 
 
 def test_object_ban_migration_fields_exist():

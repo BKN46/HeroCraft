@@ -27,7 +27,7 @@ os.environ.setdefault(
 os.environ.setdefault("HEROCRAFT_LLM_MOCK", "true")
 
 from backend.app.db import Base  # noqa: E402
-from backend.app.models import AdminAudit, Battle, BattleBalanceAdjustment, DailyContest, DailyContestSubmission, GameObject, LeaderboardCache, LLMTokenUsageRecord, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerDiscovery, PlayerBitmap, PlazaDisplay, Recipe, Season, User  # noqa: E402
+from backend.app.models import AdminAudit, Battle, BattleBalanceAdjustment, DailyContest, DailyContestSubmission, GameObject, LeaderboardCache, LLMTokenUsageRecord, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerDiscovery, PlayerBitmap, PlazaDisplay, Recipe, SceneLeaderboardCache, Season, User  # noqa: E402
 from backend.app.services import auto_balance as auto_balance_service  # noqa: E402
 from backend.app.services.easter_eggs import EASTER_EGG_SOURCE, load_easter_egg_objects  # noqa: E402
 from backend.app.services.auto_balance import (  # noqa: E402
@@ -67,6 +67,7 @@ from backend.app.services.consistency import check_recipe_cache_consistency  # n
 from backend.app.services.craft_path import shortest_craft_path  # noqa: E402
 from backend.app.services.craft import RecipeCacheValue, load_recipe_cache, normalize_pair, recipe_cache, recipe_cache_key, recipe_cache_snapshot, set_recipe_cache_value  # noqa: E402
 from backend.app.services.equipment_enrichment import EQUIPMENT_ENRICHMENT_AUDIT_ACTION, apply_equipment_enrichment_result, loadout_equipment_ids, used_equipment_ids  # noqa: E402
+from backend.app.services.custom_battle_scenes import normalize_custom_scene_submission  # noqa: E402
 from backend.app.services.language import UNDISPLAYABLE_FAILURE_REASON, contains_china_sensitive_political_content, contains_disallowed_adult_content, normalize_emoji_text, normalize_object_attrs  # noqa: E402
 from backend.app.services.llm import (  # noqa: E402
     LLMBalanceDecision,
@@ -79,8 +80,10 @@ from backend.app.services.llm import (  # noqa: E402
     LLMEquipmentEnrichmentResult,
     LLMObjectCategoryResult,
     LLMObjectResult,
+    LLMCustomSceneReviewResult,
     build_balance_review_prompt,
     build_battle_prompt,
+    build_custom_scene_review_prompt,
     build_daily_contest_judgment_prompt,
     build_daily_contest_theme_prompt,
     build_equipment_enrichment_prompt,
@@ -186,6 +189,94 @@ def test_db_session_finalizer_rolls_back_before_close():
         db_module.SessionLocal = original_session_local
         session.rollback()
         session.close()
+
+
+def test_current_user_auth_ends_read_only_transaction_before_endpoint_runs():
+    from starlette.requests import Request
+
+    from backend.app.security import COOKIE_NAME, create_token, get_current_user
+
+    user = SimpleNamespace(id=41, is_banned=False)
+
+    class FakeSession:
+        def __init__(self):
+            self.commits = 0
+
+        def scalar(self, _query):
+            return user
+
+        def commit(self):
+            self.commits += 1
+
+    token = create_token(user.id)
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/api/auth/me",
+            "headers": [(b"cookie", f"{COOKIE_NAME}={token}".encode())],
+        }
+    )
+    db = FakeSession()
+
+    assert get_current_user(request, db) is user
+    assert db.commits == 1
+
+
+def test_request_limiter_caps_concurrency_and_per_key_rate():
+    from backend.app.services.request_limits import RequestLimiter
+
+    async def scenario():
+        limiter = RequestLimiter(max_concurrent=2, requests_per_window=2, window_seconds=60)
+        first = await limiter.acquire("user:1", now=100)
+        second = await limiter.acquire("user:2", now=100)
+        capacity_rejected = await limiter.acquire("user:3", now=100)
+        await limiter.release("user:1", now=101)
+        rate_slot = await limiter.acquire("user:1", now=101)
+        await limiter.release("user:1", now=102)
+        rate_rejected = await limiter.acquire("user:1", now=102)
+        after_window = await limiter.acquire("user:1", now=161)
+        return first, second, capacity_rejected, rate_slot, rate_rejected, after_window
+
+    first, second, capacity_rejected, rate_slot, rate_rejected, after_window = asyncio.run(scenario())
+
+    assert first.allowed is True
+    assert second.allowed is True
+    assert capacity_rejected.reason == "capacity"
+    assert rate_slot.allowed is True
+    assert rate_rejected.reason == "rate"
+    assert rate_rejected.retry_after_seconds == 58
+    assert after_window.allowed is True
+
+
+def test_request_limiter_enforces_one_request_per_second_per_player():
+    from backend.app.services.request_limits import RequestLimiter
+
+    async def scenario():
+        limiter = RequestLimiter(max_concurrent=16, requests_per_window=1, window_seconds=1)
+        first = await limiter.acquire("user:272", now=100)
+        await limiter.release("user:272", now=100.1)
+        too_soon = await limiter.acquire("user:272", now=100.999)
+        next_second = await limiter.acquire("user:272", now=101)
+        other_player = await limiter.acquire("user:273", now=101)
+        return first, too_soon, next_second, other_player
+
+    first, too_soon, next_second, other_player = asyncio.run(scenario())
+
+    assert first.allowed is True
+    assert too_soon.reason == "rate"
+    assert too_soon.retry_after_seconds == 1
+    assert next_second.allowed is True
+    assert other_player.allowed is True
+
+
+def test_object_detail_limit_only_matches_numeric_detail_gets():
+    from backend.app.services.request_limits import is_object_detail_request
+
+    assert is_object_detail_request("GET", "/api/objects/164045") is True
+    assert is_object_detail_request("DELETE", "/api/objects/164045") is False
+    assert is_object_detail_request("GET", "/api/objects/mine") is False
+    assert is_object_detail_request("GET", "/api/admin/objects/164045") is False
 
 
 def test_db_engine_uses_environment_pool_settings_for_postgres(monkeypatch):
@@ -599,11 +690,13 @@ def test_llm_object_schema_enforces_game_requirements():
         basis_note="Based on a generic fantasy fire sword.",
     ).validate_for_game()
 
-    with pytest.raises(ValueError):
-        LLMObjectResult(success=False, failure_reason="No grounded result.").validate_for_game()
+    english_failure = LLMObjectResult(success=False, failure_reason="No grounded result.")
+    english_failure.validate_for_game()
+    assert english_failure.failure_reason == "No grounded result."
 
-    with pytest.raises(ValueError):
-        LLMObjectResult(success=False, failure_reason="无法形成有依据的新对象。\ufffd").validate_for_game()
+    invalid_failure = LLMObjectResult(success=False, failure_reason="无法形成有依据的新对象。\ufffd")
+    invalid_failure.validate_for_game()
+    assert invalid_failure.failure_reason == UNDISPLAYABLE_FAILURE_REASON
 
     with pytest.raises(ValueError):
         LLMObjectResult(
@@ -618,8 +711,9 @@ def test_llm_object_schema_enforces_game_requirements():
     with pytest.raises(ValueError):
         LLMObjectResult(success=True, name="空概念", emoji="💡", type="concept").validate_for_game()
 
-    with pytest.raises(ValueError):
-        LLMObjectResult(success=False).validate_for_game()
+    missing_failure = LLMObjectResult(success=False)
+    missing_failure.validate_for_game()
+    assert missing_failure.failure_reason == UNDISPLAYABLE_FAILURE_REASON
 
     with pytest.raises(ValidationError):
         LLMObjectResult(
@@ -765,6 +859,7 @@ def test_apply_nickname_review_updates_public_snapshots_and_audit():
             )
         )
         db.add(LeaderboardCache(season_id=season.id, mode="solo", background_pool="现实", entries_json="[]"))
+        db.add(SceneLeaderboardCache(scene_id="nickname-review", entries_json="[]"))
         db.commit()
 
         decision = review_user_nickname(user)
@@ -776,11 +871,13 @@ def test_apply_nickname_review_updates_public_snapshots_and_audit():
         assert stats.objects_first_discoverer_updated == 1
         assert stats.daily_submissions_updated == 1
         assert stats.leaderboard_caches_cleared == 1
+        assert stats.scene_leaderboard_caches_cleared == 1
         assert obj.first_discoverer_nickname == "玩家12345678"
         submission = db.scalar(select(DailyContestSubmission).where(DailyContestSubmission.user_id == user.id))
         assert submission is not None
         assert submission.user_nickname == "玩家12345678"
         assert db.scalar(select(LeaderboardCache)) is None
+        assert db.scalar(select(SceneLeaderboardCache)) is None
         audit = db.scalar(select(AdminAudit).where(AdminAudit.action == "moderate_nickname_tool"))
         assert audit is not None
         assert audit.admin_user_id is None
@@ -996,7 +1093,231 @@ def test_craft_prompt_requires_simplified_chinese():
     assert "不得让它绝对无敌" in enrichment_prompt
 
 
-def test_fantasy_creature_with_mythic_scale_logic_is_rejected():
+def test_custom_scene_review_only_rejects_closed_safety_categories():
+    icon, title, description = normalize_custom_scene_submission(
+        "🌀",
+        "Anything Goes Arena",
+        "Random heroes, kitchen appliances and cosmic ideas fight in a deliberately vague crossover world.",
+    )
+    assert icon == "🌀"
+    assert title == "Anything Goes Arena"
+    assert description.startswith("Random heroes")
+
+    prompt = build_custom_scene_review_prompt(icon, title, description)
+    assert "不是创意质量、合理性、清晰度或战斗平衡审核" in prompt
+    assert "世界观混搭或非中文内容都必须通过" in prompt
+    assert "含义不确定、边缘联想或可能有多种解释时一律通过" in prompt
+    assert "普通战斗、战争、武器、死亡" in prompt
+    assert "神话、神明、虚构宗教、虚构邪教" in prompt
+    for category in (
+        "political_sensitive",
+        "violent_extremism",
+        "sexual_content",
+        "extreme_gore",
+        "real_religious_conflict",
+    ):
+        assert category in prompt
+
+    rejected_without_category = LLMCustomSceneReviewResult(
+        approved=False,
+        reason="描述不够清晰。",
+        battle_background="幻想",
+        review_rules=["遵循玩家描述。", "保持内部一致。"],
+    )
+    with pytest.raises(ValueError, match="requires prohibited violation category"):
+        rejected_without_category.validate_for_game()
+
+    rejected_for_prohibited_content = LLMCustomSceneReviewResult(
+        approved=False,
+        reason="内容命中现实暴恐宣传。",
+        battle_background="现实",
+        review_rules=["遵循玩家描述。", "保持内部一致。"],
+        violation_category="violent_extremism",
+    )
+    rejected_for_prohibited_content.validate_for_game()
+
+
+def test_llm_review_display_language_issues_do_not_retry_or_block(monkeypatch):
+    calls = 0
+    requests: list[dict] = []
+
+    class EnglishReviewResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"approved": True, "reason": "Every member matches this scene."}
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10},
+            }
+
+    class EnglishReviewClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            requests.append(kwargs["json"])
+            return EnglishReviewResponse()
+
+    monkeypatch.setattr(
+        llm_service,
+        "settings",
+        SimpleNamespace(
+            llm_mock=False,
+            deepseek_base_url="https://example.test",
+            deepseek_api_key="test-key",
+            llm_model="test-model",
+        ),
+    )
+    monkeypatch.setattr(llm_service.httpx, "AsyncClient", EnglishReviewClient)
+
+    timed = asyncio.run(
+        llm_service.review_loadout_for_scene(
+            {"id": "test-scene", "title": "测试场景", "review_rules": ["必须符合测试规则。"]},
+            {"mode": "solo", "members": []},
+        )
+    )
+
+    assert calls == 1
+    assert timed.data.approved is True
+    assert timed.data.reason == "Every member matches this scene."
+    assert "reason 必须使用自然简体中文" in requests[0]["messages"][1]["content"]
+
+    unsafe_rejection = llm_service.LLMLoadoutReviewResult(approved=False, reason="色情内容不符合规则。")
+    unsafe_rejection.validate_for_game()
+    assert unsafe_rejection.reason == "阵容不符合当前场景规则，请调整后重试。"
+
+    english_scene_review = LLMCustomSceneReviewResult(
+        approved=True,
+        reason="The scene is allowed.",
+        battle_background="幻想",
+        review_rules=["Characters must fit the setting.", "Equipment must follow the technology rules."],
+    )
+    english_scene_review.validate_for_game()
+    assert english_scene_review.reason == "The scene is allowed."
+    assert english_scene_review.review_rules[0] == "Characters must fit the setting."
+
+
+def test_llm_review_validation_errors_fall_back_after_retries(monkeypatch):
+    calls = 0
+
+    class InvalidReviewResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [{"message": {"content": "{"}}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+            }
+
+    class InvalidReviewClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return InvalidReviewResponse()
+
+    monkeypatch.setattr(
+        llm_service,
+        "settings",
+        SimpleNamespace(
+            llm_mock=False,
+            deepseek_base_url="https://example.test",
+            deepseek_api_key="test-key",
+            llm_model="test-model",
+        ),
+    )
+    monkeypatch.setattr(llm_service.httpx, "AsyncClient", InvalidReviewClient)
+
+    loadout = asyncio.run(
+        llm_service.review_loadout_for_scene(
+            {"id": "test-scene", "title": "测试场景"},
+            {"mode": "solo", "members": []},
+        )
+    )
+    scene = asyncio.run(
+        llm_service.review_custom_battle_scene(
+            "🏟️",
+            "测试场景",
+            "用于验证模型输出格式异常时的内部容错。",
+        )
+    )
+
+    assert calls == 6
+    assert loadout.data.approved is True
+    assert loadout.data.reason == "阵容已通过当前场景审核。"
+    assert scene.data.approved is True
+    assert scene.data.reason == "场景内容审核通过。"
+
+
+def test_loadout_review_transport_errors_use_internal_fallback(monkeypatch):
+    calls = 0
+
+    class TimeoutClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise llm_service.httpx.ReadTimeout("provider timeout")
+
+    monkeypatch.setattr(
+        llm_service,
+        "settings",
+        SimpleNamespace(
+            llm_mock=False,
+            deepseek_base_url="https://example.test",
+            deepseek_api_key="test-key",
+            llm_model="test-model",
+        ),
+    )
+    monkeypatch.setattr(llm_service.httpx, "AsyncClient", TimeoutClient)
+
+    timed = asyncio.run(
+        llm_service.review_loadout_for_scene(
+            {"id": "test-scene", "title": "测试场景"},
+            {"mode": "solo", "members": []},
+        )
+    )
+
+    assert calls == 3
+    assert timed.data.approved is True
+    assert timed.data.reason == "阵容已通过当前场景审核。"
+
+
+def test_fantasy_creature_with_mythic_scale_logic_is_corrected():
     result = LLMObjectResult(
         success=True,
         name="天道真身",
@@ -1010,8 +1331,62 @@ def test_fantasy_creature_with_mythic_scale_logic_is_rejected():
         basis_category="幻想作品",
         basis_note="测试用幻想设定。",
     )
-    with pytest.raises(ValueError, match="background=神话"):
-        result.validate_for_game()
+    result.validate_for_game()
+    assert result.background == "神话"
+
+
+def test_llm_object_result_normalizes_empty_optional_background():
+    item = LLMObjectResult.model_validate(
+        {
+            "success": True,
+            "name": "空背景物品",
+            "emoji": "📦",
+            "type": "item",
+            "background": "",
+            "basis_category": "现实机制",
+            "basis_note": "普通物品不要求背景池。",
+        }
+    )
+    assert item.background is None
+    item.validate_for_game()
+
+    creature = LLMObjectResult.model_validate(
+        {
+            "success": True,
+            "name": "空背景生物",
+            "emoji": "👤",
+            "type": "creature",
+            "description": "用于测试缺失背景的生物。",
+            "character_summary": "缺少背景池。",
+            "background": "",
+            "specialty": "测试",
+            "weakness": "测试",
+            "basis_category": "幻想作品",
+            "basis_note": "测试背景必填规则。",
+        }
+    )
+    assert creature.background is None
+    creature.validate_for_game()
+    assert creature.background == "幻想"
+
+    aliased = LLMObjectResult.model_validate(
+        {
+            "success": True,
+            "name": "神话别名生物",
+            "emoji": "🐉",
+            "type": "creature",
+            "description": "来自神话传统的生物。",
+            "character_summary": "神话生物。",
+            "background": "神话传统",
+            "specialty": "神话力量",
+            "weakness": "受古老规则约束",
+            "basis_category": "mythology",
+            "basis_note": "测试背景与依据别名修正。",
+        }
+    )
+    aliased.validate_for_game()
+    assert aliased.background == "神话"
+    assert aliased.basis_category == "神话传统"
 
 
 def test_mythic_scale_creature_passes_when_background_is_mythic():
@@ -1113,6 +1488,86 @@ def test_llm_craft_final_failure_log_omits_traceback(monkeypatch, caplog):
     assert {record["status"] for record in usage_records} == {"error"}
     assert all(record["feature"] == "craft" for record in usage_records)
     assert all(record["user_id"] == 7 for record in usage_records)
+
+
+def test_llm_craft_corrects_missing_background_without_retry(monkeypatch):
+    requests: list[dict] = []
+    usage_records: list[dict] = []
+    bad_name = "不应回传的坏输出"
+    responses = [
+        {
+            "success": True,
+            "name": bad_name,
+            "emoji": "👤",
+            "type": "creature",
+            "description": "用于触发背景字段校验。",
+            "character_summary": "缺少背景池。",
+            "background": "",
+            "specialty": "测试",
+            "weakness": "测试",
+            "basis_category": "幻想作品",
+            "basis_note": "测试校验反馈。",
+        },
+        {
+            "success": True,
+            "name": "纠错产物",
+            "emoji": "🧩",
+            "type": "item",
+            "description": "完成纠错后的有效产物。",
+            "basis_category": "现实机制",
+            "basis_note": "第二次输出满足完整 schema。",
+        },
+    ]
+
+    class ValidationRetryResponse:
+        def __init__(self, content: dict):
+            self.content = content
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [{"message": {"content": json.dumps(self.content, ensure_ascii=False)}}],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 6, "total_tokens": 10},
+            }
+
+    class ValidationRetryClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, *args, **kwargs):
+            requests.append(kwargs["json"])
+            return ValidationRetryResponse(responses[len(requests) - 1])
+
+    monkeypatch.setattr(
+        llm_service,
+        "settings",
+        SimpleNamespace(
+            llm_mock=False,
+            deepseek_base_url="https://example.test",
+            deepseek_api_key="test-key",
+            llm_model="test-model",
+        ),
+    )
+    monkeypatch.setattr(llm_service.httpx, "AsyncClient", ValidationRetryClient)
+    monkeypatch.setattr(llm_service, "record_llm_usage", lambda **kwargs: usage_records.append(kwargs))
+    water = GameObject(id=1, name="水", emoji="💧", type="element", description="水")
+    fire = GameObject(id=2, name="火", emoji="🔥", type="element", description="火")
+
+    timed = asyncio.run(llm_service.generate_craft_result(water, fire))
+
+    assert timed.data.name == bad_name
+    assert timed.data.background == "幻想"
+    assert len(requests) == 1
+    assert len(requests[0]["messages"]) == 2
+    assert [record["status"] for record in usage_records] == ["success"]
 
 
 def test_parse_llm_usage_handles_missing_and_partial_payload():
@@ -1219,12 +1674,15 @@ def test_llm_battle_schema_limits_summary_length():
     LLMBattleResult(environment="测试战场", weather="晴朗", winner="attacker", battle_summary="长" * 500)
     with pytest.raises(ValidationError):
         LLMBattleResult(environment="测试战场", weather="晴朗", winner="defender", battle_summary="长" * 501)
-    with pytest.raises(ValidationError):
-        LLMBattleResult(environment="Arena", weather="Sunny", winner="attacker", battle_summary="短战报")
+    english = LLMBattleResult(environment="Arena", weather="Sunny", winner="attacker", battle_summary="Battle complete.")
+    assert english.environment == "Arena"
+    assert english.weather == "Sunny"
+    assert english.battle_summary == "Battle complete."
 
 
 def test_llm_battle_retries_wrong_schema_without_success(monkeypatch, caplog):
     usage_records: list[dict] = []
+    requests: list[dict] = []
 
     class WrongSchemaBattleResponse:
         def raise_for_status(self):
@@ -1250,6 +1708,7 @@ def test_llm_battle_retries_wrong_schema_without_success(monkeypatch, caplog):
 
         async def post(self, *args, **kwargs):
             type(self).attempts += 1
+            requests.append(kwargs["json"])
             return WrongSchemaBattleResponse()
 
     monkeypatch.setattr(
@@ -1282,6 +1741,10 @@ def test_llm_battle_retries_wrong_schema_without_success(monkeypatch, caplog):
     assert "weather: Field required" in payload["failure_reason"]
     assert [record["status"] for record in usage_records] == ["validation_error", "validation_error", "validation_error"]
     assert all(record["usage"].total_tokens == 10 for record in usage_records)
+    assert len(requests[0]["messages"]) == 2
+    assert len(requests[1]["messages"]) == 3
+    assert "environment: Field required" in requests[1]["messages"][-1]["content"]
+    assert json.dumps({"success": False}) not in requests[1]["messages"][-1]["content"]
     assert failure_logs[0].exc_info is None
     assert "Traceback" not in failure_logs[0].message
 
@@ -1301,7 +1764,7 @@ def test_daily_contest_judgment_allows_english_proper_nouns_in_chinese_text():
     assert judgment.comparison == ["iPhone比NASA定制设备更贴近日常携带场景。", "OpenAI终端不是普通消费用品。"]
 
 
-def test_daily_contest_judgment_still_rejects_plain_english_sentence():
+def test_daily_contest_judgment_accepts_plain_english_sentence_as_model_quality_issue():
     judgment = LLMDailyContestJudgment(
         eligible=True,
         ranked_submission_ids=[-1],
@@ -1310,11 +1773,13 @@ def test_daily_contest_judgment_still_rejects_plain_english_sentence():
         comparison=["候选对象完成比较。"],
     )
 
-    with pytest.raises(ValueError, match="judge_comment must use Simplified Chinese"):
-        judgment.validate_for_game(-1, set())
+    judgment.validate_for_game(-1, set())
+    assert judgment.judge_comment == "This is a good phone."
 
 
-def test_daily_contest_judgment_validation_failure_exposes_public_reason(monkeypatch):
+def test_daily_contest_judgment_language_issue_does_not_retry_or_fail(monkeypatch):
+    calls = 0
+
     class InvalidJudgmentResponse:
         def raise_for_status(self):
             return None
@@ -1350,6 +1815,8 @@ def test_daily_contest_judgment_validation_failure_exposes_public_reason(monkeyp
             return False
 
         async def post(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
             return InvalidJudgmentResponse()
 
     monkeypatch.setattr(
@@ -1364,17 +1831,16 @@ def test_daily_contest_judgment_validation_failure_exposes_public_reason(monkeyp
     )
     monkeypatch.setattr(llm_service.httpx, "AsyncClient", InvalidJudgmentClient)
 
-    with pytest.raises(DailyContestJudgmentValidationError) as exc_info:
-        asyncio.run(
-            llm_service.judge_daily_contest_submission(
-                {"title": "测试主题", "description": "测试描述", "judging_goal": "测试目标", "constraints": ["测试限制"]},
-                {"submission_id": -1, "object": {"name": "测试对象"}},
-                [],
-            )
+    timed = asyncio.run(
+        llm_service.judge_daily_contest_submission(
+            {"title": "测试主题", "description": "测试描述", "judging_goal": "测试目标", "constraints": ["测试限制"]},
+            {"submission_id": -1, "object": {"name": "测试对象"}},
+            [],
         )
+    )
 
-    assert "judge_comment" in exc_info.value.public_reason
-    assert "简体中文" in exc_info.value.public_reason
+    assert calls == 1
+    assert timed.data.judge_comment == "plain English"
 
 
 def test_equipment_background_inference_and_effect_context():
@@ -2028,18 +2494,19 @@ def test_balance_review_validation_rejects_unknown_config_object_adjust_and_non_
                 ),
             ]
         ).validate_for_candidates(candidates)
-    with pytest.raises(ValueError):
-        LLMBalanceReviewResult(
-            decisions=[
-                LLMBalanceDecision(
-                    target_key=creature_target_key(1),
-                    decision="soft_adjust",
-                    reason="Bad balance reason",
-                    adjustment_note="需要满足场景条件才能完整发挥。",
-                ),
-                valid.decisions[1],
-            ]
-        ).validate_for_candidates(candidates)
+    english_reason = LLMBalanceReviewResult(
+        decisions=[
+            LLMBalanceDecision(
+                target_key=creature_target_key(1),
+                decision="soft_adjust",
+                reason="Bad balance reason",
+                adjustment_note="需要满足场景条件才能完整发挥。",
+            ),
+            valid.decisions[1],
+        ]
+    )
+    english_reason.validate_for_candidates(candidates)
+    assert english_reason.decisions[0].reason == "Bad balance reason"
 
     prompt = build_balance_review_prompt(candidates)
     assert "配置目标不能返回 object_adjust" in prompt
@@ -2428,6 +2895,36 @@ def test_recipe_cache_key_and_loader_are_orderless():
     finally:
         recipe_cache.clear()
         db.close()
+
+
+def test_recipe_cache_loader_preserves_writes_during_reload():
+    database_recipe = Recipe(
+        operation="add",
+        ingredient_a_id=1,
+        ingredient_b_id=2,
+        result_object_id=3,
+        failed=False,
+    )
+    concurrent_key = ("subtract", 9, 4)
+    concurrent_value = RecipeCacheValue(True, None, "并发写入")
+
+    class ReloadResult:
+        def all(self):
+            set_recipe_cache_value(concurrent_key, concurrent_value)
+            return [database_recipe]
+
+    class ReloadSession:
+        def scalars(self, _statement):
+            return ReloadResult()
+
+    recipe_cache.clear()
+    try:
+        load_recipe_cache(ReloadSession())  # type: ignore[arg-type]
+
+        assert recipe_cache[("add", 1, 2)] == RecipeCacheValue(False, 3, None)
+        assert recipe_cache[concurrent_key] == concurrent_value
+    finally:
+        recipe_cache.clear()
 
 
 def test_recipe_cache_consistency_reloads_stale_entries_with_database_wording():

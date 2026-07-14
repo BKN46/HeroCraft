@@ -4,7 +4,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from threading import RLock
+from threading import Lock, RLock
 from types import SimpleNamespace
 from typing import Literal
 
@@ -60,6 +60,8 @@ class BountyTempIngredientInput:
 
 recipe_cache: dict[RecipeCacheKey, RecipeCacheValue] = {}
 _recipe_cache_lock = RLock()
+_recipe_cache_reload_lock = Lock()
+_recipe_cache_reload_pending: dict[RecipeCacheKey, RecipeCacheValue] | None = None
 recipe_locks: dict[RecipeCacheKey, asyncio.Lock] = {}
 locks_guard = asyncio.Lock()
 
@@ -76,18 +78,30 @@ def recipe_cache_key(operation: CraftOperation, a_id: int, b_id: int) -> RecipeC
 
 
 def load_recipe_cache(db: Session) -> None:
-    loaded: dict[RecipeCacheKey, RecipeCacheValue] = {}
-    for recipe in db.scalars(select(Recipe)).all():
-        operation = recipe.operation if recipe.operation in {"add", "subtract"} else "add"
-        key = recipe_cache_key(operation, recipe.ingredient_a_id, recipe.ingredient_b_id)  # type: ignore[arg-type]
-        loaded[key] = RecipeCacheValue(
-            failed=recipe.failed,
-            result_object_id=recipe.result_object_id,
-            failure_reason=to_simplified_text(recipe.failure_reason),
-        )
-    with _recipe_cache_lock:
-        recipe_cache.clear()
-        recipe_cache.update(loaded)
+    global _recipe_cache_reload_pending
+
+    with _recipe_cache_reload_lock:
+        with _recipe_cache_lock:
+            _recipe_cache_reload_pending = {}
+        try:
+            loaded: dict[RecipeCacheKey, RecipeCacheValue] = {}
+            for recipe in db.scalars(select(Recipe)).all():
+                operation = recipe.operation if recipe.operation in {"add", "subtract"} else "add"
+                key = recipe_cache_key(operation, recipe.ingredient_a_id, recipe.ingredient_b_id)  # type: ignore[arg-type]
+                loaded[key] = RecipeCacheValue(
+                    failed=recipe.failed,
+                    result_object_id=recipe.result_object_id,
+                    failure_reason=to_simplified_text(recipe.failure_reason),
+                )
+        except Exception:
+            with _recipe_cache_lock:
+                _recipe_cache_reload_pending = None
+            raise
+        with _recipe_cache_lock:
+            loaded.update(_recipe_cache_reload_pending or {})
+            recipe_cache.clear()
+            recipe_cache.update(loaded)
+            _recipe_cache_reload_pending = None
 
 
 def get_recipe_cache_value(key: RecipeCacheKey) -> RecipeCacheValue | None:
@@ -98,11 +112,32 @@ def get_recipe_cache_value(key: RecipeCacheKey) -> RecipeCacheValue | None:
 def set_recipe_cache_value(key: RecipeCacheKey, value: RecipeCacheValue) -> None:
     with _recipe_cache_lock:
         recipe_cache[key] = value
+        if _recipe_cache_reload_pending is not None:
+            _recipe_cache_reload_pending[key] = value
 
 
 def recipe_cache_snapshot() -> dict[RecipeCacheKey, RecipeCacheValue]:
     with _recipe_cache_lock:
         return dict(recipe_cache)
+
+
+def _rehydrate_recipe_cache_value(db: Session, key: RecipeCacheKey) -> RecipeCacheValue | None:
+    recipe = db.scalar(
+        select(Recipe).where(
+            Recipe.operation == key[0],
+            Recipe.ingredient_a_id == key[1],
+            Recipe.ingredient_b_id == key[2],
+        )
+    )
+    if recipe is None:
+        return None
+    value = RecipeCacheValue(
+        failed=recipe.failed,
+        result_object_id=recipe.result_object_id,
+        failure_reason=to_simplified_text(recipe.failure_reason),
+    )
+    set_recipe_cache_value(key, value)
+    return value
 
 
 async def _get_lock(key: RecipeCacheKey) -> asyncio.Lock:
@@ -410,6 +445,18 @@ async def craft_objects(
         lock = await _get_lock(key)
         async with lock:
             cached = get_recipe_cache_value(key)
+            if cached is None:
+                cached = _rehydrate_recipe_cache_value(db, key)
+                if cached is not None:
+                    increment("craft.cache_db_hits")
+                    log_event(
+                        logging.INFO,
+                        "craft.cache_rehydrated",
+                        operation=operation,
+                        pair=key[1:],
+                        failed=cached.failed,
+                        result_object_id=cached.result_object_id,
+                    )
             if cached:
                 increment("craft.cache_hits")
                 obj, new_discovery, failure_reason = _response_from_cache(db, user, cached, cached_discovery_method)
@@ -476,6 +523,18 @@ async def craft_objects(
         if was_locked or wait_ms > 0:
             log_event(logging.INFO, "craft.lock_wait", operation=operation, pair=key[1:], wait_ms=wait_ms)
         cached = get_recipe_cache_value(key)
+        if cached is None:
+            cached = _rehydrate_recipe_cache_value(db, key)
+            if cached is not None:
+                increment("craft.cache_db_hits")
+                log_event(
+                    logging.INFO,
+                    "craft.cache_rehydrated",
+                    operation=operation,
+                    pair=key[1:],
+                    failed=cached.failed,
+                    result_object_id=cached.result_object_id,
+                )
         if cached:
             increment("craft.cache_hits")
             user = db.get(User, user_id)
@@ -503,6 +562,7 @@ async def craft_objects(
                 "plaza_craft_remaining_today": _plaza_remaining_for_response(db, user.id, plaza_use),
             }
 
+        release_connection(db, commit=False)
         increment("craft.cache_misses")
         try:
             timed = await generate_craft_result(

@@ -8,7 +8,7 @@ from typing import Literal
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from ..models import AdminAudit, DailyContestSubmission, GameObject, LeaderboardCache, User
+from ..models import AdminAudit, DailyContestSubmission, GameObject, LeaderboardCache, SceneLeaderboardCache, User
 from .language import contains_china_sensitive_political_content, contains_disallowed_adult_content
 
 NicknameReviewCategory = Literal["adult", "china_sensitive_politics"]
@@ -31,6 +31,7 @@ class NicknameCleanupStats:
     objects_first_discoverer_updated: int = 0
     daily_submissions_updated: int = 0
     leaderboard_caches_cleared: int = 0
+    scene_leaderboard_caches_cleared: int = 0
 
 
 def nickname_review_categories(nickname: str | None) -> list[NicknameReviewCategory]:
@@ -105,6 +106,41 @@ def generate_safe_nickname(
     raise RuntimeError("could not generate a safe unique nickname")
 
 
+def sync_public_nickname_snapshots(
+    db: Session,
+    *,
+    user_id: int,
+    nickname: str,
+) -> NicknameCleanupStats:
+    objects_updated = (
+        db.execute(
+            update(GameObject)
+            .where(GameObject.first_discoverer_id == user_id)
+            .values(first_discoverer_nickname=nickname)
+        ).rowcount
+        or 0
+    )
+    submissions_updated = (
+        db.execute(
+            update(DailyContestSubmission)
+            .where(DailyContestSubmission.user_id == user_id)
+            .values(user_nickname=nickname)
+        ).rowcount
+        or 0
+    )
+    leaderboard_caches = db.scalars(select(LeaderboardCache)).all()
+    scene_leaderboard_caches = db.scalars(select(SceneLeaderboardCache)).all()
+    for cache in (*leaderboard_caches, *scene_leaderboard_caches):
+        db.delete(cache)
+
+    return NicknameCleanupStats(
+        objects_first_discoverer_updated=int(objects_updated),
+        daily_submissions_updated=int(submissions_updated),
+        leaderboard_caches_cleared=len(leaderboard_caches),
+        scene_leaderboard_caches_cleared=len(scene_leaderboard_caches),
+    )
+
+
 def apply_nickname_review_decision(
     db: Session,
     user: User,
@@ -116,31 +152,10 @@ def apply_nickname_review_decision(
     safe_nickname = validate_player_nickname(new_nickname)
     old_nickname = user.nickname
     user.nickname = safe_nickname
-
-    objects_updated = (
-        db.execute(
-            update(GameObject)
-            .where(GameObject.first_discoverer_id == user.id)
-            .values(first_discoverer_nickname=safe_nickname)
-        ).rowcount
-        or 0
-    )
-    submissions_updated = (
-        db.execute(
-            update(DailyContestSubmission)
-            .where(DailyContestSubmission.user_id == user.id)
-            .values(user_nickname=safe_nickname)
-        ).rowcount
-        or 0
-    )
-    leaderboard_caches = db.scalars(select(LeaderboardCache)).all()
-    for cache in leaderboard_caches:
-        db.delete(cache)
-
-    stats = NicknameCleanupStats(
-        objects_first_discoverer_updated=int(objects_updated),
-        daily_submissions_updated=int(submissions_updated),
-        leaderboard_caches_cleared=len(leaderboard_caches),
+    stats = sync_public_nickname_snapshots(
+        db,
+        user_id=user.id,
+        nickname=safe_nickname,
     )
     db.add(
         AdminAudit(

@@ -99,9 +99,14 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="请先登录")
     user = db.scalar(select(User).where(User.id == user_id))
     if not user:
+        db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="登录状态已失效")
     if user.is_banned:
+        db.commit()
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="账号已被限制")
+    # Release the read-only auth transaction before FastAPI schedules the endpoint.
+    # expire_on_commit=False keeps this attached User reusable by write endpoints.
+    db.commit()
     return user
 
 

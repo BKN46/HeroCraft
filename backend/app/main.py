@@ -14,9 +14,11 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from .config import settings
 from .db import Base, engine, session_scope
 from .routers import admin, auth, battles, bounties, craft, daily_contest, loadouts, objects, plaza, redemption, scenes, social, speedruns, wallet, wishing_lamp
+from .security import COOKIE_NAME, decode_token
 from .services.bootstrap import bootstrap_database
 from .services.craft import load_recipe_cache
 from .services.metrics import increment, observe
+from .services.request_limits import RequestLimiter, is_object_detail_request
 from .services.runtime_logging import configure_logging, log_event, log_exception_event, sanitize_for_log
 from .services.llm_usage import reset_current_request_id, set_current_request_id
 from .services.scene_leaderboard import refresh_all_scene_leaderboards
@@ -25,6 +27,22 @@ from .services.tasks import create_task_manager
 
 def create_app() -> FastAPI:
     configure_logging()
+    object_detail_limiter = RequestLimiter(
+        max_concurrent=settings.object_detail_max_concurrent,
+        requests_per_window=settings.object_detail_rate_limit,
+        window_seconds=settings.object_detail_rate_window_seconds,
+    )
+
+    def request_limit_key(request: Request) -> str:
+        token = request.cookies.get(COOKIE_NAME)
+        auth_header = request.headers.get("authorization")
+        if not token and auth_header and auth_header.lower().startswith("bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
+        user_id = decode_token(token) if token else None
+        if user_id is not None:
+            return f"user:{user_id}"
+        client_host = request.client.host if request.client else "unknown"
+        return f"client:{client_host}"
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -58,9 +76,46 @@ def create_app() -> FastAPI:
         request_id = request.headers.get("x-request-id") or uuid.uuid4().hex
         request.state.request_id = request_id
         request_token = set_current_request_id(request_id)
+        limit_key: str | None = None
         increment("http.requests")
         try:
-            response = await call_next(request)
+            if is_object_detail_request(request.method, request.url.path):
+                candidate_key = request_limit_key(request)
+                decision = await object_detail_limiter.acquire(candidate_key)
+                if not decision.allowed:
+                    increment("http.rate_limited.object_detail")
+                    increment(f"http.rate_limited.object_detail.{decision.reason}")
+                    request.state.suppress_request_log = True
+                    response = JSONResponse(
+                        status_code=429,
+                        content={"error": "rate_limited", "detail": "对象详情请求过于频繁，请稍后重试"},
+                        headers={"Retry-After": str(decision.retry_after_seconds)},
+                    )
+                else:
+                    limit_key = candidate_key
+                    response = await call_next(request)
+            else:
+                response = await call_next(request)
+        except SQLAlchemyTimeoutError as exc:
+            increment("http.exceptions")
+            duration_ms = int((time.perf_counter() - start) * 1000)
+            request.state.exception_logged = True
+            log_event(
+                logging.ERROR,
+                "api.request_failed",
+                request_id=request_id,
+                method=request.method,
+                path=request.url.path,
+                query_params=dict(request.query_params),
+                duration_ms=duration_ms,
+                client_host=request.client.host if request.client else None,
+                error_type=type(exc).__name__,
+                failure_reason=str(exc),
+            )
+            response = JSONResponse(
+                status_code=503,
+                content={"error": "db_pool_timeout", "detail": "服务繁忙，请稍后重试"},
+            )
         except Exception as exc:
             increment("http.exceptions")
             duration_ms = int((time.perf_counter() - start) * 1000)
@@ -78,22 +133,25 @@ def create_app() -> FastAPI:
             )
             raise
         finally:
+            if limit_key is not None:
+                await object_detail_limiter.release(limit_key)
             reset_current_request_id(request_token)
         increment(f"http.status.{response.status_code // 100}xx")
         if response.status_code >= 500:
             increment("http.errors")
         duration_ms = int((time.perf_counter() - start) * 1000)
         observe("http.request_ms", duration_ms)
-        log_event(
-            logging.INFO,
-            "api.request",
-            request_id=request_id,
-            method=request.method,
-            path=request.url.path,
-            status_code=response.status_code,
-            duration_ms=duration_ms,
-            client_host=request.client.host if request.client else None,
-        )
+        if not getattr(request.state, "suppress_request_log", False):
+            log_event(
+                logging.INFO,
+                "api.request",
+                request_id=request_id,
+                method=request.method,
+                path=request.url.path,
+                status_code=response.status_code,
+                duration_ms=duration_ms,
+                client_host=request.client.host if request.client else None,
+            )
         response.headers["x-request-id"] = request_id
         return response
 

@@ -368,12 +368,47 @@ export interface Loadout {
   updated_at?: string | null;
 }
 
+export interface LoadoutDeleteResponse {
+  mode: BattleMode;
+  scene_id: string;
+  deleted: boolean;
+}
+
 export interface BattleScene {
   id: string;
   icon: string;
   title: string;
   description: string;
   kind: BattleSceneKind;
+  source: "official" | "custom";
+  creator_user_id?: number | null;
+  creator_nickname?: string | null;
+  heat: number;
+  revision: number;
+}
+
+export type CustomBattleSceneStatus = "active" | "archived" | "admin_disabled";
+
+export interface CustomBattleScene extends BattleScene {
+  status: CustomBattleSceneStatus;
+  review_reason?: string | null;
+  next_edit_at: string;
+  can_edit: boolean;
+  can_restore: boolean;
+  admin_disabled_reason?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CustomBattleScenePayload {
+  icon: string;
+  title: string;
+  description: string;
+}
+
+export interface CustomBattleSceneMutationResponse {
+  scene: CustomBattleScene;
+  diamonds: number;
 }
 
 export interface SceneLeaderboardEntry {

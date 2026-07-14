@@ -14,6 +14,12 @@ export type CraftSlotSource =
 export type CraftSlotItem = { object: GameObject; source: CraftSlotSource };
 export type { ObjectCategoryFilter } from "../gameRules";
 
+export function swapCraftSlots(
+  slots: [CraftSlotItem | null, CraftSlotItem | null]
+): [CraftSlotItem | null, CraftSlotItem | null] {
+  return [slots[1], slots[0]];
+}
+
 export const typeLabels: Record<ObjectType, string> = {
   element: "元素",
   item: "物品",

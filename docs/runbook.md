@@ -402,8 +402,13 @@ PY
 
 - 前端登录后没有对象：确认后端 `HEROCRAFT_DATABASE_URL` 指向同一个 SQLite 文件，并检查浏览器是否允许 localhost cookie。
 - 真实 LLM 没有生效：确认 `DEEPSEEK_API_KEY` 已设置，且 `HEROCRAFT_LLM_MOCK=false`。
+- `hcback` 重启后立即消失并报其他项目 venv 路径或 `ModuleNotFoundError`：使用新版 `./update_service.sh -b`，脚本会忽略调用终端已激活的 venv并固定后端解释器；需要覆盖时设置 `HEROCRAFT_BACKEND_PYTHON=/path/to/python`。当前配方缓存约 57 万条，启动约需 25 秒，在脚本健康检查成功前不要按端口暂未监听判断失败。
 - 战斗匹配失败：至少需要另一个玩家保存同模式阵容。
 - 后台指标为空：先执行一次合成、战斗或刷新接口；当前指标为单进程内存快照，重启后会重新计数。
 - 一致性检查报 `dictionary changed size during iteration`：新版后台检查会基于 recipe cache 快照运行；若仍出现该异常，优先确认 36025 后端已部署并重启到新代码，避免旧 screen 进程继续服务。
+- 合成日志出现 `uq_recipe_operation_pair`：新版会在内存缓存未命中时先按唯一键回查数据库，并通过 `craft.cache_db_hits` 与 `craft.cache_rehydrated` 记录回填；若仍出现唯一约束错误，先确认 36025 已重启到新代码，再检查是否有其他后端进程或外部写入方共享同一数据库。
+- LLM 日志出现 `must use Simplified Chinese`：新版不再因模型展示文本语言问题重试或向玩家报错；先确认 36025 已重启到新代码。阵容审核、自定义场景审核和装备补齐的最终内部降级分别记录 `llm.loadout_review_internal_fallback`、`llm.custom_scene_review_internal_fallback`、`llm.equipment_enrichment_internal_fallback`，应按 feature 与模型统计频率后修 prompt/供应商，不要求玩家重复操作。
+- 午夜首次读取日赛时出现 `IdleInTransactionSessionTimeout`：新版会在等待主题生成锁前释放查询事务；若仍出现，确认旧后端进程已退出，并检查 `idle in transaction` 会话是否来自其他长耗时 LLM 功能。
+- 大量对象详情请求后出现 `QueuePool limit`：新版会在鉴权后立即结束只读事务，并对 `GET /objects/{id}` 设置全局并发和玩家级 1 QPS 保护；先确认 36025 已重启到新代码，再从 `http.rate_limited.object_detail.*` 指标判断是瞬时并发还是持续高频。默认阈值由 `HEROCRAFT_OBJECT_DETAIL_MAX_CONCURRENT=16`、`HEROCRAFT_OBJECT_DETAIL_RATE_LIMIT=1` 和 `HEROCRAFT_OBJECT_DETAIL_RATE_WINDOW_SECONDS=1` 控制。限流 429 只计指标、不逐条写请求日志；生产 `screen` 启动关闭重复的 Uvicorn access log。数据库池超时只记录一条简短结构化错误并返回 503，不应再为同一请求输出重复 traceback。
 - 一致性检查报对象 ID 缺口：不要继续直接写入对象表，先确认是否有手工删除或异常导入，再用备份恢复或编写迁移修复引用关系。
-- 合成生成返回 502：通常是 LLM 连续失败或超时；该组合不会写入配方缓存，玩家可稍后重试。
+- 合成生成返回 502：通常是 LLM 连续失败或超时；结构化校验失败的后续尝试会携带脱敏校验摘要，网络超时仍按原请求重试。该组合不会写入配方缓存，玩家可稍后重试。

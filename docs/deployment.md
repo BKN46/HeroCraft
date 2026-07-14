@@ -128,6 +128,9 @@ HEROCRAFT_DB_POOL_TIMEOUT=20
 HEROCRAFT_DB_POOL_RECYCLE=1800
 HEROCRAFT_DB_IDLE_TX_TIMEOUT_MS=60000
 HEROCRAFT_DB_STATEMENT_TIMEOUT_MS=30000
+HEROCRAFT_OBJECT_DETAIL_MAX_CONCURRENT=16
+HEROCRAFT_OBJECT_DETAIL_RATE_LIMIT=1
+HEROCRAFT_OBJECT_DETAIL_RATE_WINDOW_SECONDS=1
 HEROCRAFT_EASTER_EGG_OBJECTS_PATH=/ssd/herocraft/backend/app/data/easter_egg_objects.json
 VITE_API_BASE_URL=/api
 ```
@@ -138,7 +141,7 @@ VITE_API_BASE_URL=/api
 
 彩蛋对象 JSON 默认读取仓库内 `backend/app/data/easter_egg_objects.json`，生产也可以把 `HEROCRAFT_EASTER_EGG_OBJECTS_PATH` 指到受运维管理的外部文件。后端启动时会按该文件覆盖 `source=easter_egg` 对象字段。
 
-不要把生产 `.env` 提交到仓库。`HEROCRAFT_SECRET_KEY` 更换会让旧登录 cookie 失效。`HEROCRAFT_DB_*` 连接池和 Postgres 超时参数只影响 PostgreSQL 部署；SQLite 保持原有连接行为。
+不要把生产 `.env` 提交到仓库。`HEROCRAFT_SECRET_KEY` 更换会让旧登录 cookie 失效。`HEROCRAFT_DB_*` 连接池和 Postgres 超时参数只影响 PostgreSQL 部署；SQLite 保持原有连接行为。对象详情接口默认全局最多 16 个并发，并对同一登录账号限制为 1 QPS；`HEROCRAFT_OBJECT_DETAIL_*` 可按数据库容量调整，超过限制返回 429。
 
 ### 静态资源构建
 
@@ -185,6 +188,8 @@ python -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
 
 生产建议用 systemd、supervisor 或同等进程管理器托管，并把环境变量注入到服务环境中。单机 SQLite 部署只运行一个后端写进程最简单；多进程部署前需要重新评估内存缓存、进程内锁和指标聚合策略。
 `update_service.sh` 默认使用当前线上 `screen` 会话 `hcback` 重启 36025 后端；如果设置 `HEROCRAFT_BACKEND_SERVICE`，则改用 `systemctl restart`。
+脚本会为迁移和 Uvicorn 固定使用同一个解释器：优先 `HEROCRAFT_BACKEND_PYTHON`，其次项目 `.venv/bin/python`，最后使用不受当前激活 venv 影响的系统 `python3`。停止现有服务前会先验证 `sqlalchemy`、`alembic` 和 `uvicorn` 均可导入。当前约 57 万条配方需要在进程启动时载入内存缓存，健康检查通常要等待约 25 秒。
+`screen` 模式会关闭 Uvicorn 的重复 access log，正常 API 请求继续由 `api.request` 结构化日志记录；对象详情限流产生的高频 429 只累加指标，不逐条写日志。
 
 ### SQLite 文件与备份
 

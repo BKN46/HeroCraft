@@ -299,7 +299,24 @@ describe("api client", () => {
     );
   });
 
-  it("saves loadouts and starts battles with scene ids", async () => {
+  it("deletes a friend", async () => {
+    const responseBody = { ok: true };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => responseBody
+    } as Response);
+
+    await expect(api.deleteFriend(2)).resolves.toEqual(responseBody);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/friends/2",
+      expect.objectContaining({
+        method: "DELETE"
+      })
+    );
+  });
+
+  it("saves and deletes loadouts and starts battles with scene ids", async () => {
     const loadoutBody = {
       mode: "solo",
       scene_id: "pacific_1943",
@@ -338,9 +355,19 @@ describe("api client", () => {
     const fetchMock = vi
       .spyOn(globalThis, "fetch")
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => loadoutBody } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ mode: "solo", scene_id: "pacific_1943", deleted: true })
+      } as Response)
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => battleBody } as Response);
 
     await expect(api.saveLoadout("solo", "pacific_1943", [{ character_id: 10, equipment_ids: [11] }])).resolves.toEqual(loadoutBody);
+    await expect(api.deleteLoadout("solo", "pacific_1943")).resolves.toEqual({
+      mode: "solo",
+      scene_id: "pacific_1943",
+      deleted: true
+    });
     await expect(api.startBattle("solo", "pacific_1943")).resolves.toEqual(battleBody);
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
@@ -352,6 +379,13 @@ describe("api client", () => {
     );
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
+      "/api/loadouts/solo/pacific_1943",
+      expect.objectContaining({
+        method: "DELETE"
+      })
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
       "/api/battles/match",
       expect.objectContaining({
         method: "POST",
@@ -377,6 +411,54 @@ describe("api client", () => {
     await expect(api.sceneLeaderboard("casual")).resolves.toEqual(leaderboardBody);
     expect(fetchMock).toHaveBeenNthCalledWith(1, "/api/battle-scenes", expect.any(Object));
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/battle-scenes/casual/leaderboard", expect.any(Object));
+  });
+
+  it("manages player and admin custom battle scenes", async () => {
+    const scene = {
+      id: "custom-7",
+      icon: "🌕",
+      title: "月面采矿城",
+      description: "低重力采矿城的氧气储备与工程车辆决定战局。",
+      kind: "strict",
+      source: "custom",
+      creator_user_id: 1,
+      creator_nickname: "玩家",
+      heat: 3,
+      revision: 1,
+      status: "active",
+      next_edit_at: "2026-07-17T00:00:00Z",
+      can_edit: false,
+      can_restore: false,
+      created_at: "2026-07-10T00:00:00Z",
+      updated_at: "2026-07-10T00:00:00Z"
+    };
+    const mutation = { scene, diamonds: 5000 };
+    const fetchMock = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => [scene] } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => mutation } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => mutation } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => mutation } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => mutation } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => [scene] } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => scene } as Response);
+    const payload = { icon: "🌕", title: "月面采矿城", description: "低重力采矿城的氧气储备与工程车辆决定战局。" };
+
+    await api.myBattleScenes();
+    await api.createCustomBattleScene(payload);
+    await api.updateCustomBattleScene("custom-7", payload);
+    await api.archiveCustomBattleScene("custom-7");
+    await api.restoreCustomBattleScene("custom-7");
+    await api.adminCustomBattleScenes();
+    await api.adminSetCustomBattleSceneStatus(7, "admin_disabled", "测试下架");
+
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/battle-scenes/custom", expect.objectContaining({ method: "POST", body: JSON.stringify(payload) }));
+    expect(fetchMock).toHaveBeenNthCalledWith(3, "/api/battle-scenes/custom/custom-7", expect.objectContaining({ method: "PATCH" }));
+    expect(fetchMock).toHaveBeenNthCalledWith(4, "/api/battle-scenes/custom/custom-7/archive", expect.objectContaining({ method: "POST" }));
+    expect(fetchMock).toHaveBeenNthCalledWith(5, "/api/battle-scenes/custom/custom-7/restore", expect.objectContaining({ method: "POST" }));
+    expect(fetchMock).toHaveBeenNthCalledWith(7, "/api/admin/battle-scenes/custom/7", expect.objectContaining({
+      method: "PATCH",
+      body: JSON.stringify({ status: "admin_disabled", reason: "测试下架" })
+    }));
   });
 
   it("posts object storage wallet exchange", async () => {

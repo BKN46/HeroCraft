@@ -204,6 +204,7 @@ async def ensure_daily_contest(db: Session, contest_date: date | None = None) ->
     contest = db.scalar(select(DailyContest).where(DailyContest.contest_date == target_date))
     if contest is not None:
         return contest
+    release_connection(db, commit=False)
     async with _locked_contest(f"theme:{target_date.isoformat()}"):
         contest = db.scalar(select(DailyContest).where(DailyContest.contest_date == target_date))
         if contest is not None:

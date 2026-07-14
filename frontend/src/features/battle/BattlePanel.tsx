@@ -1,8 +1,10 @@
-import { ChevronRight, Map, RefreshCcw, Swords } from "lucide-react";
+import { ChevronRight, Hammer, RefreshCcw, Swords } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api";
 import { EmptyState, LoadingState, errorText, formatUtc8DateTime } from "../../shared/common";
 import type { Battle, BattleMode, BattleScene, BattleSnapshot, SceneLeaderboardResponse, User } from "../../types";
+import { SceneCarousel } from "./SceneCarousel";
+import { SceneWorkshop } from "./SceneWorkshop";
 
 export function battleResultLabel(battle: Pick<Battle, "winner_user_id">, viewerId?: number, compact = false) {
   if (battle.winner_user_id == null) return compact ? "平" : "平局";
@@ -141,9 +143,8 @@ export function BattlePanel({
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
   const [openingBattleId, setOpeningBattleId] = useState<number | null>(null);
+  const [workshopOpen, setWorkshopOpen] = useState(false);
   const [error, setError] = useState("");
-  const selectedScene = scenes.find((item) => item.id === sceneId) ?? scenes[0] ?? null;
-
   async function reload() {
     setLoading(true);
     setError("");
@@ -163,6 +164,12 @@ export function BattlePanel({
     } catch {
       setLeaderboard(null);
     }
+  }
+
+  async function reloadScenes() {
+    const rows = await api.battleScenes();
+    setScenes(rows);
+    setSceneId((current) => rows.some((item) => item.id === current) ? current : rows[0]?.id ?? "casual");
   }
 
   useEffect(() => {
@@ -229,39 +236,19 @@ export function BattlePanel({
     <section className="panel-column">
       <div className="section-heading">
         <h2>异步战斗</h2>
-        <div className="segmented">
-          <button className={mode === "solo" ? "active" : ""} onClick={() => setMode("solo")}>
-            Solo
-          </button>
-          <button className={mode === "team" ? "active" : ""} onClick={() => setMode("team")}>
-            小队
-          </button>
+        <div className="battle-heading-actions">
+          <button className="icon-text-button" onClick={() => setWorkshopOpen(true)}><Hammer size={16} />场景工坊</button>
+          <div className="segmented">
+            <button className={mode === "solo" ? "active" : ""} onClick={() => setMode("solo")}>
+              Solo
+            </button>
+            <button className={mode === "team" ? "active" : ""} onClick={() => setMode("team")}>
+              小队
+            </button>
+          </div>
         </div>
       </div>
-      <div className="scene-picker">
-        {scenes.map((scene) => (
-          <button
-            key={scene.id}
-            className={scene.id === sceneId ? "scene-option active" : "scene-option"}
-            onClick={() => setSceneId(scene.id)}
-            type="button"
-          >
-            <span className="scene-option-icon">{scene.icon}</span>
-            <span>
-              <strong>{scene.title}</strong>
-              <small>{scene.description}</small>
-            </span>
-          </button>
-        ))}
-      </div>
-      {selectedScene && (
-        <div className="scene-summary">
-          <Map size={17} />
-          <span>
-            {selectedScene.icon} {selectedScene.title} · {selectedScene.kind === "strict" ? "严格场景" : "休闲模式"}
-          </span>
-        </div>
-      )}
+      <SceneCarousel scenes={scenes} selectedId={sceneId} onSelect={setSceneId} />
       {error && <p className="form-error">{error}</p>}
       <button className="primary-button" onClick={start} disabled={starting || currentUser.battle_chances <= 0}>
         <Swords size={18} />
@@ -310,6 +297,14 @@ export function BattlePanel({
           })}
         </div>
       </section>
+      {workshopOpen && (
+        <SceneWorkshop
+          diamonds={currentUser.diamonds}
+          onClose={() => setWorkshopOpen(false)}
+          onChanged={reloadScenes}
+          onUserChanged={onUserChanged}
+        />
+      )}
     </section>
   );
 }

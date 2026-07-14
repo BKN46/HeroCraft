@@ -15,7 +15,7 @@ from ..services.bootstrap import grant_initial_objects
 from ..services.battle import reset_daily_counters
 from ..services.economy import STAMINA_MAX, STAMINA_RESERVE_MAX, settle_stamina, stamina_next_recovery_at, stamina_reserve_next_recovery_at
 from ..services.client_ip import client_ip_from_request
-from ..services.nickname_review import validate_player_nickname
+from ..services.nickname_review import sync_public_nickname_snapshots, validate_player_nickname
 from ..services.player_objects import object_storage_limit, player_object_count, reset_player_objects
 from .objects import SYNC_DAILY_LIMIT
 
@@ -133,14 +133,18 @@ def update_profile(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AuthResponse:
+    nickname = None
     if payload.nickname is not None:
         try:
-            user.nickname = validate_player_nickname(payload.nickname)
+            nickname = validate_player_nickname(payload.nickname)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if payload.craft_category_inheritance_enabled is not None:
-        user.craft_category_inheritance_enabled = payload.craft_category_inheritance_enabled
     try:
+        if nickname is not None and nickname != user.nickname:
+            user.nickname = nickname
+            sync_public_nickname_snapshots(db, user_id=user.id, nickname=nickname)
+        if payload.craft_category_inheritance_enabled is not None:
+            user.craft_category_inheritance_enabled = payload.craft_category_inheritance_enabled
         db.commit()
     except IntegrityError as exc:
         db.rollback()

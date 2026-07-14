@@ -602,7 +602,7 @@ def _load_battle_participants(
     review_objects: bool = True,
     require_battle_chance: bool = True,
 ) -> tuple[User, User, Loadout, Loadout, str, BattleScene]:
-    scene = require_battle_scene(scene_id)
+    scene = require_battle_scene(scene_id, db)
     attacker = db.get(User, attacker_id)
     if attacker is None:
         raise HTTPException(status_code=401, detail="登录状态已失效")

@@ -1,4 +1,17 @@
-import { LineChart, RefreshCcw, Save, Search, Trash2 } from "lucide-react";
+import {
+  Ban,
+  CalendarDays,
+  LayoutDashboard,
+  Library,
+  LineChart,
+  RefreshCcw,
+  RotateCcw,
+  Save,
+  Search,
+  ShieldCheck,
+  Trash2,
+  Users
+} from "lucide-react";
 import { type FormEvent, useEffect, useState } from "react";
 import { api } from "../../api";
 import { objectBanLabel } from "../../gameRules";
@@ -20,6 +33,7 @@ import type {
   AdminOverview,
   AdminPlayer,
   AdminRecipe,
+  CustomBattleScene,
   GameObject,
   ObjectSource,
   ObjectType,
@@ -33,6 +47,31 @@ const objectSourceLabels: Record<ObjectSource, string> = {
   llm: "LLM",
   easter_egg: "彩蛋"
 };
+
+type AdminTab = "overview" | "content" | "operations" | "scenes" | "players";
+type CustomSceneStatusFilter = "all" | CustomBattleScene["status"];
+
+const adminTabs = [
+  { id: "overview", label: "总览", icon: LayoutDashboard },
+  { id: "content", label: "内容", icon: Library },
+  { id: "operations", label: "运营", icon: CalendarDays },
+  { id: "scenes", label: "场景审核", icon: ShieldCheck },
+  { id: "players", label: "玩家", icon: Users }
+] as const;
+
+export function filterAdminCustomScenes(
+  scenes: CustomBattleScene[],
+  status: CustomSceneStatusFilter,
+  query: string
+): CustomBattleScene[] {
+  const term = query.trim().toLowerCase();
+  return scenes.filter((scene) => {
+    if (status !== "all" && scene.status !== status) return false;
+    if (!term) return true;
+    return [scene.title, scene.creator_nickname ?? "", scene.id]
+      .some((value) => value.toLowerCase().includes(term));
+  });
+}
 
 type ObjectEditorState = {
   id: number;
@@ -80,7 +119,14 @@ function objectUpdatePayload(form: ObjectEditorState): AdminObjectUpdatePayload 
   };
 }
 
+function customSceneStatusLabel(status: CustomBattleScene["status"]) {
+  if (status === "active") return "公开中";
+  if (status === "archived") return "已归档";
+  return "管理员下架";
+}
+
 export function AdminPanel({ onToast }: { onToast: (message: string) => void }) {
+  const [activeTab, setActiveTab] = useState<AdminTab>("overview");
   const [overview, setOverview] = useState<AdminOverview | null>(null);
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("all");
@@ -90,6 +136,9 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
   const [dailyConstraints, setDailyConstraints] = useState("");
   const [speedrunMainChallenge, setSpeedrunMainChallenge] = useState<SpeedrunMainChallenge | null>(null);
   const [speedrunMainChallengeInput, setSpeedrunMainChallengeInput] = useState("");
+  const [customBattleScenes, setCustomBattleScenes] = useState<CustomBattleScene[]>([]);
+  const [customSceneStatusFilter, setCustomSceneStatusFilter] = useState<CustomSceneStatusFilter>("all");
+  const [customSceneQuery, setCustomSceneQuery] = useState("");
   const [recipes, setRecipes] = useState<AdminRecipe[]>([]);
   const [recipeTotal, setRecipeTotal] = useState(0);
   const [recipePage, setRecipePage] = useState(0);
@@ -119,6 +168,8 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
   const [dailySaving, setDailySaving] = useState(false);
   const [speedrunChallengeLoading, setSpeedrunChallengeLoading] = useState(false);
   const [speedrunChallengeSaving, setSpeedrunChallengeSaving] = useState(false);
+  const [customScenesLoading, setCustomScenesLoading] = useState(false);
+  const [customSceneAction, setCustomSceneAction] = useState("");
   const [playerAction, setPlayerAction] = useState<string>("");
   const [objectAction, setObjectAction] = useState<string>("");
   const [diamondInputs, setDiamondInputs] = useState<Record<number, string>>({});
@@ -251,6 +302,7 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
     loadMetrics();
     loadDailyContest();
     loadSpeedrunMainChallenge();
+    loadCustomBattleScenes();
   }, []);
 
   useEffect(() => {
@@ -632,6 +684,45 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
     }
   }
 
+  async function loadCustomBattleScenes() {
+    setCustomScenesLoading(true);
+    try {
+      setCustomBattleScenes(await api.adminCustomBattleScenes());
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setCustomScenesLoading(false);
+    }
+  }
+
+  async function setCustomBattleSceneStatus(scene: CustomBattleScene, status: "active" | "admin_disabled") {
+    const reason = window.prompt(
+      status === "admin_disabled" ? `填写下架“${scene.title}”的原因` : `填写恢复“${scene.title}”的原因`,
+      ""
+    );
+    if (reason === null) return;
+    if (!reason.trim()) {
+      onToast("必须填写操作原因");
+      return;
+    }
+    const sceneId = Number(scene.id.replace("custom-", ""));
+    if (!Number.isInteger(sceneId) || sceneId <= 0) {
+      onToast("场景 ID 无效");
+      return;
+    }
+    setCustomSceneAction(`${status}:${scene.id}`);
+    try {
+      const updated = await api.adminSetCustomBattleSceneStatus(sceneId, status, reason.trim());
+      setCustomBattleScenes((items) => items.map((item) => item.id === updated.id ? updated : item));
+      await loadAudits();
+      onToast(status === "admin_disabled" ? "场景已强制下架" : "场景已恢复公开");
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setCustomSceneAction("");
+    }
+  }
+
   async function saveSpeedrunMainChallenge(event: FormEvent) {
     event.preventDefault();
     const objectId = parsePositiveInteger(speedrunMainChallengeInput, "主挑战对象 ID");
@@ -698,39 +789,79 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
       </button>
     ) : null;
   const needsObjectBattleFields = objectEditor?.type === "equipment" || objectEditor?.type === "creature";
+  const filteredCustomBattleScenes = filterAdminCustomScenes(
+    customBattleScenes,
+    customSceneStatusFilter,
+    customSceneQuery
+  );
 
   return (
     <section className="panel-column">
       <div className="section-heading">
         <h2>管理员后台</h2>
-        <button className="icon-text-button" onClick={loadOverview} disabled={overviewLoading}>
-          <RefreshCcw size={16} />
-          {overviewLoading ? "刷新中" : "刷新概览"}
-        </button>
+        {activeTab === "overview" && (
+          <button className="icon-text-button" onClick={loadOverview} disabled={overviewLoading}>
+            <RefreshCcw size={16} />
+            {overviewLoading ? "刷新中" : "刷新概览"}
+          </button>
+        )}
       </div>
-      <div className="metrics-grid admin-overview-grid">
-        <article className="metric-card">
-          <LineChart size={18} />
-          <strong>{overview?.registered_player_count ?? 0}</strong>
-          <span>注册玩家</span>
-        </article>
-        <article className="metric-card">
-          <LineChart size={18} />
-          <strong>{overview?.active_player_24h_count ?? 0}</strong>
-          <span>24h 活跃</span>
-        </article>
-        <article className="metric-card">
-          <LineChart size={18} />
-          <strong>{overview?.object_count ?? 0}</strong>
-          <span>对象数量</span>
-        </article>
-        <article className="metric-card">
-          <LineChart size={18} />
-          <strong>{overview?.recipe_count ?? 0}</strong>
-          <span>配方数量</span>
-        </article>
+      <div className="admin-tab-list" role="tablist" aria-label="后台管理模块">
+        {adminTabs.map(({ id, label, icon: Icon }) => (
+          <button
+            type="button"
+            role="tab"
+            id={`admin-${id}-tab`}
+            aria-controls={`admin-${id}-panel`}
+            aria-selected={activeTab === id}
+            className={activeTab === id ? "active" : ""}
+            onClick={() => setActiveTab(id)}
+            key={id}
+          >
+            <Icon size={16} />
+            <span>{label}</span>
+          </button>
+        ))}
       </div>
 
+      <div
+        className="admin-tab-panel admin-overview-panel"
+        role="tabpanel"
+        id="admin-overview-panel"
+        aria-labelledby="admin-overview-tab"
+        hidden={activeTab !== "overview"}
+      >
+        <div className="metrics-grid admin-overview-grid">
+          <article className="metric-card">
+            <LineChart size={18} />
+            <strong>{overview?.registered_player_count ?? 0}</strong>
+            <span>注册玩家</span>
+          </article>
+          <article className="metric-card">
+            <LineChart size={18} />
+            <strong>{overview?.active_player_24h_count ?? 0}</strong>
+            <span>24h 活跃</span>
+          </article>
+          <article className="metric-card">
+            <LineChart size={18} />
+            <strong>{overview?.object_count ?? 0}</strong>
+            <span>对象数量</span>
+          </article>
+          <article className="metric-card">
+            <LineChart size={18} />
+            <strong>{overview?.recipe_count ?? 0}</strong>
+            <span>配方数量</span>
+          </article>
+        </div>
+      </div>
+
+      <div
+        className="admin-tab-panel"
+        role="tabpanel"
+        id="admin-content-panel"
+        aria-labelledby="admin-content-tab"
+        hidden={activeTab !== "content"}
+      >
       <section className="admin-subsection">
         <div className="section-heading">
           <h3>配方管理</h3>
@@ -1027,7 +1158,15 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
           )}
         </div>
       </section>
+      </div>
 
+      <div
+        className="admin-tab-panel"
+        role="tabpanel"
+        id="admin-operations-panel"
+        aria-labelledby="admin-operations-tab"
+        hidden={activeTab !== "operations"}
+      >
       <section className="admin-subsection">
         <div className="section-heading">
           <h3>日赛主题</h3>
@@ -1060,7 +1199,6 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
           </button>
         </form>
       </section>
-
       <section className="admin-subsection">
         <div className="section-heading">
           <h3>竞速主挑战</h3>
@@ -1094,7 +1232,104 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
           </button>
         </form>
       </section>
+      </div>
 
+      <div
+        className="admin-tab-panel"
+        role="tabpanel"
+        id="admin-scenes-panel"
+        aria-labelledby="admin-scenes-tab"
+        hidden={activeTab !== "scenes"}
+      >
+
+      <section className="admin-subsection">
+        <div className="section-heading">
+          <div>
+            <h3>自定义战斗场景</h3>
+            <p className="muted admin-section-summary">共 {customBattleScenes.length} 个，当前展示 {filteredCustomBattleScenes.length} 个</p>
+          </div>
+          <button className="icon-text-button" onClick={loadCustomBattleScenes} disabled={customScenesLoading || !!customSceneAction}>
+            <RefreshCcw size={16} />
+            {customScenesLoading ? "读取中" : "刷新"}
+          </button>
+        </div>
+        <div className="admin-scene-toolbar">
+          <div className="search-box compact">
+            <Search size={17} />
+            <input
+              value={customSceneQuery}
+              onChange={(event) => setCustomSceneQuery(event.target.value)}
+              placeholder="场景、创建者或 ID"
+              aria-label="搜索自定义场景"
+            />
+            <button
+              className="search-clear-button"
+              onClick={() => setCustomSceneQuery("")}
+              disabled={!customSceneQuery}
+              title="清空搜索"
+              aria-label="清空场景搜索"
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+          <select
+            value={customSceneStatusFilter}
+            onChange={(event) => setCustomSceneStatusFilter(event.target.value as CustomSceneStatusFilter)}
+            aria-label="筛选场景状态"
+          >
+            <option value="all">全部状态</option>
+            <option value="active">公开中</option>
+            <option value="archived">已归档</option>
+            <option value="admin_disabled">管理员下架</option>
+          </select>
+        </div>
+        <div className="admin-custom-scene-list">
+          {customScenesLoading && <LoadingState label="读取自定义场景" />}
+          {!customScenesLoading && !customBattleScenes.length && <EmptyState text="暂无玩家自定义场景" />}
+          {!customScenesLoading && !!customBattleScenes.length && !filteredCustomBattleScenes.length && (
+            <EmptyState text="没有匹配的自定义场景" />
+          )}
+          {filteredCustomBattleScenes.map((scene) => (
+            <article className="admin-custom-scene-row" key={scene.id}>
+              <div className="admin-custom-scene-title">
+                <div className="admin-custom-scene-identity">
+                  <span>{scene.icon}</span>
+                  <div>
+                    <strong>{scene.title}</strong>
+                    <small>{scene.creator_nickname || "未知玩家"} · {scene.id} · 版本 {scene.revision} · 热度 {scene.heat}人</small>
+                  </div>
+                </div>
+                <span className={`status-pill ${scene.status === "admin_disabled" ? "danger" : ""}`}>{customSceneStatusLabel(scene.status)}</span>
+              </div>
+              <details className="admin-custom-scene-details">
+                <summary>查看场景说明与审核详情</summary>
+                <div>
+                  <p>{scene.description}</p>
+                  {scene.review_reason && <small><strong>审核结论：</strong>{scene.review_reason}</small>}
+                  {scene.admin_disabled_reason && <p className="form-error"><strong>下架原因：</strong>{scene.admin_disabled_reason}</p>}
+                  <small>创建 {new Date(scene.created_at).toLocaleString()} · 更新 {new Date(scene.updated_at).toLocaleString()}</small>
+                </div>
+              </details>
+              <div className="action-row admin-custom-scene-actions">
+                {scene.status === "admin_disabled" ? (
+                  <button onClick={() => void setCustomBattleSceneStatus(scene, "active")} disabled={!!customSceneAction}><RotateCcw size={15} />恢复</button>
+                ) : (
+                  <button className="danger-button subtle" onClick={() => void setCustomBattleSceneStatus(scene, "admin_disabled")} disabled={!!customSceneAction}><Ban size={15} />强制下架</button>
+                )}
+              </div>
+            </article>
+          ))}
+        </div>
+      </section>
+      </div>
+
+      <div
+        className="admin-tab-panel"
+        role="tabpanel"
+        id="admin-players-panel"
+        aria-labelledby="admin-players-tab"
+        hidden={activeTab !== "players"}
+      >
       <section className="admin-subsection">
         <div className="section-heading">
           <h3>玩家管理</h3>
@@ -1223,7 +1458,9 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
           ))}
         </div>
       </section>
+      </div>
 
+      <div className="admin-tab-panel admin-overview-secondary" hidden={activeTab !== "overview"}>
       <section className="admin-subsection">
         <div className="section-heading">
           <h3>运行指标</h3>
@@ -1287,6 +1524,7 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
           ))}
         </div>
       </section>
+      </div>
     </section>
   );
 }

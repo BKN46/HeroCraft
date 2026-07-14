@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from ..db import get_db, release_connection
 from ..models import Loadout, User, utcnow
-from ..schemas import BattleMode, LoadoutOut, LoadoutSaveRequest
+from ..schemas import BattleMode, LoadoutDeleteResponse, LoadoutOut, LoadoutSaveRequest
 from ..security import get_current_user
 from ..services.battle import loadout_data_to_snapshot, loadout_review_snapshot, validate_loadout_data
 from ..services.equipment_enrichment import apply_equipment_enrichment_result, load_equipment_for_enrichment
@@ -48,7 +48,34 @@ def get_loadouts(
         for mode in ("solo", "team"):
             loadout = rows.get((scene.id, mode))
             result.append(loadout_out(loadout, mode) if loadout else empty_loadout_out(mode, scene.id))  # type: ignore[arg-type]
+    official_scene_ids = {scene.id for scene in BATTLE_SCENES}
+    result.extend(
+        loadout_out(loadout, loadout.mode)  # type: ignore[arg-type]
+        for (scene_id, _mode), loadout in rows.items()
+        if scene_id not in official_scene_ids
+    )
     return result
+
+
+@router.delete("/{mode}/{scene_id}", response_model=LoadoutDeleteResponse)
+def delete_loadout(
+    mode: BattleMode,
+    scene_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> LoadoutDeleteResponse:
+    loadout = db.scalar(
+        select(Loadout).where(
+            Loadout.user_id == user.id,
+            Loadout.mode == mode,
+            Loadout.scene_id == scene_id,
+        )
+    )
+    deleted = loadout is not None
+    if loadout is not None:
+        db.delete(loadout)
+    db.commit()
+    return LoadoutDeleteResponse(mode=mode, scene_id=scene_id, deleted=deleted)
 
 
 @router.put("/{mode}", response_model=LoadoutOut)
@@ -58,7 +85,7 @@ async def save_loadout(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> LoadoutOut:
-    scene = require_battle_scene(payload.scene_id)
+    scene = require_battle_scene(payload.scene_id, db)
     members = [member.model_dump() for member in payload.members]
     validate_loadout_data(db, user, mode, members)
     review_status = "not_required"

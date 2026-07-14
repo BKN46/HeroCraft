@@ -1,9 +1,12 @@
-import { Gem, Search, Trash2, Users, X } from "lucide-react";
+import { Gem, Search, Trash2, UserMinus, Users, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "../../api";
 import { EmptyState, LoadingState, errorText } from "../../shared/common";
 import type { BattleMode, BattlePaymentMethod, BattleScene, Friend, User } from "../../types";
 import { battleResultLabel } from "../battle/BattlePanel";
+import { SceneCarousel } from "../battle/SceneCarousel";
+
+const FRIEND_LIMIT = 50;
 
 export function SocialPanel({
   currentUser,
@@ -79,6 +82,22 @@ export function SocialPanel({
     }
   }
 
+  async function deleteFriend(friend: Friend) {
+    if (!window.confirm(`确定删除好友 ${friend.nickname} 吗？`)) {
+      return;
+    }
+    setAction(`delete-${friend.id}`);
+    try {
+      await api.deleteFriend(friend.id);
+      setFriends((items) => items.filter((item) => item.id !== friend.id));
+      onToast("已删除好友");
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setAction("");
+    }
+  }
+
   return (
     <section className="panel-column">
       <div className="section-heading">
@@ -100,22 +119,7 @@ export function SocialPanel({
       </div>
       {error && <p className="form-error">{error}</p>}
       {loading && <LoadingState label="读取好友" />}
-      <div className="scene-picker compact-scenes">
-        {scenes.map((scene) => (
-          <button
-            className={scene.id === sceneId ? "scene-option active" : "scene-option"}
-            key={scene.id}
-            onClick={() => setSceneId(scene.id)}
-            type="button"
-          >
-            <span className="scene-option-icon">{scene.icon}</span>
-            <span>
-              <strong>{scene.title}</strong>
-              <small>{scene.description}</small>
-            </span>
-          </button>
-        ))}
-      </div>
+      <SceneCarousel scenes={scenes} selectedId={sceneId} onSelect={setSceneId} />
       <div className="social-grid">
         <section>
           <h3>搜索结果</h3>
@@ -136,7 +140,8 @@ export function SocialPanel({
                     setAction("");
                   }
                 }}
-                disabled={!!action}
+                disabled={!!action || friends.length >= FRIEND_LIMIT}
+                title={friends.length >= FRIEND_LIMIT ? `好友数量已达上限（${FRIEND_LIMIT}人）` : "发送好友申请"}
               >
                 <Users size={16} />
                 {action === `add-${item.id}` ? "发送中" : "添加"}
@@ -145,7 +150,7 @@ export function SocialPanel({
           ))}
         </section>
         <section>
-          <h3>好友列表</h3>
+          <h3>好友列表（{friends.length}/{FRIEND_LIMIT}）</h3>
           {!loading && !friends.length && <EmptyState text="暂无好友" />}
           {friends.map((friend) => (
             <article className="friend-row" key={friend.id}>
@@ -175,6 +180,15 @@ export function SocialPanel({
                   <Gem size={15} />
                   {action === `challenge-${friend.id}-team-diamonds` ? "切磋中" : "钻石小队"}
                 </button>
+                <button
+                  className="icon-button"
+                  onClick={() => deleteFriend(friend)}
+                  disabled={!!action}
+                  title={`删除好友 ${friend.nickname}`}
+                  aria-label={`删除好友 ${friend.nickname}`}
+                >
+                  <UserMinus size={18} />
+                </button>
               </div>
             </article>
           ))}
@@ -198,7 +212,8 @@ export function SocialPanel({
                     setAction("");
                   }
                 }}
-                disabled={!!action}
+                disabled={!!action || friends.length >= FRIEND_LIMIT}
+                title={friends.length >= FRIEND_LIMIT ? `好友数量已达上限（${FRIEND_LIMIT}人）` : "通过好友申请"}
               >
                 {action === `accept-${request.id}` ? "处理中" : "通过"}
               </button>

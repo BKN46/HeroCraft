@@ -55,13 +55,21 @@ def battle_participant_nicknames(db: Session, battles: list[Battle]) -> dict[int
 def battle_out(db: Session, battle: Battle, participant_nicknames: dict[int, str] | None = None) -> BattleOut:
     if participant_nicknames is None:
         participant_nicknames = battle_participant_nicknames(db, [battle])
-    scene = get_battle_scene(getattr(battle, "scene_id", None))
+    scene_snapshot = None
+    if battle.scene_snapshot_json:
+        try:
+            parsed_scene = json.loads(battle.scene_snapshot_json)
+            if isinstance(parsed_scene, dict):
+                scene_snapshot = parsed_scene
+        except (TypeError, ValueError, json.JSONDecodeError):
+            scene_snapshot = None
+    scene = get_battle_scene(getattr(battle, "scene_id", None), db)
     return BattleOut(
         id=battle.id,
         mode=battle.mode,  # type: ignore[arg-type]
         battle_type=battle.battle_type,  # type: ignore[arg-type]
         scene_id=getattr(battle, "scene_id", "casual") or "casual",
-        scene=BattleSceneOut(**scene_payload(scene)) if scene else None,
+        scene=BattleSceneOut(**scene_snapshot) if scene_snapshot else (BattleSceneOut(**scene_payload(scene)) if scene else None),
         background_pool=battle.background_pool,  # type: ignore[arg-type]
         attacker_id=battle.attacker_id,
         attacker_nickname=participant_nicknames.get(battle.attacker_id, f"玩家#{battle.attacker_id}"),

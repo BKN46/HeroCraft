@@ -14,10 +14,8 @@ from ..db import db_pool_snapshot, get_db, release_connection
 from ..models import (
     AdminAudit,
     Battle,
-    DailyContestSubmission,
     Friendship,
     GameObject,
-    LeaderboardCache,
     LLMTokenUsageRecord,
     PlayerDiscovery,
     PlazaDisplay,
@@ -35,6 +33,7 @@ from ..schemas import (
     AdminCraftPathResponse,
     AdminCraftPathStepOut,
     AdminCraftPathTreeNodeOut,
+    AdminCustomBattleSceneActionRequest,
     AdminMetricsResponse,
     AdminLlmTokenUsageListResponse,
     AdminLlmTokenUsageOut,
@@ -57,12 +56,18 @@ from ..schemas import (
     AdminRegenerateRecipeResponse,
     AdminSpeedrunMainChallengeRequest,
     AdminSpeedrunMainChallengeResponse,
+    CustomBattleSceneManageOut,
     GameObjectOut,
     ObjectType,
     SpeedrunMainChallengeOut,
 )
 from ..security import hash_password, require_admin
 from ..services.craft import RecipeCacheValue, recipe_cache_key, set_recipe_cache_value
+from ..services.custom_battle_scenes import (
+    admin_set_custom_scene_status,
+    custom_scene_manage_payload,
+    list_all_custom_scenes,
+)
 from ..services.craft_path import CraftPathResult, CraftPathTreeNode, shortest_craft_path
 from ..services.daily_contest import contest_payload, ensure_daily_contest, update_today_contest_theme
 from ..services.economy import STAMINA_MAX, STAMINA_RESERVE_MAX, settle_stamina, stamina_next_recovery_at, stamina_reserve_next_recovery_at
@@ -71,12 +76,13 @@ from ..services.language import normalize_object_attrs, validate_failure_reason_
 from ..services.llm import LLMObjectResult, generate_craft_result
 from ..services.llm_usage import token_usage_summary
 from ..services.metrics import snapshot as metrics_snapshot
-from ..services.nickname_review import NicknameReviewDecision, validate_player_nickname
+from ..services.nickname_review import NicknameReviewDecision, sync_public_nickname_snapshots, validate_player_nickname
 from ..services.object_bans import ensure_object_not_banned
 from ..services.object_catalog import ObjectCatalogFull, create_game_object
 from ..services.player_objects import grant_discovery
 from ..services.plaza import detach_plaza_display_uses
 from ..services.speedruns import main_challenge_object, set_main_challenge_object
+from ..services.scenes import custom_scene_external_id, scene_heat_counts
 from .objects import object_out
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -459,26 +465,6 @@ def update_player_nickname(
     old_nickname = user.nickname
     if old_nickname == nickname:
         return AdminPlayerActionResponse(player=_player_out(db, user))
-    user.nickname = nickname
-    objects_updated = (
-        db.execute(
-            update(GameObject)
-            .where(GameObject.first_discoverer_id == user.id)
-            .values(first_discoverer_nickname=nickname)
-        ).rowcount
-        or 0
-    )
-    submissions_updated = (
-        db.execute(
-            update(DailyContestSubmission)
-            .where(DailyContestSubmission.user_id == user.id)
-            .values(user_nickname=nickname)
-        ).rowcount
-        or 0
-    )
-    leaderboard_caches = db.scalars(select(LeaderboardCache)).all()
-    for cache in leaderboard_caches:
-        db.delete(cache)
     decision = NicknameReviewDecision(
         user_id=user.id,
         old_nickname=old_nickname,
@@ -486,24 +472,22 @@ def update_player_nickname(
         reason="管理员手动修改昵称",
         source="admin",
     )
-    _audit(
-        db,
-        admin,
-        "update_player_nickname",
-        f"user:{user.id}",
-        {
-            "login": user.login,
-            "old_nickname": old_nickname,
-            "new_nickname": nickname,
-            "decision": asdict(decision),
-            "cleanup": {
-                "objects_first_discoverer_updated": int(objects_updated),
-                "daily_submissions_updated": int(submissions_updated),
-                "leaderboard_caches_cleared": len(leaderboard_caches),
-            },
-        },
-    )
     try:
+        user.nickname = nickname
+        cleanup = sync_public_nickname_snapshots(db, user_id=user.id, nickname=nickname)
+        _audit(
+            db,
+            admin,
+            "update_player_nickname",
+            f"user:{user.id}",
+            {
+                "login": user.login,
+                "old_nickname": old_nickname,
+                "new_nickname": nickname,
+                "decision": asdict(decision),
+                "cleanup": asdict(cleanup),
+            },
+        )
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -714,6 +698,37 @@ def update_speedrun_main_challenge(
     _audit(db, admin, "update_speedrun_main_challenge", f"object:{object_id}", {"before": before, "after": after})
     db.commit()
     return AdminSpeedrunMainChallengeResponse(main_challenge=_admin_speedrun_main_challenge_out(db))
+
+
+@router.get("/battle-scenes/custom", response_model=list[CustomBattleSceneManageOut])
+def admin_custom_battle_scenes(
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> list[CustomBattleSceneManageOut]:
+    return [CustomBattleSceneManageOut(**item) for item in list_all_custom_scenes(db)]
+
+
+@router.patch("/battle-scenes/custom/{scene_id}", response_model=CustomBattleSceneManageOut)
+def admin_update_custom_battle_scene(
+    scene_id: int,
+    payload: AdminCustomBattleSceneActionRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> CustomBattleSceneManageOut:
+    reason = payload.reason.strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="必须填写操作原因")
+    scene = admin_set_custom_scene_status(
+        db,
+        admin,
+        scene_id,
+        status=payload.status,
+        reason=reason,
+    )
+    creator = db.get(User, scene.creator_user_id)
+    nickname = creator.nickname if creator else f"玩家#{scene.creator_user_id}"
+    heat = scene_heat_counts(db).get(custom_scene_external_id(scene.id), 0)
+    return CustomBattleSceneManageOut(**custom_scene_manage_payload(scene, nickname, heat=heat))
 
 
 @router.delete("/plaza/displays/{display_id}", response_model=AdminPlazaDisplayRemoveResponse)

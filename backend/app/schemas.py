@@ -14,6 +14,8 @@ BattleMode = Literal["solo", "team"]
 BattleType = Literal["ranked", "casual", "friend"]
 BattlePaymentMethod = Literal["chance", "diamonds"]
 BattleSceneKind = Literal["strict", "casual"]
+BattleSceneSource = Literal["official", "custom"]
+CustomBattleSceneStatus = Literal["active", "archived", "admin_disabled"]
 CraftOperation = Literal["add", "subtract"]
 CraftIngredientSourceType = Literal["owned", "plaza", "bounty_temp"]
 PlazaDisplaySort = Literal["hot", "recent"]
@@ -245,6 +247,38 @@ class BattleSceneOut(BaseModel):
     title: str
     description: str
     kind: BattleSceneKind
+    source: BattleSceneSource = "official"
+    creator_user_id: int | None = None
+    creator_nickname: str | None = None
+    heat: int = 0
+    revision: int = 1
+
+
+class CustomBattleSceneRequest(BaseModel):
+    icon: str = Field(min_length=1, max_length=16)
+    title: str = Field(min_length=2, max_length=40)
+    description: str = Field(min_length=20, max_length=300)
+
+
+class CustomBattleSceneManageOut(BattleSceneOut):
+    status: CustomBattleSceneStatus
+    review_reason: str | None = None
+    next_edit_at: datetime
+    can_edit: bool
+    can_restore: bool
+    admin_disabled_reason: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CustomBattleSceneMutationResponse(BaseModel):
+    scene: CustomBattleSceneManageOut
+    diamonds: int
+
+
+class AdminCustomBattleSceneActionRequest(BaseModel):
+    status: Literal["active", "admin_disabled"]
+    reason: str = Field(min_length=1, max_length=240)
 
 
 class CraftIngredientSource(BaseModel):
@@ -569,6 +603,12 @@ class LoadoutOut(BaseModel):
     review_status: str = "not_required"
     review_reason: str | None = None
     updated_at: datetime | None = None
+
+
+class LoadoutDeleteResponse(BaseModel):
+    mode: BattleMode
+    scene_id: str
+    deleted: bool
 
 
 class SyncPullResponse(BaseModel):

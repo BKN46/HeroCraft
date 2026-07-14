@@ -92,6 +92,12 @@ class Settings:
     db_pool_recycle: int = max(1, _int_env("HEROCRAFT_DB_POOL_RECYCLE", 1800))
     db_idle_tx_timeout_ms: int = max(0, _int_env("HEROCRAFT_DB_IDLE_TX_TIMEOUT_MS", 60_000))
     db_statement_timeout_ms: int = max(0, _int_env("HEROCRAFT_DB_STATEMENT_TIMEOUT_MS", 30_000))
+    object_detail_max_concurrent: int = max(1, _int_env("HEROCRAFT_OBJECT_DETAIL_MAX_CONCURRENT", 16))
+    object_detail_rate_limit: int = max(1, _int_env("HEROCRAFT_OBJECT_DETAIL_RATE_LIMIT", 1))
+    object_detail_rate_window_seconds: int = max(
+        1,
+        _int_env("HEROCRAFT_OBJECT_DETAIL_RATE_WINDOW_SECONDS", 1),
+    )
     trusted_proxy_cidrs: tuple[str, ...] = _tuple_env(
         "HEROCRAFT_TRUSTED_PROXY_CIDRS",
         "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7",

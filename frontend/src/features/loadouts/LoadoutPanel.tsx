@@ -1,9 +1,10 @@
-import { Map, Search, Shield, Trash2, X } from "lucide-react";
+import { Search, Shield, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api, isAbortError, type ApiRequestOptions } from "../../api";
 import { expectedLoadoutMembers, isLoadoutValid, loadoutValidationMessage, objectBanLabel } from "../../gameRules";
 import { EmptyState, LoadingState, errorText, typeLabels } from "../../shared/common";
 import type { BattleMode, BattleScene, GameObject, Loadout, LoadoutMember } from "../../types";
+import { SceneCarousel } from "../battle/SceneCarousel";
 
 type LoadoutPickerTarget = {
   memberIndex: number;
@@ -31,6 +32,7 @@ export function LoadoutPanel({
   const [sceneId, setSceneId] = useState("casual");
   const [scenesLoading, setScenesLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [clearing, setClearing] = useState(false);
   const [error, setError] = useState("");
   const [pickerTarget, setPickerTarget] = useState<LoadoutPickerTarget>(null);
   const [pickerQuery, setPickerQuery] = useState("");
@@ -143,6 +145,30 @@ export function LoadoutPanel({
     }
   }
 
+  async function clearLoadout() {
+    if (!current.length || !selectedScene) return;
+    const modeLabel = mode === "solo" ? "Solo" : "小队";
+    if (
+      !window.confirm(
+        `确认清空“${selectedScene.title}”的${modeLabel}阵容？清空后其他玩家不能再匹配或挑战这套阵容，历史战斗不受影响。`
+      )
+    ) {
+      return;
+    }
+    setClearing(true);
+    setError("");
+    try {
+      await api.deleteLoadout(mode, sceneId);
+      setPickerTarget(null);
+      await onLoadoutsRefresh({ suppressRecoverableError: true });
+      onToast(`${selectedScene.title}的${modeLabel}阵容已清空`);
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setClearing(false);
+    }
+  }
+
   return (
     <section className="panel-column">
       <div className="section-heading">
@@ -156,30 +182,7 @@ export function LoadoutPanel({
           </button>
         </div>
       </div>
-      <div className="scene-picker">
-        {scenes.map((scene) => (
-          <button
-            key={scene.id}
-            className={scene.id === sceneId ? "scene-option active" : "scene-option"}
-            onClick={() => setSceneId(scene.id)}
-            type="button"
-          >
-            <span className="scene-option-icon">{scene.icon}</span>
-            <span>
-              <strong>{scene.title}</strong>
-              <small>{scene.description}</small>
-            </span>
-          </button>
-        ))}
-      </div>
-      {selectedScene && (
-        <div className="scene-summary">
-          <Map size={17} />
-          <span>
-            {selectedScene.icon} {selectedScene.title} · {selectedScene.kind === "strict" ? "严格审核场景" : "休闲模式"}
-          </span>
-        </div>
-      )}
+      <SceneCarousel scenes={scenes} selectedId={sceneId} onSelect={setSceneId} />
       {(loading || scenesLoading) && <LoadingState label={scenesLoading ? "读取场景" : "读取阵容"} />}
       {error && <p className="form-error">{error}</p>}
       {!loading && !creatures.length && <EmptyState text="还没有可出战生物" />}
@@ -220,10 +223,18 @@ export function LoadoutPanel({
           </article>
         ))}
       </div>
-      <div className="action-row">
-        <button className="primary-button" onClick={save} disabled={saving || loading || scenesLoading || !loadoutValid}>
+      <div className="action-row loadout-actions">
+        <button className="primary-button" onClick={save} disabled={saving || clearing || loading || scenesLoading || !loadoutValid}>
           <Shield size={18} />
           {saving ? "保存中" : selectedScene?.kind === "strict" ? "审核并保存" : "保存阵容"}
+        </button>
+        <button
+          className="danger-button subtle"
+          onClick={() => void clearLoadout()}
+          disabled={saving || clearing || loading || scenesLoading || !current.length}
+        >
+          <Trash2 size={17} />
+          {clearing ? "清空中" : "清空当前阵容"}
         </button>
         <span className="muted">
           当前已保存：{current.length ? "是" : "否"} · {mode === "solo" ? "1 个生物" : "3 个不同生物"}

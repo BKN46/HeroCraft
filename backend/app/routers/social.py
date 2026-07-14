@@ -12,6 +12,8 @@ from ..services.battle import are_friends, friend_count
 
 router = APIRouter(tags=["social"])
 
+FRIEND_LIMIT = 50
+
 
 def _friendship_pair(a_id: int, b_id: int) -> tuple[int, int]:
     return tuple(sorted((a_id, b_id)))  # type: ignore[return-value]
@@ -57,7 +59,7 @@ def send_friend_request(
         raise HTTPException(status_code=404, detail="用户不存在")
     if are_friends(db, user.id, target.id):
         raise HTTPException(status_code=409, detail="已经是好友")
-    if friend_count(db, user.id) >= 30 or friend_count(db, target.id) >= 30:
+    if friend_count(db, user.id) >= FRIEND_LIMIT or friend_count(db, target.id) >= FRIEND_LIMIT:
         raise HTTPException(status_code=400, detail="好友数量已达上限")
     existing = db.scalar(
         select(FriendRequest).where(
@@ -98,7 +100,7 @@ def accept_request(
     request = db.get(FriendRequest, payload.request_id)
     if not request or request.to_user_id != user.id or request.status != "pending":
         raise HTTPException(status_code=404, detail="好友申请不存在")
-    if friend_count(db, request.from_user_id) >= 30 or friend_count(db, request.to_user_id) >= 30:
+    if friend_count(db, request.from_user_id) >= FRIEND_LIMIT or friend_count(db, request.to_user_id) >= FRIEND_LIMIT:
         raise HTTPException(status_code=400, detail="好友数量已达上限")
     low, high = _friendship_pair(request.from_user_id, request.to_user_id)
     if not are_friends(db, low, high):

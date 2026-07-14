@@ -24,6 +24,7 @@ Environment overrides:
   HEROCRAFT_BACKEND_HOST      Backend bind host for screen mode. Defaults to 0.0.0.0.
   HEROCRAFT_BACKEND_PORT      Backend port for screen mode. Defaults to 36025.
   HEROCRAFT_BACKEND_LOG       Backend log path. Defaults to .logs/hcback.log.
+  HEROCRAFT_BACKEND_PYTHON    Python executable for migrations and Uvicorn. Defaults to .venv/bin/python, then system python3.
   HEROCRAFT_BACKEND_HEALTH_URL Backend health URL. Defaults to http://127.0.0.1:${HEROCRAFT_BACKEND_PORT}/health.
 EOF
 }
@@ -41,11 +42,27 @@ load_env() {
   fi
 }
 
-activate_venv() {
-  if [[ -f "$ROOT_DIR/.venv/bin/activate" ]]; then
-    # shellcheck disable=SC1091
-    source "$ROOT_DIR/.venv/bin/activate"
+resolve_backend_python() {
+  if [[ -n "${HEROCRAFT_BACKEND_PYTHON:-}" ]]; then
+    printf '%s\n' "$HEROCRAFT_BACKEND_PYTHON"
+    return
   fi
+  if [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
+    printf '%s\n' "$ROOT_DIR/.venv/bin/python"
+    return
+  fi
+
+  local clean_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  local python_bin
+  python_bin="$(PATH="$clean_path" command -v python3 || true)"
+  if [[ -z "$python_bin" ]]; then
+    python_bin="$(PATH="$clean_path" command -v python || true)"
+  fi
+  if [[ -z "$python_bin" ]]; then
+    log "No system Python found; set HEROCRAFT_BACKEND_PYTHON"
+    return 1
+  fi
+  printf '%s\n' "$python_bin"
 }
 
 shell_quote() {
@@ -57,7 +74,7 @@ wait_for_health() {
   local label="$2"
   local attempts="${3:-30}"
   for _ in $(seq 1 "$attempts"); do
-    if curl -fsS "$url" >/dev/null; then
+    if curl -fsS "$url" >/dev/null 2>&1; then
       log "$label is healthy: $url"
       return 0
     fi
@@ -114,6 +131,7 @@ stop_screen_session() {
 }
 
 restart_backend_with_screen() {
+  local python_bin="$1"
   local screen_name="${HEROCRAFT_BACKEND_SCREEN:-hcback}"
   local host="${HEROCRAFT_BACKEND_HOST:-0.0.0.0}"
   local port="${HEROCRAFT_BACKEND_PORT:-36025}"
@@ -124,15 +142,13 @@ restart_backend_with_screen() {
   stop_screen_session "$screen_name"
 
   local cmd="cd $(shell_quote "$ROOT_DIR") && "
-  if [[ -f "$ROOT_DIR/.venv/bin/activate" ]]; then
-    cmd+="source $(shell_quote "$ROOT_DIR/.venv/bin/activate") && "
-  fi
   if [[ -f "$ROOT_DIR/.env" ]]; then
     cmd+="set -a; source $(shell_quote "$ROOT_DIR/.env"); set +a; "
   fi
-  cmd+="python -m uvicorn backend.app.main:app --host $(shell_quote "$host") --port $(shell_quote "$port") 2>&1 | tee -a $(shell_quote "$log_file")"
+  cmd+="$(shell_quote "$python_bin") -m uvicorn backend.app.main:app --host $(shell_quote "$host") --port $(shell_quote "$port") --no-access-log 2>&1 | tee -a $(shell_quote "$log_file")"
 
   log "Starting backend screen session: $screen_name on ${host}:${port}"
+  log "Backend startup currently takes about 25 seconds; waiting up to 40 seconds for health"
   screen -dmS "$screen_name" bash -lc "$cmd"
 
   if ! wait_for_health "$health_url" "Backend" 40; then
@@ -144,11 +160,18 @@ restart_backend_with_screen() {
 
 update_backend() {
   load_env
-  activate_venv
   cd "$ROOT_DIR"
+  local python_bin
+  python_bin="$(resolve_backend_python)"
+
+  log "Using backend Python: $python_bin"
+  if ! "$python_bin" -c "import alembic, sqlalchemy, uvicorn"; then
+    log "Backend Python is missing required packages; current service was not stopped"
+    return 1
+  fi
 
   log "Running backend migrations"
-  alembic -c backend/alembic.ini upgrade head
+  "$python_bin" -m alembic -c backend/alembic.ini upgrade head
 
   if [[ -n "${HEROCRAFT_BACKEND_SERVICE:-}" ]]; then
     restart_backend_with_systemd "$HEROCRAFT_BACKEND_SERVICE"
@@ -160,7 +183,7 @@ update_backend() {
     log "screen is required unless HEROCRAFT_BACKEND_SERVICE is set"
     return 1
   fi
-  restart_backend_with_screen
+  restart_backend_with_screen "$python_bin"
 }
 
 while getopts ":fbh" opt; do

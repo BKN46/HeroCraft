@@ -1,4 +1,4 @@
-import { Download, FlaskConical, ListChecks, LoaderCircle, RefreshCcw, Search, Sparkles, Trash2, X } from "lucide-react";
+import { ArrowLeftRight, Download, FlaskConical, ListChecks, LoaderCircle, RefreshCcw, Search, Sparkles, Trash2, X } from "lucide-react";
 import { type CSSProperties, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { api, type ApiRequestOptions } from "../../api";
 import { cacheRecipe, deleteCachedObject, exportDiscovery, readCachedRecipe, readObjectFavorites, writeMeta, writeObjectFavorites } from "../../db";
@@ -21,7 +21,7 @@ import {
   type CategoryTabId,
   type ObjectSortMode
 } from "../../gameRules";
-import { CATEGORY_TAB_ORDER_STORAGE_KEY, DEFAULT_DETAIL_PANE_WIDTH, DEFAULT_FEATURE_PANE_WIDTH, DETAIL_PANE_WIDTH_STORAGE_KEY, FEATURE_PANE_WIDTH_STORAGE_KEY, MAX_DETAIL_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH, MIN_FEATURE_PANE_WIDTH, OBJECT_CUSTOM_ORDER_STORAGE_KEY, OBJECT_GROUPS_STORAGE_KEY, OBJECT_SORT_STORAGE_KEY, OBJECT_VIEW_MODE_STORAGE_KEY, SEARCH_DEBOUNCE_MS, cacheCraftSourcesForObject, clamp, craftOperationLabel, craftOperationSymbol, errorText, initialObjectSortMode, initialObjectViewMode, initialStoredWidth, isProtectedInitialObject, objectSortOptions, objectViewModeOptions, ownedSlot, slotObject, slotTitle, type CraftSlotItem, type ObjectCategoryFilter, type ObjectViewMode, typeFilterTabs, useDebouncedValue } from "../../shared/common";
+import { CATEGORY_TAB_ORDER_STORAGE_KEY, DEFAULT_DETAIL_PANE_WIDTH, DEFAULT_FEATURE_PANE_WIDTH, DETAIL_PANE_WIDTH_STORAGE_KEY, FEATURE_PANE_WIDTH_STORAGE_KEY, MAX_DETAIL_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH, MIN_FEATURE_PANE_WIDTH, OBJECT_CUSTOM_ORDER_STORAGE_KEY, OBJECT_GROUPS_STORAGE_KEY, OBJECT_SORT_STORAGE_KEY, OBJECT_VIEW_MODE_STORAGE_KEY, SEARCH_DEBOUNCE_MS, cacheCraftSourcesForObject, clamp, craftOperationLabel, craftOperationSymbol, errorText, initialObjectSortMode, initialObjectViewMode, initialStoredWidth, isProtectedInitialObject, objectSortOptions, objectViewModeOptions, ownedSlot, slotObject, slotTitle, swapCraftSlots, type CraftSlotItem, type ObjectCategoryFilter, type ObjectViewMode, typeFilterTabs, useDebouncedValue } from "../../shared/common";
 import type { CraftIngredientSource, CraftOperation, GameObject, ObjectCategory, ObjectDetail as ObjectDetailData, ObjectGroupPreference, ObjectType, User } from "../../types";
 import { ObjectDetail, ObjectGrid } from "../objects/ObjectLibrary";
 
@@ -636,6 +636,10 @@ export function CraftPanel({
     setCraftOperation((current) => (current === "add" ? "subtract" : "add"));
   }
 
+  function swapSlots() {
+    setSlots(swapCraftSlots);
+  }
+
   function toggleFavorite(object: GameObject) {
     setFavoriteIds((current) => {
       const next = new Set(current);
@@ -1234,14 +1238,25 @@ export function CraftPanel({
               <span>{slots[0]?.object.emoji ?? "＋"}</span>
               <strong>{slotTitle(slots[0])}</strong>
             </button>
-            <button
-              className="craft-operator-button"
-              onClick={toggleCraftOperation}
-              title="切换加法/减法合成"
-              aria-label={`当前为${craftOperationLabel(craftOperation)}，点击切换`}
-            >
-              {craftOperationSymbol(craftOperation)}
-            </button>
+            <div className="craft-operator-stack">
+              <button
+                className="craft-operator-button"
+                onClick={toggleCraftOperation}
+                title="切换加法/减法合成"
+                aria-label={`当前为${craftOperationLabel(craftOperation)}，点击切换`}
+              >
+                {craftOperationSymbol(craftOperation)}
+              </button>
+              <button
+                className="craft-swap-button"
+                onClick={swapSlots}
+                disabled={busy || !slots[0] || !slots[1]}
+                title="调换材料顺序"
+                aria-label="调换两个合成材料的顺序"
+              >
+                <ArrowLeftRight size={15} />
+              </button>
+            </div>
             <button
               className={slots[1] ? "craft-slot filled" : "craft-slot"}
               onDragOver={(event) => event.preventDefault()}
