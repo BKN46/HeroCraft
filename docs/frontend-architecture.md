@@ -14,16 +14,17 @@ HeroCraft 前端使用 React + TypeScript + Vite。入口文件保持轻量，�
 
 - `frontend/src/shared/common.tsx`：跨 feature 使用的类型、常量、格式化函数、hooks、`LoadingState`、`EmptyState`。
 - `frontend/src/api.ts`：后端 API client。
-- `frontend/src/db.ts`：IndexedDB 缓存、收藏、导出等本地存储。
+- `frontend/src/db.ts`：IndexedDB v5 缓存、收藏、导出等本地存储；`objects` 保存对象库，`recipes` 保存成功/失败公式，`objectDetails` 按“玩家 ID + 对象 ID”保存详情和已知合成来源。
 - 对象库分类 tab 顺序、自定义对象顺序和同类项收纳组默认使用 `localStorage`；同步弹窗内的收纳信息按钮再通过 `objectPreferences` / `updateObjectPreferences` 与服务器交换。
 - `frontend/src/gameRules.ts`：可测试的纯业务规则，如对象筛选、阵容校验、日赛预筛。
 
 ## Feature 模块
 
 - `features/auth/AuthScreen.tsx`：登录与注册。
-- `features/craft/CraftPanel.tsx`：合成台、对象库工具栏、AI 自动分类入口、分类 tab 条、自定义排序、同类项收纳组、同步、销毁、详情侧栏承载；两材料槽之间提供紧凑的加减切换与顺序调换控件，交换时保留自有/广场/悬赏临时材料来源；合成按钮按普通体力加休息储备判断是否可用，AI 自动分类弹窗按当前未封禁对象数预估阶梯价格，销毁非初始对象成功后刷新许愿值。
+- `features/craft/CraftPanel.tsx`：合成台、对象库工具栏、AI 自动分类入口、分类 tab 条、自定义排序、同类项收纳组、同步、销毁、详情侧栏承载；两材料槽之间提供紧凑的加减切换与顺序调换控件，交换时保留自有/广场/悬赏临时材料来源；合成按钮按普通体力加休息储备判断是否可用，成功结果使用单对象增量缓存且不等待详情/用户刷新，网络中断或 75 秒超时后解除操作锁并延迟对账；AI 自动分类弹窗按当前未封禁对象数预估阶梯价格，销毁非初始对象成功后刷新许愿值。
 - `features/speedrun/SpeedrunPanel.tsx`：竞速台，从基础四元素开始，本地保存当前局、步骤 token 和对象清单；当前局对象复用合成页方块卡且不展示对象 ID；支持撤销上一竞速步骤与重置二次确认，移动端操作按钮使用独立布局避免挤压；移动端用“合成/榜单”切换避免榜单覆盖操作区；调用竞速合成/提交 API，展示主挑战最少步榜、有效提交次数、提交结果榜和完整合成顺序，玩家端不提供对象 ID 榜单查询。
 - `features/objects/ObjectLibrary.tsx`：`ObjectGrid`、`ObjectCard`、收纳组折叠卡、对象详情、分类编辑、合成来源树；对象网格在普通排序和自定义排序下都使用虚拟滚动承载大对象库。
+- `features/objects/objectDetailCache.ts`：对象详情 cache-first 读取和同对象并发请求去重；首次 API 响应同时写入按玩家隔离的详情缓存与本地公式缓存，后续打开详情和展开来源树不重复请求。
 - `features/plaza/PlazaPanel.tsx`：广场状态、展示对象选择、广场列表；管理员可在列表中撤下展示。
 - `features/bounties/BountyPanel.tsx`：悬赏发布、进行中悬赏列表、提交对象选择、我的悬赏记录和临时悬赏材料入口；临时材料通过 `CraftSlotItem.source=bounty_temp` 放入合成台。
 - `features/lamp/WishingLampPanel.tsx`：神灯许愿页，展示许愿值余额、20 字愿望输入、200 点消耗、扭曲说明和生成结果；成功后更新全局用户与对象库缓存。

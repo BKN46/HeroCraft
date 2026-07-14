@@ -106,8 +106,8 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
 
   const replaceObjects = useCallback(async (nextObjects: GameObject[]) => {
     const sorted = sortObjectsByEmoji(nextObjects.map(normalizeGameObject));
-    await replaceCachedObjects(sorted);
     setObjects(sorted);
+    await replaceCachedObjects(sorted);
   }, []);
 
   const upsertObject = useCallback(async (object: GameObject) => {
@@ -117,7 +117,12 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const loadObjects = useCallback(async (options: ApiRequestOptions = {}) => {
-    const cached = await listCachedObjects();
+    let cached: GameObject[] = [];
+    try {
+      cached = await listCachedObjects();
+    } catch {
+      // Local cache failure must not prevent the server-backed object library from loading.
+    }
     if (cached.length && !options.signal?.aborted) setObjects(cached);
     const allObjects = await fetchAllObjects(api.objects, options);
     if (options.signal?.aborted) return;
@@ -146,7 +151,7 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
 
   const completeAuth = useCallback(async (nextUser: User) => {
     setUser(nextUser);
-    await Promise.all([loadObjects(), loadObjectCategories(), loadLoadouts()]);
+    await Promise.allSettled([loadObjects(), loadObjectCategories(), loadLoadouts()]);
   }, [loadLoadouts, loadObjectCategories, loadObjects]);
 
   const logout = useCallback(async () => {
@@ -182,18 +187,23 @@ export function GameStateProvider({ children }: { children: ReactNode }) {
     const controller = new AbortController();
     async function boot() {
       try {
-        const response = await api.me({ signal: controller.signal, suppressRecoverableError: true });
+        const response = await api.me({ signal: controller.signal, suppressRecoverableError: true, timeoutMs: 15_000 });
         if (controller.signal.aborted) return;
         setUser(response.user);
-        await Promise.all([
-          loadObjects({ signal: controller.signal, suppressRecoverableError: true }),
-          loadObjectCategories({ signal: controller.signal, suppressRecoverableError: true }),
-          loadLoadouts({ signal: controller.signal, suppressRecoverableError: true })
-        ]);
       } catch (error) {
         if (!isAbortError(error)) clearSession();
+        return;
       } finally {
         if (!controller.signal.aborted) setAuthLoading(false);
+      }
+
+      const results = await Promise.allSettled([
+        loadObjects({ signal: controller.signal, suppressRecoverableError: true, timeoutMs: 30_000 }),
+        loadObjectCategories({ signal: controller.signal, suppressRecoverableError: true, timeoutMs: 30_000 }),
+        loadLoadouts({ signal: controller.signal, suppressRecoverableError: true, timeoutMs: 30_000 })
+      ]);
+      if (!controller.signal.aborted && results.some((result) => result.status === "rejected")) {
+        notify("部分游戏数据加载失败，请稍后刷新");
       }
     }
 

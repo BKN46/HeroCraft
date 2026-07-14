@@ -6,6 +6,32 @@ afterEach(() => {
 });
 
 describe("api client", () => {
+  it("turns request timeouts into recoverable 408 errors", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+      })
+    );
+
+    const request = api.craft([1, 2], "add", { suppressRecoverableError: true, timeoutMs: 5 });
+
+    await expect(request).rejects.toEqual(expect.objectContaining({ status: 408 }));
+  });
+
+  it("preserves caller initiated aborts", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+      })
+    );
+    const controller = new AbortController();
+
+    const request = api.me({ signal: controller.signal, timeoutMs: 1_000 });
+    controller.abort();
+
+    await expect(request).rejects.toEqual(expect.objectContaining({ name: "AbortError" }));
+  });
+
   it("posts account object reset", async () => {
     const responseBody = {
       user: {

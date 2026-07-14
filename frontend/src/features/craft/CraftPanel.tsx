@@ -1,7 +1,7 @@
 import { ArrowLeftRight, Download, FlaskConical, ListChecks, LoaderCircle, RefreshCcw, Search, Sparkles, Trash2, X } from "lucide-react";
 import { type CSSProperties, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { api, type ApiRequestOptions } from "../../api";
-import { cacheRecipe, deleteCachedObject, exportDiscovery, readCachedRecipe, readObjectFavorites, writeMeta, writeObjectFavorites } from "../../db";
+import { api, ApiError, type ApiRequestOptions } from "../../api";
+import { addCachedObjectCraftSource, cacheRecipe, deleteCachedObject, exportDiscovery, readCachedRecipe, readObjectFavorites, writeMeta, writeObjectFavorites } from "../../db";
 import {
   categoryFilterToTabId,
   categoryTabIdToFilter,
@@ -21,9 +21,10 @@ import {
   type CategoryTabId,
   type ObjectSortMode
 } from "../../gameRules";
-import { CATEGORY_TAB_ORDER_STORAGE_KEY, DEFAULT_DETAIL_PANE_WIDTH, DEFAULT_FEATURE_PANE_WIDTH, DETAIL_PANE_WIDTH_STORAGE_KEY, FEATURE_PANE_WIDTH_STORAGE_KEY, MAX_DETAIL_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH, MIN_FEATURE_PANE_WIDTH, OBJECT_CUSTOM_ORDER_STORAGE_KEY, OBJECT_GROUPS_STORAGE_KEY, OBJECT_SORT_STORAGE_KEY, OBJECT_VIEW_MODE_STORAGE_KEY, SEARCH_DEBOUNCE_MS, cacheCraftSourcesForObject, clamp, craftOperationLabel, craftOperationSymbol, errorText, initialObjectSortMode, initialObjectViewMode, initialStoredWidth, isProtectedInitialObject, objectSortOptions, objectViewModeOptions, ownedSlot, slotObject, slotTitle, swapCraftSlots, type CraftSlotItem, type ObjectCategoryFilter, type ObjectViewMode, typeFilterTabs, useDebouncedValue } from "../../shared/common";
+import { CATEGORY_TAB_ORDER_STORAGE_KEY, DEFAULT_DETAIL_PANE_WIDTH, DEFAULT_FEATURE_PANE_WIDTH, DETAIL_PANE_WIDTH_STORAGE_KEY, FEATURE_PANE_WIDTH_STORAGE_KEY, MAX_DETAIL_PANE_WIDTH, MIN_DETAIL_PANE_WIDTH, MIN_FEATURE_PANE_WIDTH, OBJECT_CUSTOM_ORDER_STORAGE_KEY, OBJECT_GROUPS_STORAGE_KEY, OBJECT_SORT_STORAGE_KEY, OBJECT_VIEW_MODE_STORAGE_KEY, SEARCH_DEBOUNCE_MS, clamp, craftOperationLabel, craftOperationSymbol, errorText, initialObjectSortMode, initialObjectViewMode, initialStoredWidth, isProtectedInitialObject, objectSortOptions, objectViewModeOptions, ownedSlot, slotObject, slotTitle, swapCraftSlots, type CraftSlotItem, type ObjectCategoryFilter, type ObjectViewMode, typeFilterTabs, useDebouncedValue } from "../../shared/common";
 import type { CraftIngredientSource, CraftOperation, GameObject, ObjectCategory, ObjectDetail as ObjectDetailData, ObjectGroupPreference, ObjectType, User } from "../../types";
 import { ObjectDetail, ObjectGrid } from "../objects/ObjectLibrary";
+import { loadObjectDetail } from "../objects/objectDetailCache";
 
 function readStoredStringArray(storageKey: string): string[] {
   if (typeof window === "undefined") return [];
@@ -77,6 +78,8 @@ export function CraftPanel({
   objects,
   objectCategories,
   onObjectsChanged,
+  onObjectUpsert,
+  onObjectsRefresh,
   onObjectCategoriesChanged,
   onObjectCategoriesRefresh,
   onUserChanged,
@@ -93,9 +96,11 @@ export function CraftPanel({
   objects: GameObject[];
   objectCategories: ObjectCategory[];
   onObjectsChanged: (objects: GameObject[]) => Promise<void>;
+  onObjectUpsert: (object: GameObject) => Promise<void>;
+  onObjectsRefresh: (options?: ApiRequestOptions) => Promise<void>;
   onObjectCategoriesChanged: (categories: ObjectCategory[]) => void;
   onObjectCategoriesRefresh: (options?: ApiRequestOptions) => Promise<void>;
-  onUserChanged: () => Promise<void>;
+  onUserChanged: (options?: ApiRequestOptions) => Promise<void>;
   onLoadoutsRefresh: (options?: ApiRequestOptions) => Promise<void>;
   onToast: (message: string) => void;
   isNarrowViewport: boolean;
@@ -162,6 +167,7 @@ export function CraftPanel({
   const detailRequestId = useRef(0);
   const pressDetailRequestId = useRef(0);
   const recipePreviewRequestId = useRef(0);
+  const craftRecoveryTimersRef = useRef<Set<number>>(new Set());
   const nextReplaceSlotRef = useRef<0 | 1>(0);
   const resizeStartRef = useRef<{ x: number; width: number; storageKey: string; min: number } | null>(null);
   const detailPaneWidthRef = useRef(detailPaneWidth);
@@ -184,6 +190,11 @@ export function CraftPanel({
   useEffect(() => {
     objectsRef.current = objects;
   }, [objects]);
+
+  useEffect(() => () => {
+    craftRecoveryTimersRef.current.forEach((timer) => window.clearTimeout(timer));
+    craftRecoveryTimersRef.current.clear();
+  }, []);
 
   useEffect(() => {
     if (!pendingCraftSlot) return;
@@ -522,12 +533,9 @@ export function CraftPanel({
     setDetailLoading(true);
     setDetailError("");
     try {
-      const response = await api.objectDetail(object.id);
+      const response = await loadObjectDetail(user.id, object);
       if (detailRequestId.current === requestId) {
         setDetail(response);
-        void cacheCraftSourcesForObject(response).catch(() => {
-          // Local recipe preview is a convenience; detail display should still work.
-        });
       }
     } catch (err) {
       if (detailRequestId.current === requestId) setDetailError(errorText(err));
@@ -550,12 +558,9 @@ export function CraftPanel({
     setPressDetailLoading(true);
     setPressDetailError("");
     try {
-      const response = await api.objectDetail(object.id);
+      const response = await loadObjectDetail(user.id, object);
       if (pressDetailRequestId.current === requestId) {
         setPressDetail(response);
-        void cacheCraftSourcesForObject(response).catch(() => {
-          // Local recipe preview is a convenience; detail display should still work.
-        });
       }
     } catch (err) {
       if (pressDetailRequestId.current === requestId) setPressDetailError(errorText(err));
@@ -1034,21 +1039,22 @@ export function CraftPanel({
               plaza_display_id: slot.source.kind === "plaza" ? slot.source.displayId : null,
               bounty_temp_material_id: slot.source.kind === "bounty_temp" ? slot.source.tempMaterialId : null
             })),
-            craftOperation
+            craftOperation,
+            { suppressRecoverableError: true }
           )
-        : await api.craft(ingredientIds, craftOperation);
+        : await api.craft(ingredientIds, craftOperation, { suppressRecoverableError: true });
       if (response.success && response.result) {
+        const result = response.result;
         void cacheRecipe({
           operation: craftOperation,
           ingredientIds,
           success: true,
-          result: response.result
+          result
         }).catch(() => onToast("本地公式缓存失败"));
-        const merged = [...objectsRef.current.filter((item) => item.id !== response.result!.id), response.result];
-        await onObjectsChanged(merged);
+        void onObjectUpsert(result).catch(() => onToast("本地对象缓存失败"));
         setCustomObjectOrder((current) => {
-          if (current.includes(response.result!.id)) return current;
-          const next = [...current, response.result!.id];
+          if (current.includes(result.id)) return current;
+          const next = [...current, result.id];
           try {
             writeStoredArray(OBJECT_CUSTOM_ORDER_STORAGE_KEY, next);
           } catch {
@@ -1056,14 +1062,20 @@ export function CraftPanel({
           }
           return next;
         });
-        await onUserChanged();
-        void openDetail(response.result);
-        setResultText(`${response.result.emoji} ${response.result.name}`);
+        setResultText(`${result.emoji} ${result.name}`);
         setResultKind("success");
         setManualResultActive(true);
-        setLastNewObjectId(response.result.id);
+        setLastNewObjectId(result.id);
         window.setTimeout(() => setLastNewObjectId(null), 2600);
-        if (!activeRef.current) onToast(`合成完成：${response.result.emoji} ${response.result.name}`);
+        void onUserChanged({ suppressRecoverableError: true, timeoutMs: 15_000 }).catch(() => undefined);
+        void addCachedObjectCraftSource(user.id, result, {
+          operation: craftOperation,
+          ingredient_a: first.object,
+          ingredient_b: second.object
+        })
+          .catch(() => undefined)
+          .finally(() => void openDetail(result));
+        if (!activeRef.current) onToast(`合成完成：${result.emoji} ${result.name}`);
       } else {
         const failureText = response.failure_reason ?? "合成失败";
         void cacheRecipe({
@@ -1078,14 +1090,31 @@ export function CraftPanel({
         if (!activeRef.current) onToast(`合成失败：${failureText}`);
       }
     } catch (err) {
-      const failureText = errorText(err);
+      const uncertainResult = err instanceof ApiError && (err.status === 0 || err.status === 408);
+      const failureText = uncertainResult
+        ? "连接中断，已解除等待；服务端可能仍在完成本次合成，稍后会自动同步"
+        : errorText(err);
       setResultText(failureText);
       setResultKind("failed");
       setManualResultActive(true);
+      if (uncertainResult) scheduleCraftRecovery();
       if (!activeRef.current) onToast(`合成失败：${failureText}`);
     } finally {
       setBusy(false);
     }
+  }
+
+  function scheduleCraftRecovery() {
+    [3_000, 30_000, 75_000].forEach((delay) => {
+      const timer = window.setTimeout(() => {
+        craftRecoveryTimersRef.current.delete(timer);
+        void Promise.allSettled([
+          onObjectsRefresh({ suppressRecoverableError: true, timeoutMs: 30_000 }),
+          onUserChanged({ suppressRecoverableError: true, timeoutMs: 15_000 })
+        ]);
+      }, delay);
+      craftRecoveryTimersRef.current.add(timer);
+    });
   }
 
   async function manualSync() {
@@ -1520,6 +1549,7 @@ export function CraftPanel({
               {detail ? (
                 <ObjectDetail
                   object={detail}
+                  userId={user.id}
                   categories={objectCategories}
                   titleId={detailTitleId}
                   loading={detailLoading}
@@ -1563,6 +1593,7 @@ export function CraftPanel({
             <div className="detail-scroll">
               <ObjectDetail
                 object={pressDetail}
+                userId={user.id}
                 categories={objectCategories}
                 titleId={`press-object-detail-title-${pressDetail.id}`}
                 loading={pressDetailLoading}

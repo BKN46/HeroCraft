@@ -1,9 +1,10 @@
 import { ChevronRight, Star, Trash2 } from "lucide-react";
 import { type CSSProperties, type DragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, isAbortError, type ApiRequestOptions } from "../../api";
+import { api, type ApiRequestOptions } from "../../api";
 import { objectBanLabel, type ObjectDisplayItem, type ObjectSortMode } from "../../gameRules";
-import { COMPACT_OBJECT_CARD_HEIGHT, COMPACT_OBJECT_GRID_MIN_WIDTH, EmptyState, LONG_PRESS_DETAIL_MS, LONG_PRESS_MOVE_TOLERANCE, LoadingState, OBJECT_GRID_GAP, PROTECTED_INITIAL_OBJECT_NAMES, STANDARD_OBJECT_CARD_HEIGHT, STANDARD_OBJECT_GRID_MIN_WIDTH, VIRTUAL_LIST_THRESHOLD, cacheCraftSourcesForObject, craftOperationSymbol, errorText, hasCraftSources, objectDictionaryGroup, objectTitle, setsEqual, type ObjectViewMode, typeLabels } from "../../shared/common";
+import { COMPACT_OBJECT_CARD_HEIGHT, COMPACT_OBJECT_GRID_MIN_WIDTH, EmptyState, LONG_PRESS_DETAIL_MS, LONG_PRESS_MOVE_TOLERANCE, LoadingState, OBJECT_GRID_GAP, PROTECTED_INITIAL_OBJECT_NAMES, STANDARD_OBJECT_CARD_HEIGHT, STANDARD_OBJECT_GRID_MIN_WIDTH, VIRTUAL_LIST_THRESHOLD, craftOperationSymbol, errorText, hasCraftSources, objectDictionaryGroup, objectTitle, setsEqual, type ObjectViewMode, typeLabels } from "../../shared/common";
 import type { GameObject, ObjectCategory, ObjectDetail as ObjectDetailData } from "../../types";
+import { loadObjectDetail } from "./objectDetailCache";
 
 export function ObjectGrid({
   objects,
@@ -520,6 +521,7 @@ export function ObjectCard({
 
 export function ObjectDetail({
   object,
+  userId,
   categories,
   titleId,
   loading,
@@ -532,6 +534,7 @@ export function ObjectDetail({
   onToast
 }: {
   object: GameObject | ObjectDetailData;
+  userId: number;
   categories: ObjectCategory[];
   titleId?: string;
   loading: boolean;
@@ -570,11 +573,12 @@ export function ObjectDetail({
       return next;
     });
     if (shouldExpand && !sourceCache[ingredient.id] && !loadingIds.has(ingredient.id)) {
-      void loadCraftSourceDetail(ingredient.id);
+      void loadCraftSourceDetail(ingredient);
     }
   }
 
-  async function loadCraftSourceDetail(objectId: number) {
+  async function loadCraftSourceDetail(ingredient: GameObject) {
+    const objectId = ingredient.id;
     setLoadingIds((current) => new Set(current).add(objectId));
     setSourceErrors((current) => {
       const next = { ...current };
@@ -582,11 +586,8 @@ export function ObjectDetail({
       return next;
     });
     try {
-      const response = await api.objectDetail(objectId);
+      const response = await loadObjectDetail(userId, ingredient);
       setSourceCache((current) => ({ ...current, [objectId]: response }));
-      void cacheCraftSourcesForObject(response).catch(() => {
-        // Local recipe preview is optional.
-      });
     } catch (err) {
       setSourceErrors((current) => ({ ...current, [objectId]: errorText(err) }));
     } finally {

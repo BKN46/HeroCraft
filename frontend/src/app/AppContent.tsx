@@ -303,6 +303,8 @@ export function AppContent() {
               objects={objects}
               objectCategories={objectCategories}
               onObjectsChanged={replaceObjects}
+              onObjectUpsert={upsertObject}
+              onObjectsRefresh={loadObjects}
               onObjectCategoriesChanged={setObjectCategories}
               onObjectCategoriesRefresh={loadObjectCategories}
               onUserChanged={refreshUser}

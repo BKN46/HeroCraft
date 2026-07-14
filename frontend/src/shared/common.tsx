@@ -1,7 +1,6 @@
 import { LoaderCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ApiError } from "../api";
-import { cacheRecipes } from "../db";
 import type { ObjectBackgroundFilter, ObjectSortMode } from "../gameRules";
 import type { CraftOperation, GameObject, ObjectDetail as ObjectDetailData, ObjectType } from "../types";
 
@@ -270,17 +269,6 @@ export function setsEqual(left: ReadonlySet<number>, right: ReadonlySet<number>)
     if (!right.has(value)) return false;
   }
   return true;
-}
-
-export async function cacheCraftSourcesForObject(object: ObjectDetailData): Promise<void> {
-  await cacheRecipes(
-    object.craft_sources.map((source) => ({
-      operation: source.operation,
-      ingredientIds: [source.ingredient_a.id, source.ingredient_b.id] as [number, number],
-      success: true,
-      result: object
-    }))
-  );
 }
 
 export function formatDuration(totalSeconds: number): string {

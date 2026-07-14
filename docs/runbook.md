@@ -122,10 +122,12 @@ curl -i http://127.0.0.1:36024/api/plaza/status
 - 合成对象搜索框支持按 `/` 快捷聚焦。
 - 对象列表支持搜索、类型筛选、拖拽放入合成槽和星标收藏。
 - 合成中切换到其他 tab 后，请求返回仍应更新对象库、结果状态，并通过 toast 提示。
+- 移动端断网或合成等待超过 75 秒时，按钮应解除“合成中”，结果区提示服务端可能仍在处理，并在后续 3/30/75 秒自动对账对象库和体力；不要通过重复点击验证，以免旧版本产生重复消耗。
 - 移动端打开对象详情时应出现底部抽屉，长内容可在抽屉内滚动且不遮挡底部导航。
+- 同一玩家第二次打开相同对象详情或展开已经读取过的合成来源时，不应再次出现 `GET /api/objects/{id}`；切换账号后详情缓存不能串用。
 - 对象列表在大对象库下启用虚拟滚动，新合成对象会有出现动效。
 - 大对象库搜索会做短防抖，快速输入时列表应保持可操作且输入框不掉字。
-- IndexedDB `client_schema_version` 应为 2，旧 v1 本地对象缓存升级后仍可见。
+- IndexedDB `client_schema_version` 应为 5，包含 `objects`、`recipes`、`objectDetails` 和 `meta`；旧 v1 本地对象缓存升级后仍可见。
 - 合成失败后，只在合成结果区显示当前失败原因；前端不展示失败组合历史。
 - 销毁非初始对象后顶部许愿值应增加；神灯页 `#/lamp` 在余额不足时禁用许愿，余额足够时成功结果应加入对象库并显示扭曲说明。
 - 阵容页切换严格场景时保存按钮显示“审核并保存”，不合场景的生物或装备应展示 LLM 拒绝原因；休闲场景保存不触发审核。
@@ -410,5 +412,6 @@ PY
 - LLM 日志出现 `must use Simplified Chinese`：新版不再因模型展示文本语言问题重试或向玩家报错；先确认 36025 已重启到新代码。阵容审核、自定义场景审核和装备补齐的最终内部降级分别记录 `llm.loadout_review_internal_fallback`、`llm.custom_scene_review_internal_fallback`、`llm.equipment_enrichment_internal_fallback`，应按 feature 与模型统计频率后修 prompt/供应商，不要求玩家重复操作。
 - 午夜首次读取日赛时出现 `IdleInTransactionSessionTimeout`：新版会在等待主题生成锁前释放查询事务；若仍出现，确认旧后端进程已退出，并检查 `idle in transaction` 会话是否来自其他长耗时 LLM 功能。
 - 大量对象详情请求后出现 `QueuePool limit`：新版会在鉴权后立即结束只读事务，并对 `GET /objects/{id}` 设置全局并发和玩家级 1 QPS 保护；先确认 36025 已重启到新代码，再从 `http.rate_limited.object_detail.*` 指标判断是瞬时并发还是持续高频。默认阈值由 `HEROCRAFT_OBJECT_DETAIL_MAX_CONCURRENT=16`、`HEROCRAFT_OBJECT_DETAIL_RATE_LIMIT=1` 和 `HEROCRAFT_OBJECT_DETAIL_RATE_WINDOW_SECONDS=1` 控制。限流 429 只计指标、不逐条写请求日志；生产 `screen` 启动关闭重复的 Uvicorn access log。数据库池超时只记录一条简短结构化错误并返回 503，不应再为同一请求输出重复 traceback。
+- 手机端合成长期停在“合成中”：先聚合后端 `path=/api/craft` 的 `duration_ms`，再检查 Nginx `/api/craft` 的 499；499 表示客户端在服务端返回前断开。前端 v5 会在 75 秒解除等待并自动对账，正常成功响应只增量写一个对象，不再在按钮锁定期间重写整个对象库或等待 `/auth/me`。若仍集中出现，继续核对 CDN/移动 WebView 的连接时限和 LLM 三次尝试耗时。
 - 一致性检查报对象 ID 缺口：不要继续直接写入对象表，先确认是否有手工删除或异常导入，再用备份恢复或编写迁移修复引用关系。
 - 合成生成返回 502：通常是 LLM 连续失败或超时；结构化校验失败的后续尝试会携带脱敏校验摘要，网络超时仍按原请求重试。该组合不会写入配方缓存，玩家可稍后重试。

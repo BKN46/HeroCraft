@@ -60,12 +60,14 @@ import type {
 
 const DEFAULT_API_BASE = "/api";
 const API_BASE = import.meta.env.VITE_API_BASE_URL || DEFAULT_API_BASE;
+export const CRAFT_REQUEST_TIMEOUT_MS = 75_000;
 let unauthorizedHandler: (() => void) | null = null;
 let recoverableErrorHandler: ((message: string, error: ApiError) => void) | null = null;
 
 export type ApiRequestOptions = {
   signal?: AbortSignal;
   suppressRecoverableError?: boolean;
+  timeoutMs?: number;
 };
 
 export type ProfileUpdatePayload = {
@@ -91,7 +93,7 @@ export function setRecoverableErrorHandler(handler: ((message: string, error: Ap
 }
 
 export function isAbortError(error: unknown): boolean {
-  return error instanceof DOMException && error.name === "AbortError";
+  return typeof error === "object" && error !== null && "name" in error && error.name === "AbortError";
 }
 
 function shouldShowRecoverableError(status: number): boolean {
@@ -105,43 +107,71 @@ function emitRecoverableError(error: ApiError, options: ApiRequestOptions): void
 }
 
 async function request<T>(path: string, init: RequestInit = {}, options: ApiRequestOptions = {}): Promise<T> {
-  let response: Response;
+  const externalSignal = options.signal ?? init.signal ?? undefined;
+  const timeoutMs = Math.max(0, options.timeoutMs ?? 0);
+  const controller = timeoutMs > 0 ? new AbortController() : null;
+  let timedOut = false;
+  let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;
+  const abortFromExternalSignal = () => controller?.abort(externalSignal?.reason);
+  if (controller && externalSignal) {
+    if (externalSignal.aborted) {
+      abortFromExternalSignal();
+    } else {
+      externalSignal.addEventListener("abort", abortFromExternalSignal, { once: true });
+    }
+  }
+  if (controller) {
+    timeout = globalThis.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+
   try {
-    response = await fetch(`${API_BASE}${path}`, {
+    const response = await fetch(`${API_BASE}${path}`, {
       ...init,
-      signal: options.signal ?? init.signal,
+      signal: controller?.signal ?? externalSignal,
       credentials: "include",
       headers: {
         "Content-Type": "application/json",
         ...(init.headers ?? {})
       }
     });
+
+    if (!response.ok) {
+      if (response.status === 401) {
+        unauthorizedHandler?.();
+      }
+      let message = response.statusText;
+      try {
+        const body = await response.json();
+        message = body.detail ?? body.error ?? message;
+      } catch {
+        // keep status text
+      }
+      const error = new ApiError(response.status, message);
+      emitRecoverableError(error, options);
+      throw error;
+    }
+    if (response.status === 204) {
+      return undefined as T;
+    }
+    return (await response.json()) as T;
   } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (timedOut) {
+      const apiError = new ApiError(408, "请求等待超时，请稍后重试");
+      emitRecoverableError(apiError, options);
+      throw apiError;
+    }
     if (isAbortError(error)) throw error;
     const apiError = new ApiError(0, "网络连接失败，请稍后重试");
     emitRecoverableError(apiError, options);
     throw apiError;
+  } finally {
+    if (timeout !== undefined) globalThis.clearTimeout(timeout);
+    externalSignal?.removeEventListener("abort", abortFromExternalSignal);
   }
-
-  if (!response.ok) {
-    if (response.status === 401) {
-      unauthorizedHandler?.();
-    }
-    let message = response.statusText;
-    try {
-      const body = await response.json();
-      message = body.detail ?? body.error ?? message;
-    } catch {
-      // keep status text
-    }
-    const error = new ApiError(response.status, message);
-    emitRecoverableError(error, options);
-    throw error;
-  }
-  if (response.status === 204) {
-    return undefined as T;
-  }
-  return response.json() as Promise<T>;
 }
 
 export const api = {
@@ -214,12 +244,12 @@ export const api = {
     request<CraftResponse>("/craft", {
       method: "POST",
       body: JSON.stringify({ ingredient_ids: ingredientIds, operation })
-    }, options),
+    }, { timeoutMs: CRAFT_REQUEST_TIMEOUT_MS, ...options }),
   plazaCraft: (ingredientSources: CraftIngredientSource[], operation: CraftOperation = "add", options?: ApiRequestOptions) =>
     request<CraftResponse>("/craft", {
       method: "POST",
       body: JSON.stringify({ ingredient_sources: ingredientSources, operation })
-    }, options),
+    }, { timeoutMs: CRAFT_REQUEST_TIMEOUT_MS, ...options }),
   speedrunBootstrap: (options?: ApiRequestOptions) => request<SpeedrunBootstrapResponse>("/speedruns/bootstrap", {}, options),
   speedrunCraft: (
     payload: {

@@ -1,12 +1,15 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  addCachedObjectCraftSource,
+  cacheObjectDetail,
   cacheObjects,
   cacheRecipe,
   deleteCachedObject,
   exportDiscovery,
   listCachedObjects,
   localRecipeKey,
+  readCachedObjectDetail,
   readCachedRecipe,
   replaceCachedObjects,
   readMeta,
@@ -14,7 +17,7 @@ import {
   writeMeta,
   writeObjectFavorites
 } from "./db";
-import type { GameObject } from "./types";
+import type { GameObject, ObjectDetail } from "./types";
 import { sortObjectsByEmoji, type LegacyGameObject } from "./gameRules";
 
 const DB_NAME = "herocraft";
@@ -62,6 +65,17 @@ const stormBlade: GameObject = {
   discovery_method: null,
   is_first_discoverer: false,
   created_at: "2026-06-30T00:00:00Z"
+};
+
+const stormBladeDetail: ObjectDetail = {
+  ...stormBlade,
+  craft_sources: [
+    {
+      operation: "add",
+      ingredient_a: water,
+      ingredient_b: fire
+    }
+  ]
 };
 
 const legacyHuman: LegacyGameObject = {
@@ -223,7 +237,7 @@ describe("IndexedDB object cache", () => {
     await createLegacyDb([water]);
 
     expect(await listCachedObjects()).toEqual([water]);
-    expect(await readMeta<number>("client_schema_version")).toBe(4);
+    expect(await readMeta<number>("client_schema_version")).toBe(5);
     expect(await objectStoreIndexNames()).toContain("type_name");
   });
 });
@@ -259,6 +273,43 @@ describe("IndexedDB recipe cache", () => {
     expect(forward?.success).toBe(false);
     if (forward && !forward.success) expect(forward.failure_reason).toBe("无法形成有依据的新对象。");
     expect(reversed).toBeNull();
+  });
+});
+
+describe("IndexedDB object detail cache", () => {
+  it("stores details per player", async () => {
+    await cacheObjectDetail(11, stormBladeDetail);
+
+    expect(await readCachedObjectDetail(11, stormBlade.id)).toEqual(stormBladeDetail);
+    expect(await readCachedObjectDetail(12, stormBlade.id)).toBeNull();
+  });
+
+  it("adds a newly used craft source to an existing detail", async () => {
+    await cacheObjectDetail(11, stormBladeDetail);
+    await addCachedObjectCraftSource(11, { ...stormBlade, description: "更新后的详情" }, {
+      operation: "subtract",
+      ingredient_a: fire,
+      ingredient_b: water
+    });
+
+    const cached = await readCachedObjectDetail(11, stormBlade.id);
+    expect(cached?.description).toBe("更新后的详情");
+    expect(cached?.craft_sources).toHaveLength(2);
+    expect(cached?.craft_sources[1]).toEqual({
+      operation: "subtract",
+      ingredient_a: fire,
+      ingredient_b: water
+    });
+  });
+
+  it("does not create an incomplete detail when only a craft result is available", async () => {
+    await addCachedObjectCraftSource(11, stormBlade, {
+      operation: "add",
+      ingredient_a: water,
+      ingredient_b: fire
+    });
+
+    expect(await readCachedObjectDetail(11, stormBlade.id)).toBeNull();
   });
 });
 

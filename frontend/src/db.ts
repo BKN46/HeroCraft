@@ -1,11 +1,12 @@
-import type { CraftOperation, GameObject } from "./types";
+import type { CraftOperation, CraftSource, GameObject, ObjectDetail } from "./types";
 import { normalizeGameObject, sortObjectsByEmoji, type LegacyGameObject } from "./gameRules";
 
 const DB_NAME = "herocraft";
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 const OBJECT_STORE = "objects";
 const META_STORE = "meta";
 const RECIPE_STORE = "recipes";
+const OBJECT_DETAIL_STORE = "objectDetails";
 const OBJECT_FAVORITES_KEY = "object_favorites_v1";
 const DEFAULT_CACHE_CHUNK_SIZE = 500;
 
@@ -48,6 +49,32 @@ export type RecipeCacheInput =
       success: false;
       failure_reason: string;
     };
+
+type CachedObjectDetail = ObjectDetail & {
+  cache_key: string;
+  user_id: number;
+  object_id: number;
+  cached_at: string;
+};
+
+function objectDetailCacheKey(userId: number, objectId: number): string {
+  return `${userId}:${objectId}`;
+}
+
+function normalizeCraftSource(source: CraftSource): CraftSource {
+  return {
+    ...source,
+    ingredient_a: normalizeGameObject(source.ingredient_a),
+    ingredient_b: normalizeGameObject(source.ingredient_b)
+  };
+}
+
+function normalizeObjectDetail(detail: ObjectDetail): ObjectDetail {
+  return {
+    ...normalizeGameObject(detail),
+    craft_sources: detail.craft_sources.map(normalizeCraftSource)
+  };
+}
 
 export function localRecipeKey(operation: CraftOperation, firstId: number, secondId: number): string {
   const [left, right] = operation === "add" ? [Math.min(firstId, secondId), Math.max(firstId, secondId)] : [firstId, secondId];
@@ -105,6 +132,7 @@ async function writeSchemaMetadata(db: IDBDatabase): Promise<void> {
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
+    let settled = false;
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains(OBJECT_STORE)) {
@@ -123,17 +151,40 @@ function openDb(): Promise<IDBDatabase> {
         recipeStore.createIndex("ingredient_a_id", "ingredient_a_id", { unique: false });
         recipeStore.createIndex("ingredient_b_id", "ingredient_b_id", { unique: false });
       }
+      if (!db.objectStoreNames.contains(OBJECT_DETAIL_STORE)) {
+        const detailStore = db.createObjectStore(OBJECT_DETAIL_STORE, { keyPath: "cache_key" });
+        detailStore.createIndex("user_id", "user_id", { unique: false });
+        detailStore.createIndex("object_id", "object_id", { unique: false });
+      }
     };
     request.onsuccess = () => {
       const db = request.result;
+      if (settled) {
+        db.close();
+        return;
+      }
+      db.onversionchange = () => db.close();
       writeSchemaMetadata(db)
-        .then(() => resolve(db))
+        .then(() => {
+          settled = true;
+          resolve(db);
+        })
         .catch((error) => {
           db.close();
+          settled = true;
           reject(error);
         });
     };
-    request.onerror = () => reject(request.error);
+    request.onerror = () => {
+      if (settled) return;
+      settled = true;
+      reject(request.error);
+    };
+    request.onblocked = () => {
+      if (settled) return;
+      settled = true;
+      reject(new Error("IndexedDB upgrade is blocked by another HeroCraft tab"));
+    };
   });
 }
 
@@ -286,6 +337,63 @@ export async function readCachedRecipe(
   } finally {
     db.close();
   }
+}
+
+export async function cacheObjectDetail(userId: number, detail: ObjectDetail): Promise<void> {
+  const normalized = normalizeObjectDetail(detail);
+  const row: CachedObjectDetail = {
+    ...normalized,
+    cache_key: objectDetailCacheKey(userId, normalized.id),
+    user_id: userId,
+    object_id: normalized.id,
+    cached_at: new Date().toISOString()
+  };
+  const db = await openDb();
+  try {
+    const tx = db.transaction([OBJECT_DETAIL_STORE], "readwrite");
+    tx.objectStore(OBJECT_DETAIL_STORE).put(row);
+    await waitForTransaction(tx);
+  } finally {
+    db.close();
+  }
+}
+
+export async function readCachedObjectDetail(userId: number, objectId: number): Promise<ObjectDetail | null> {
+  const db = await openDb();
+  try {
+    const row = await new Promise<CachedObjectDetail | null>((resolve, reject) => {
+      const tx = db.transaction([OBJECT_DETAIL_STORE], "readonly");
+      const request = tx.objectStore(OBJECT_DETAIL_STORE).get(objectDetailCacheKey(userId, objectId));
+      request.onsuccess = () => resolve((request.result as CachedObjectDetail | undefined) ?? null);
+      request.onerror = () => reject(request.error);
+    });
+    if (!row) return null;
+    const { cache_key: _cacheKey, user_id: _userId, object_id: _objectId, cached_at: _cachedAt, ...detail } = row;
+    return normalizeObjectDetail(detail);
+  } finally {
+    db.close();
+  }
+}
+
+export async function addCachedObjectCraftSource(
+  userId: number,
+  result: GameObject,
+  source: CraftSource
+): Promise<void> {
+  const cached = await readCachedObjectDetail(userId, result.id);
+  if (!cached) return;
+  const normalizedSource = normalizeCraftSource(source);
+  const sourceKey = localRecipeKey(
+    normalizedSource.operation,
+    normalizedSource.ingredient_a.id,
+    normalizedSource.ingredient_b.id
+  );
+  const sources = cached.craft_sources.some(
+    (item) => localRecipeKey(item.operation, item.ingredient_a.id, item.ingredient_b.id) === sourceKey
+  )
+    ? cached.craft_sources
+    : [...cached.craft_sources, normalizedSource];
+  await cacheObjectDetail(userId, { ...cached, ...normalizeGameObject(result), craft_sources: sources });
 }
 
 export async function exportDiscovery(): Promise<Blob> {
