@@ -5112,6 +5112,9 @@ def test_custom_battle_scene_charges_after_review_and_deduplicates_requests(monk
         assert body["scene"]["source"] == "custom"
         assert body["scene"]["revision"] == 1
         assert body["scene"]["status"] == "active"
+        assert body["scene"]["in_description_edit_window"] is True
+        assert body["scene"]["can_edit"] is True
+        assert body["scene"]["description_edit_window_ends_at"] > body["scene"]["created_at"]
 
         duplicate = client.post("/api/battle-scenes/custom", json=payload, cookies=cookies)
         assert duplicate.status_code == 200, duplicate.text
@@ -5192,11 +5195,18 @@ def test_custom_scene_update_invalidates_loadouts_and_archive_blocks_battle(monk
         with SessionLocal() as db:
             scene = db.get(CustomBattleScene, database_id)
             assert scene is not None
-            scene.last_published_at = datetime.now(timezone.utc) - timedelta(days=8)
             cache = db.scalar(select(SceneLeaderboardCache).where(SceneLeaderboardCache.scene_id == scene_id))
             assert cache is not None
             cache.entries_json = '[{"rank": 1}]'
             db.commit()
+
+        title_blocked = client.patch(
+            f"/api/battle-scenes/custom/{scene_id}",
+            json={**payload, "title": "调试期内改名", "description": "煤烟覆盖的雾都进入宵禁，蒸汽警备队和地下管网重新划定战斗边界。"},
+            cookies=cookies,
+        )
+        assert title_blocked.status_code == 429
+        assert "可随时修改场景描述" in title_blocked.text
 
         updated = client.patch(
             f"/api/battle-scenes/custom/{scene_id}",
@@ -5205,6 +5215,14 @@ def test_custom_scene_update_invalidates_loadouts_and_archive_blocks_battle(monk
         )
         assert updated.status_code == 200, updated.text
         assert updated.json()["scene"]["revision"] == 2
+        assert updated.json()["scene"]["in_description_edit_window"] is True
+        updated_again = client.patch(
+            f"/api/battle-scenes/custom/{scene_id}",
+            json={**payload, "description": "煤烟雾都切换到黎明宵禁，蒸汽警备队、地下管网与移动钟楼共同重塑战斗边界。"},
+            cookies=cookies,
+        )
+        assert updated_again.status_code == 200, updated_again.text
+        assert updated_again.json()["scene"]["revision"] == 3
         with SessionLocal() as db:
             loadout = db.scalar(select(Loadout).where(Loadout.scene_id == scene_id, Loadout.user_id == _current_user(client, cookies)["id"]))
             assert loadout is not None
@@ -5212,6 +5230,17 @@ def test_custom_scene_update_invalidates_loadouts_and_archive_blocks_battle(monk
             cache = db.scalar(select(SceneLeaderboardCache).where(SceneLeaderboardCache.scene_id == scene_id))
             assert cache is not None
             assert cache.entries_json == "[]"
+            scene = db.get(CustomBattleScene, database_id)
+            assert scene is not None
+            scene.created_at = datetime.now(timezone.utc) - timedelta(days=2)
+            db.commit()
+
+        cooling_down = client.patch(
+            f"/api/battle-scenes/custom/{scene_id}",
+            json={**payload, "description": "调试窗口结束后，冷却期内的场景描述修改仍然应当被服务端拒绝。"},
+            cookies=cookies,
+        )
+        assert cooling_down.status_code == 429
 
         archived = client.post(f"/api/battle-scenes/custom/{scene_id}/archive", cookies=cookies)
         assert archived.status_code == 200, archived.text

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from ..db import get_db, release_connection
-from ..models import User, utcnow
+from ..models import User
 from ..schemas import (
     BattleSceneOut,
     CustomBattleSceneManageOut,
@@ -15,12 +15,11 @@ from ..schemas import (
 )
 from ..security import get_current_user
 from ..services.custom_battle_scenes import (
-    CUSTOM_SCENE_ACTIVE,
     archive_custom_scene,
     create_custom_scene,
     custom_scene_manage_payload,
+    ensure_custom_scene_edit_allowed,
     list_owned_custom_scenes,
-    next_edit_at,
     normalize_custom_scene_submission,
     require_owned_custom_scene,
     restore_custom_scene,
@@ -110,11 +109,8 @@ async def update_player_battle_scene(
     if database_id is None:
         raise HTTPException(status_code=404, detail="自定义场景不存在")
     scene = require_owned_custom_scene(db, user, database_id)
-    if scene.status != CUSTOM_SCENE_ACTIVE:
-        raise HTTPException(status_code=409, detail="只有公开中的场景可以修改")
-    if utcnow() < next_edit_at(scene):
-        raise HTTPException(status_code=429, detail=f"每 7 天只能修改一次，下次可修改时间为 {next_edit_at(scene).isoformat()}")
     icon, title, description = normalize_custom_scene_submission(payload.icon, payload.title, payload.description)
+    ensure_custom_scene_edit_allowed(scene, icon=icon, title=title)
     user_id = user.id
     release_connection(db, commit=True)
     try:

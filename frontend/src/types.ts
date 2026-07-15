@@ -393,6 +393,8 @@ export interface CustomBattleScene extends BattleScene {
   status: CustomBattleSceneStatus;
   review_reason?: string | null;
   next_edit_at: string;
+  description_edit_window_ends_at: string;
+  in_description_edit_window: boolean;
   can_edit: boolean;
   can_restore: boolean;
   admin_disabled_reason?: string | null;

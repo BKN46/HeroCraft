@@ -264,6 +264,8 @@ class CustomBattleSceneManageOut(BattleSceneOut):
     status: CustomBattleSceneStatus
     review_reason: str | None = None
     next_edit_at: datetime
+    description_edit_window_ends_at: datetime
+    in_description_edit_window: bool
     can_edit: bool
     can_restore: bool
     admin_disabled_reason: str | None = None

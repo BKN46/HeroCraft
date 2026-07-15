@@ -453,6 +453,8 @@ describe("api client", () => {
       revision: 1,
       status: "active",
       next_edit_at: "2026-07-17T00:00:00Z",
+      description_edit_window_ends_at: "2026-07-11T00:00:00Z",
+      in_description_edit_window: false,
       can_edit: false,
       can_restore: false,
       created_at: "2026-07-10T00:00:00Z",

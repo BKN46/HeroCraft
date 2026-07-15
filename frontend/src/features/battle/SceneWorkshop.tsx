@@ -29,6 +29,8 @@ export function SceneWorkshop({
   const [loading, setLoading] = useState(true);
   const [action, setAction] = useState("");
   const [error, setError] = useState("");
+  const editingScene = scenes.find((scene) => scene.id === editingId);
+  const descriptionOnlyEdit = editingScene?.in_description_edit_window ?? false;
 
   async function loadMine() {
     setLoading(true);
@@ -105,11 +107,11 @@ export function SceneWorkshop({
         <div className="scene-workshop-body">
           <form className="scene-workshop-form" onSubmit={submit}>
             <div className="section-heading">
-              <h4>{editingId ? "修改场景" : "创建场景"}</h4>
+              <h4>{descriptionOnlyEdit ? "调试场景描述" : editingId ? "修改场景" : "创建场景"}</h4>
               {editingId && <button className="text-button" type="button" onClick={resetForm}>取消修改</button>}
             </div>
-            <label>Emoji<input value={form.icon} onChange={(event) => setForm({ ...form, icon: event.target.value })} maxLength={16} required /></label>
-            <label>标题<input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} minLength={2} maxLength={40} required /></label>
+            <label>Emoji<input value={form.icon} onChange={(event) => setForm({ ...form, icon: event.target.value })} maxLength={16} disabled={descriptionOnlyEdit} required /></label>
+            <label>标题<input value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} minLength={2} maxLength={40} disabled={descriptionOnlyEdit} required /></label>
             <label>场景描述<textarea value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} minLength={20} maxLength={300} rows={6} required /></label>
             <button className="primary-button" disabled={!!action || (!editingId && diamonds < 5000)}>
               {editingId ? <Save size={17} /> : <Plus size={17} />}
@@ -127,11 +129,15 @@ export function SceneWorkshop({
                   <span className={`status-pill ${scene.status === "admin_disabled" ? "danger" : ""}`}>{statusLabel(scene.status)}</span>
                 </div>
                 <p>{scene.description}</p>
-                <small>版本 {scene.revision} · 热度 {scene.heat}人 · 下次可操作 {formatUtc8DateTime(scene.next_edit_at)}</small>
+                <small>
+                  版本 {scene.revision} · 热度 {scene.heat}人 · {scene.in_description_edit_window
+                    ? `描述调试期至 ${formatUtc8DateTime(scene.description_edit_window_ends_at)}`
+                    : `下次可修改 ${formatUtc8DateTime(scene.next_edit_at)}`}
+                </small>
                 {scene.admin_disabled_reason && <p className="form-error">下架原因：{scene.admin_disabled_reason}</p>}
                 <div className="action-row compact-actions">
-                  <button type="button" onClick={() => beginEdit(scene)} disabled={!!action || !scene.can_edit} title={!scene.can_edit ? "修改冷却中" : "修改场景"}>
-                    <Pencil size={15} /> 修改
+                  <button type="button" onClick={() => beginEdit(scene)} disabled={!!action || !scene.can_edit} title={!scene.can_edit ? "修改冷却中" : scene.in_description_edit_window ? "调试场景描述" : "修改场景"}>
+                    <Pencil size={15} /> {scene.in_description_edit_window ? "调试描述" : "修改"}
                   </button>
                   {scene.status === "active" && <button type="button" onClick={() => void mutate(scene, "archive")} disabled={!!action}><Archive size={15} /> 归档</button>}
                   {scene.status === "archived" && <button type="button" onClick={() => void mutate(scene, "restore")} disabled={!!action || !scene.can_restore}><ArchiveRestore size={15} /> 恢复</button>}

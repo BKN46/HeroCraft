@@ -23,6 +23,7 @@ from .scenes import custom_scene_external_id, scene_heat_counts
 
 CUSTOM_SCENE_CREATION_COST = 5000
 CUSTOM_SCENE_EDIT_COOLDOWN = timedelta(days=7)
+CUSTOM_SCENE_DESCRIPTION_EDIT_WINDOW = timedelta(hours=24)
 CUSTOM_SCENE_ACTIVE = "active"
 CUSTOM_SCENE_ARCHIVED = "archived"
 CUSTOM_SCENE_ADMIN_DISABLED = "admin_disabled"
@@ -48,6 +49,35 @@ def _aware(value: datetime) -> datetime:
 
 def next_edit_at(scene: CustomBattleScene) -> datetime:
     return _aware(scene.last_published_at) + CUSTOM_SCENE_EDIT_COOLDOWN
+
+
+def description_edit_window_ends_at(scene: CustomBattleScene) -> datetime:
+    return _aware(scene.created_at) + CUSTOM_SCENE_DESCRIPTION_EDIT_WINDOW
+
+
+def in_description_edit_window(scene: CustomBattleScene, *, now: datetime | None = None) -> bool:
+    return _aware(now or utcnow()) < description_edit_window_ends_at(scene)
+
+
+def ensure_custom_scene_edit_allowed(
+    scene: CustomBattleScene,
+    *,
+    icon: str,
+    title: str,
+    now: datetime | None = None,
+) -> None:
+    if scene.status == CUSTOM_SCENE_ADMIN_DISABLED:
+        raise HTTPException(status_code=403, detail="管理员下架的场景不能由创建者修改")
+    if scene.status != CUSTOM_SCENE_ACTIVE:
+        raise HTTPException(status_code=409, detail="请先恢复场景再进行修改")
+    current = _aware(now or utcnow())
+    if current >= next_edit_at(scene):
+        return
+    if in_description_edit_window(scene, now=current):
+        if icon == scene.icon and title == scene.title:
+            return
+        raise HTTPException(status_code=429, detail="创建后 24 小时内可随时修改场景描述；标题和图标仍需等待 7 天冷却")
+    raise HTTPException(status_code=429, detail=f"每 7 天只能修改一次，下次可修改时间为 {next_edit_at(scene).isoformat()}")
 
 
 def normalize_custom_scene_submission(icon: str, title: str, description: str) -> tuple[str, str, str]:
@@ -88,6 +118,8 @@ def custom_scene_manage_payload(
 ) -> dict:
     now = utcnow()
     next_at = next_edit_at(scene)
+    description_window_ends_at = description_edit_window_ends_at(scene)
+    in_description_window = now < description_window_ends_at
     return {
         "id": custom_scene_external_id(scene.id),
         "icon": scene.icon,
@@ -102,7 +134,9 @@ def custom_scene_manage_payload(
         "status": scene.status,
         "review_reason": scene.review_reason,
         "next_edit_at": next_at,
-        "can_edit": scene.status == CUSTOM_SCENE_ACTIVE and now >= next_at,
+        "description_edit_window_ends_at": description_window_ends_at,
+        "in_description_edit_window": in_description_window,
+        "can_edit": scene.status == CUSTOM_SCENE_ACTIVE and (in_description_window or now >= next_at),
         "can_restore": scene.status == CUSTOM_SCENE_ARCHIVED and now >= next_at,
         "admin_disabled_reason": scene.admin_disabled_reason,
         "created_at": scene.created_at,
@@ -225,13 +259,8 @@ def update_custom_scene(
 ) -> CustomBattleScene:
     with _creator_lock(user.id):
         db.refresh(scene)
-        if scene.status == CUSTOM_SCENE_ADMIN_DISABLED:
-            raise HTTPException(status_code=403, detail="管理员下架的场景不能由创建者修改")
-        if scene.status != CUSTOM_SCENE_ACTIVE:
-            raise HTTPException(status_code=409, detail="请先恢复场景再进行修改")
         now = utcnow()
-        if now < next_edit_at(scene):
-            raise HTTPException(status_code=429, detail=f"每 7 天只能修改一次，下次可修改时间为 {next_edit_at(scene).isoformat()}")
+        ensure_custom_scene_edit_allowed(scene, icon=icon, title=title, now=now)
         before = {"icon": scene.icon, "title": scene.title, "description": scene.description, "revision": scene.revision}
         scene.icon = icon
         scene.title = title

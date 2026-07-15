@@ -21,6 +21,8 @@ function scene(
     revision: 1,
     status,
     next_edit_at: "2026-07-13T00:00:00Z",
+    description_edit_window_ends_at: "2026-07-14T00:00:00Z",
+    in_description_edit_window: false,
     can_edit: true,
     can_restore: status === "archived",
     created_at: "2026-07-13T00:00:00Z",

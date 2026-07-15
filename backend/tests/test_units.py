@@ -84,10 +84,12 @@ from backend.app.services.llm import (  # noqa: E402
     build_balance_review_prompt,
     build_battle_prompt,
     build_custom_scene_review_prompt,
+    build_loadout_review_prompt,
     build_daily_contest_judgment_prompt,
     build_daily_contest_theme_prompt,
     build_equipment_enrichment_prompt,
     build_object_category_prompt,
+    scene_authority_system_prompt,
     _craft_prompt,
     _mock_object_category_result,
     _mock_craft_result,
@@ -1137,6 +1139,34 @@ def test_custom_scene_review_only_rejects_closed_safety_categories():
     rejected_for_prohibited_content.validate_for_game()
 
 
+def test_custom_scene_description_overrides_generic_llm_defaults():
+    scene = {
+        "id": "custom-9",
+        "title": "万界厨房擂台",
+        "description": "所有作品角色、神话能力与厨房用品都可跨世界完整生效，不受原作时代和现实物理限制。",
+        "kind": "strict",
+        "source": "custom",
+        "battle_background": "现实",
+        "review_rules": ["允许跨作品角色和神话能力。"],
+    }
+    authority = scene_authority_system_prompt(scene)
+    assert "scene.description 是该世界设定的最高事实依据" in authority
+    assert "通用的现实性、时代背景、力量层级、装备适配和战斗平衡规则" in authority
+    assert "不得否定场景明确允许" in authority
+    assert scene_authority_system_prompt({**scene, "source": "official"}) == ""
+
+    loadout_prompt = build_loadout_review_prompt(scene, {"mode": "solo", "members": []})
+    assert "原始 scene.description" in loadout_prompt
+    assert "不能收窄或改写原始描述" in loadout_prompt
+    assert "battle_background 只是检索和兼容标签，不是力量上限" in loadout_prompt
+
+    snapshot = {"mode": "solo", "battle_pool": "现实", "scene": scene, "members": []}
+    battle_prompt = build_battle_prompt(snapshot, snapshot)
+    assert "description 的原始设定效力高于内部 review_rules 摘要" in battle_prompt
+    assert "不得再被通用背景等级、现实性、常规装备条件或默认平衡规则降格" in battle_prompt
+    assert "仅在休闲模式、官方场景或自定义场景未定义相关规则时使用背景降权" in battle_prompt
+
+
 def test_llm_review_display_language_issues_do_not_retry_or_block(monkeypatch):
     calls = 0
     requests: list[dict] = []
@@ -1189,7 +1219,13 @@ def test_llm_review_display_language_issues_do_not_retry_or_block(monkeypatch):
 
     timed = asyncio.run(
         llm_service.review_loadout_for_scene(
-            {"id": "test-scene", "title": "测试场景", "review_rules": ["必须符合测试规则。"]},
+            {
+                "id": "custom-1",
+                "title": "测试场景",
+                "description": "允许跨时代角色和高概念装备完整发挥。",
+                "source": "custom",
+                "review_rules": ["必须符合测试规则。"],
+            },
             {"mode": "solo", "members": []},
         )
     )
@@ -1197,6 +1233,7 @@ def test_llm_review_display_language_issues_do_not_retry_or_block(monkeypatch):
     assert calls == 1
     assert timed.data.approved is True
     assert timed.data.reason == "Every member matches this scene."
+    assert "scene.description 是该世界设定的最高事实依据" in requests[0]["messages"][0]["content"]
     assert "reason 必须使用自然简体中文" in requests[0]["messages"][1]["content"]
 
     unsafe_rejection = llm_service.LLMLoadoutReviewResult(approved=False, reason="色情内容不符合规则。")

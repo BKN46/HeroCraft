@@ -65,15 +65,15 @@
 ## 阵容与战斗
 
 - `GET /battle-scenes`：返回所有活跃官方/玩家自定义场景，字段包含 `{ id, icon, title, description, kind, source, creator_user_id, creator_nickname, heat, revision }`。按近 7 日非好友匹配战去重参战人数 `heat desc` 排序；同热度官方场景优先。自定义场景 ID 为 `custom-{id}` 且统一使用严格场景规则。
-- `GET /battle-scenes/mine`：返回当前玩家创建的全部自定义场景，包含 `status`、`next_edit_at`、`can_edit`、`can_restore` 和管理员下架原因。
+- `GET /battle-scenes/mine`：返回当前玩家创建的全部自定义场景，包含 `status`、`next_edit_at`、`description_edit_window_ends_at`、`in_description_edit_window`、`can_edit`、`can_restore` 和管理员下架原因。
 - `POST /battle-scenes/custom`：请求 `{ icon, title, description }`。本地校验无效控制字符、色情和政治敏感词，LLM `custom_scene_review` 只审核政治敏感、现实暴恐、色情、极端血腥和现实宗教冲突五类禁止内容；荒诞、模糊、跨时代、跨作品、力量失衡或非中文场景不能作为拒绝理由。只有明确命中禁止内容才返回 400；模型语言、格式或供应商异常会在内部重试后使用保守规则放行，不要求玩家重复提交。审核通过后同事务扣 5000 钻石、创建公开场景、初始化场景榜缓存并写审计；余额不足不扣费。完全相同的并发/重复请求复用既有场景，不重复扣费。
-- `PATCH /battle-scenes/custom/{scene_id}`：创建者免费修改自定义场景；每次成功创建或修改后滚动冷却 168 小时。审核失败不进入冷却。成功修改会 `revision + 1`，将该场景已有阵容标记为 `stale`，重置当前版本场景榜统计起点和缓存。
+- `PATCH /battle-scenes/custom/{scene_id}`：创建者免费修改自定义场景。创建后 24 小时描述调试窗内可不限次数修改 `description`，但 `icon` 和 `title` 仍受冷却限制；调试窗结束后，每次成功创建或修改按最近一次发布时间滚动冷却 168 小时。所有修改仍执行本地内容校验和 LLM 审核，审核失败不进入冷却。成功修改会 `revision + 1`，将该场景已有阵容标记为 `stale`，重置当前版本场景榜统计起点和缓存。
 - `POST /battle-scenes/custom/{scene_id}/archive` / `restore`：创建者可随时归档且不退款；恢复必须等待当前冷却结束，恢复后重新开始 168 小时周期。管理员下架场景不能由创建者恢复。
 - `GET /battle-scenes/{scene_id}/leaderboard`：读取该场景匹配战胜场 TOP10 缓存，返回 `{ scene, generated_at, entries, current_player }`。缓存每 10 分钟由后台任务刷新；统计只包含非好友匹配胜利，Solo/小队合并。
 - `GET /loadouts`：官方场景返回全部 Solo/小队组合，未保存项 `members=[]`；自定义场景只返回玩家实际保存过的阵容，避免公开场景增长导致响应膨胀。
-- `PUT /loadouts/{mode}`：保存阵容。请求体 `{ scene_id, members }`；`mode` 为 `solo` 或 `team`。休闲场景只做常规生物/装备/发现权限校验。严格场景会先为缺少背景/特长/弱点的装备走补齐流程，再调用 LLM `loadout_review` 审核；审核输入会忽略装备 `background` 与背景推断降权字段，只按装备文本事实和场景规则判断。模型明确判定阵容不符合玩家所选场景时返回带原因的 400；模型语言、格式、装备补齐或供应商异常由后端重试并以本地保守结果兜底，不阻止保存。
+- `PUT /loadouts/{mode}`：保存阵容。请求体 `{ scene_id, members }`；`mode` 为 `solo` 或 `team`。休闲场景只做常规生物/装备/发现权限校验。严格场景会先为缺少背景/特长/弱点的装备走补齐流程，再调用 LLM `loadout_review` 审核；审核输入会忽略装备 `background` 与背景推断降权字段，只按装备文本事实和场景规则判断。对玩家自定义场景，安全和 JSON 结构之后以原始 `scene.description` 为最高世界设定依据，内部 `review_rules` 与通用现实性/背景/装备规则只能补充、不能收窄明确允许的高概念或跨界设定。模型明确判定阵容不符合玩家所选场景时返回带原因的 400；模型语言、格式、装备补齐或供应商异常由后端重试并以本地保守结果兜底，不阻止保存。
 - `DELETE /loadouts/{mode}/{scene_id}`：清空当前玩家指定场景和模式的已保存阵容，响应 `{ mode, scene_id, deleted }`；接口幂等。删除后该阵容立即退出匹配和好友挑战候选，另一模式及历史战斗不受影响。
-- `POST /battles/match`：请求体 `{ mode, scene_id }`。竞技模式、ELO 和赛季榜单已下线；传旧 `battle_type=ranked` 会返回 400。严格场景只在同 `scene_id + mode` 且审核通过的阵容中匹配，不使用 ELO、排名、背景池或重复对手冷却；休闲场景继续按双方最高生物背景池匹配。非好友匹配战胜利方同事务获得 1 点许愿值，平局或失败不发；严格场景中挑战方获胜时，还会按旧竞技战利品规则从防守方对象库复制 1 个挑战方未拥有的未封禁对象。
+- `POST /battles/match`：请求体 `{ mode, scene_id }`。竞技模式、ELO 和赛季榜单已下线；传旧 `battle_type=ranked` 会返回 400。严格场景只在同 `scene_id + mode` 且审核通过的阵容中匹配，不使用 ELO、排名、背景池或重复对手冷却；休闲场景继续按双方最高生物背景池匹配。自定义场景的战斗判定同样以原始描述为世界设定真值，通用背景降权、装备适配和平衡规则只处理描述未定义部分。非好友匹配战胜利方同事务获得 1 点许愿值，平局或失败不发；严格场景中挑战方获胜时，还会按旧竞技战利品规则从防守方对象库复制 1 个挑战方未拥有的未封禁对象。
 - `POST /battles/friend`：好友切磋。请求体 `{ friend_id, mode, scene_id, payment_method? }`，双方必须都有同场景同模式阵容；不发许愿值、不计场景榜。`payment_method=chance` 消耗发起方 1 次今日对战次数；`diamonds` 时发起方至少 100 钻石，不消耗今日对战次数，并按本次请求实际 LLM token 总量 `ceil(total_tokens / 100)` 扣钻石。LLM 失败、校验失败或未写入战斗都不扣费。
 - `GET /battles/mine`：战斗日志，返回场景信息、`created_at`、双方昵称、支付字段、`wish_points_awarded`、`trophy` 和阵容快照摘要；平局战斗的 `winner_user_id` 为 `null`。
 - `GET /battles/{battle_id}`：战斗详情，只有参战双方可见，包含双方昵称、双方阵容快照、场景、支付字段、许愿值奖励、战利品结果与 LLM 审计字段；新战斗的 ELO 变化字段固定为 `null`。
