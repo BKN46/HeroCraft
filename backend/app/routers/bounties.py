@@ -8,6 +8,7 @@ from ..db import get_db, release_connection
 from ..models import Bounty, BountyClaim, BountyTarget, BountyTempMaterial, GameObject, User
 from ..schemas import (
     BountyCreateRequest,
+    BountyCancelResponse,
     BountyListResponse,
     BountyMineResponse,
     BountyOut,
@@ -22,6 +23,7 @@ from ..services.bounties import (
     BOUNTY_STATUS_ACTIVE,
     BOUNTY_TEMP_STATUS_ACTIVE,
     bounty_publish_count_today,
+    cancel_bounty,
     create_bounty,
     normalize_bounty_target_name,
     submit_bounty,
@@ -186,5 +188,18 @@ def submit_bounty_route(
     return BountySubmitResponse(
         bounty=_bounty_out(db, bounty, viewer_user_id=user.id),
         payout_diamonds=claim.payout_diamonds,
+        diamonds=user.diamonds,
+    )
+
+
+@router.delete("/{bounty_id}", response_model=BountyCancelResponse)
+def cancel_bounty_route(
+    bounty_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> BountyCancelResponse:
+    bounty = cancel_bounty(db, user, bounty_id)
+    return BountyCancelResponse(
+        bounty=_bounty_out(db, bounty, viewer_user_id=user.id),
         diamonds=user.diamonds,
     )

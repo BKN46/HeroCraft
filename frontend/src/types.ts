@@ -19,10 +19,8 @@ export interface User {
   sync_remaining_today: number;
   stamina: number;
   stamina_max: number;
-  stamina_next_recovery_at?: string | null;
-  stamina_reserve: number;
-  stamina_reserve_max: number;
-  stamina_reserve_next_recovery_at?: string | null;
+  stamina_refresh_at: string;
+  permanent_stamina: number;
   diamonds: number;
   wish_points: number;
   object_storage_count: number;
@@ -331,6 +329,11 @@ export interface BountySubmitResponse {
   diamonds: number;
 }
 
+export interface BountyCancelResponse {
+  bounty: Bounty;
+  diamonds: number;
+}
+
 export type WalletExchangeTarget = "stamina" | "battle_chance" | "plaza_craft" | "object_storage";
 
 export interface WalletExchangeResponse {
@@ -340,10 +343,8 @@ export interface WalletExchangeResponse {
   diamonds: number;
   stamina: number;
   stamina_max: number;
-  stamina_next_recovery_at?: string | null;
-  stamina_reserve: number;
-  stamina_reserve_max: number;
-  stamina_reserve_next_recovery_at?: string | null;
+  stamina_refresh_at: string;
+  permanent_stamina: number;
   battle_chances: number;
   object_storage_count: number;
   object_storage_limit: number;
@@ -447,6 +448,24 @@ export interface BattleTrophy {
   reason?: string | null;
 }
 
+export type BattleImageGenerationStatus = "pending" | "ready" | "failed";
+
+export interface BattleImageGeneration {
+  status: BattleImageGenerationStatus;
+  has_image: boolean;
+  image_url?: string | null;
+  image_version: number;
+  cost_diamonds: number;
+  last_error?: string | null;
+  pending_started_at?: string | null;
+  generated_at?: string | null;
+}
+
+export interface BattleImageGenerationResponse {
+  image_generation: BattleImageGeneration;
+  diamonds: number;
+}
+
 export interface Battle {
   id: number;
   mode: BattleMode;
@@ -475,6 +494,7 @@ export interface Battle {
   defender_snapshot?: BattleSnapshot | null;
   trophy?: BattleTrophy | null;
   wish_points_awarded: number;
+  image_generation?: BattleImageGeneration | null;
   created_at: string;
 }
 
@@ -682,10 +702,8 @@ export interface AdminPlayer {
   battle_chances: number;
   stamina: number;
   stamina_max: number;
-  stamina_next_recovery_at?: string | null;
-  stamina_reserve: number;
-  stamina_reserve_max: number;
-  stamina_reserve_next_recovery_at?: string | null;
+  stamina_refresh_at: string;
+  permanent_stamina: number;
   diamonds: number;
   wish_points: number;
   discovered_count: number;
@@ -743,4 +761,29 @@ export interface AdminMetrics {
   uptime_seconds: number;
   counters: Record<string, number>;
   timers: Record<string, AdminMetricTimer>;
+}
+
+export type LlmProviderName = "deepseek" | "qwen" | "zhipu";
+
+export interface AdminLlmProviderOption {
+  name: LlmProviderName;
+  label: string;
+  model: string;
+  configured: boolean;
+  available: boolean;
+  request_parameters: Record<string, unknown>;
+  diamonds_per_million_tokens: number;
+  updated_at?: string | null;
+}
+
+export interface AdminLlmProviderSettings {
+  active_provider: LlmProviderName;
+  options: AdminLlmProviderOption[];
+  updated_at?: string | null;
+}
+
+export interface AdminLlmProviderProfileUpdatePayload {
+  model: string;
+  request_parameters: Record<string, unknown>;
+  diamonds_per_million_tokens: number;
 }

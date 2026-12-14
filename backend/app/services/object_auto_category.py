@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..db import release_connection
 from ..models import AdminAudit, GameObject, ObjectCategory, ObjectCategoryAssignment, PlayerDiscovery, User
-from .llm import LLMObjectCategoryResult, generate_object_category_matches
+from .llm import LLMObjectCategoryResult, generate_object_category_matches, llm_failure_public_message
 from .metrics import increment
 from .runtime_logging import log_event, log_exception_event
 
@@ -147,7 +147,10 @@ async def auto_classify_objects(db: Session, user: User, category_name: str, req
                 category_name=category_name,
                 evaluated_count=evaluated_count,
             )
-            raise HTTPException(status_code=502, detail="自动分类暂时失败，请稍后重试") from exc
+            raise HTTPException(
+                status_code=502,
+                detail=llm_failure_public_message(exc, "自动分类暂时失败，请稍后重试"),
+            ) from exc
 
         user = db.get(User, user_id)
         if user is None:

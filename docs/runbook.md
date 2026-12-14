@@ -1,18 +1,42 @@
 # 运行手册
 
+## 本机服务恢复（2026-09-10）
+
+正式后端使用 `herocraft.service` 开机自启，不再依赖 `hcback` screen 会话。
+检查和恢复：
+
+```bash
+systemctl status herocraft
+systemctl restart herocraft
+journalctl -u herocraft -n 50 --no-pager
+curl -f http://127.0.0.1:36025/health
+curl -I http://127.0.0.1:36024/
+```
+
+启动会加载现有数据缓存，本次约需 37 秒；检查到进程 active 后仍应等待健康接口。
+内存上限 8 GiB（恢复后缓存占用已超过 3 GiB，因此留出余量），检查
+`systemctl show herocraft -p MemoryCurrent -p MemoryMax`。
+发布脚本自动检测此单元；不要同时手工启动另一个 36025 后端。
+
 ## 环境变量
 
 复制 `.env.example` 到 `.env` 后按需调整。首轮开发默认 `HEROCRAFT_LLM_MOCK=true`，不消耗真实 LLM 额度。后端不会自动读取 `.env`，shell 启动前需要执行 `set -a; source .env; set +a`。
 
-标准 LLM 流程使用 `HEROCRAFT_LLM_MODEL`；神灯许愿使用独立的 `HEROCRAFT_WISH_LAMP_LLM_MODEL`，默认 `deepseek-v4-pro`。排查神灯调用时看结构化日志和指标中的 `llm.wish_lamp.*` 字段以及记录的 `model`。真实或 mock LLM 请求尝试会写入 `llm_token_usage_records`，可通过 `HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=false` 临时关闭用量流水写入。
+文本 LLM 支持 DeepSeek、自部署 Qwen 与智谱官方 GLM。DeepSeek 使用 `DEEPSEEK_*` 和 `HEROCRAFT_LLM_MODEL`，神灯在 DeepSeek 模式下使用独立的 `HEROCRAFT_WISH_LAMP_LLM_MODEL`；Qwen 使用 `HEROCRAFT_QWEN_CHAT_COMPLETIONS_URL`、`HEROCRAFT_QWEN_API_KEY`、`HEROCRAFT_QWEN_MODEL`；智谱使用 `HEROCRAFT_ZHIPU_CHAT_COMPLETIONS_URL`、`HEROCRAFT_ZHIPU_API_KEY`、`HEROCRAFT_ZHIPU_MODEL`。管理员后台“运营 -> AI 服务”切换当前供应商，选择保存到数据库并写 `switch_llm_provider` 审计，重启不会回退。战斗图片镜头词复用当前文本供应商，成图仍读取 `HEROCRAFT_BATTLE_IMAGE_*`。真实或 mock LLM 请求尝试会按实际 provider/model 写入 `llm_token_usage_records`。上游 AI 返回 429 时立即停止重试，玩家接口会明确提示“当前AI引擎忙，请稍后再试”，不消耗合成、体力、战斗次数或其他业务资产。
 
 完整本地启动和生产部署步骤见 [deployment.md](./deployment.md)。
 
 ## 好友钻石挑战计费
 
-好友挑战的 `payment_method=diamonds` 只适用于好友战。发起时玩家钻石余额必须至少 100；成功战斗不消耗今日对战次数，而是按同一 `request_id` 下发起方的 `battle` 与 `equipment_enrichment` LLM token 流水扣费，公式为 `ceil(total_tokens / 100)` 钻石，`total_tokens=0` 时费用为 0。真实费用可以超过当前余额并让钻石短暂为负数，这是当前按实际 token 开销计费的既定口径。
+好友挑战的 `payment_method=diamonds` 只适用于好友战。发起时玩家钻石余额必须至少 100；成功战斗不消耗今日对战次数，而是按同一 `request_id` 下发起方的 `battle` 与 `equipment_enrichment` LLM token 流水扣费。每条流水使用其记录的 `diamonds_per_million_tokens` 快照，费用为 `ceil(sum(total_tokens * rate) / 1000000)`，新配置默认每百万 token 9000 钻石，`total_tokens=0` 时费用为 0。真实费用可以超过当前余额并让钻石短暂为负数，这是当前按实际 token 开销计费的既定口径。
 
-排查扣费时优先查战斗行的 `payment_method`、`llm_total_tokens`、`diamond_cost`，再用审计 action `friend_diamond_challenge_billed` 对齐 battle id、双方玩家、request_id、扣费前后余额。若 LLM 失败、装备预检失败或战斗未写入，不应出现该审计，也不应扣钻石或次数；mock LLM 的 token 用量为 0，钻石挑战可能产生 0 钻石费用。
+排查扣费时优先查战斗行的 `payment_method`、`llm_total_tokens`、`diamond_cost`，再用审计 action `friend_diamond_challenge_billed` 对齐 battle id、双方玩家、request_id、扣费前后余额。`status=timeout` 的 token 流水永不参与钻石折算，即使上游意外返回了 token 数；若 LLM 失败、超时、装备预检失败或战斗未写入，不应出现该审计，也不应扣钻石或次数。mock LLM 的 token 用量为 0，钻石挑战可能产生 0 钻石费用。
+
+## 体力余额
+
+玩家有两类体力：每日免费体力 `stamina` 每个游戏日刷新至 30，永久体力 `permanent_stamina` 无上限且不过期。新玩家注册获得 100 点永久体力；`POST /api/wallet/exchange` 使用 `target=stamina` 时每 100 钻石购买 1 点永久体力。成功合成按每日免费体力优先、永久体力其次扣除 1 点，失败合成不扣除。迁移 `0041_daily_and_permanent_stamina` 会把旧 `stamina_reserve` 余额复制到永久体力，旧列只用于回滚兼容。
+
+排查体力时先查 `/api/auth/me` 的 `stamina`、`permanent_stamina` 和 `stamina_refresh_at`，必要时再查用户表的 `stamina_date` 并核对成功合成写入前后的余额。跨日首次请求会把免费体力结算到 30 并持久化；永久体力不会因跨日、退出登录或对象进度重置而过期或清零。
 
 ## 后端
 
@@ -69,6 +93,8 @@ HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true
 ```
 
 运行日志为结构化 JSON 字段，覆盖 API 请求、LLM 调用、合成锁等待、合成失败、战斗判定和后台任务结果；日志脱敏会屏蔽 password、token、cookie、secret、api key 等字段。合成生成异常的 `craft.generation_failed` 和 `llm.craft_failed` 只记录错误类型、简短原因和材料对，不写入完整 traceback。管理员可用 `/api/admin/llm-token-usage` 查询每次 LLM provider 请求尝试的 token 流水，用 `request_id` 对齐一次前端操作触发的多次模型调用。
+
+带广场材料的 LLM 超时或内容校验失败会把 `plaza_craft_uses.result_status` 标为 `llm_error`，该记录只用于审计，不计入 `/api/plaza/status` 的 `used_today`；正常 `failed` 配方仍计一次。
 
 ## 前端
 
@@ -198,11 +224,11 @@ python tools/review_objects.py --dry-run --no-llm --output-json tools/output/obj
 
 ## 日赛运营
 
-日赛投稿资格与排序由 LLM 评审。当前 prompt 会把“日常用品”按普通生活语境审慎处理，并要求拒绝缺少自洽依据的粗暴定语累加对象；不要额外用本地词表批量封禁对象，除非对象本身命中内容安全或运营明确要全局封禁。
+日赛投稿资格与排序由 LLM 评审。主题生成按比赛日期在历史文明、奇幻神话、科幻未来、自然极境、生物生态、概念悖论、艺术文化、荒诞混搭、冒险谜题和日常发明十类主题族间稳定轮换；同一天的生成重试不会换大类。当前 prompt 仍会把“日常用品”按普通生活语境审慎处理，并要求拒绝缺少自洽依据的粗暴定语累加对象；不要额外用本地词表批量封禁对象，除非对象本身命中内容安全或运营明确要全局封禁。
 
 日赛评审若因 LLM 返回内容未通过 schema 或简体中文等 validation 校验而失败，玩家提交接口会返回 502，并在 `detail` 中展示校验原因；这类失败不写提交记录、不消耗今日日赛次数。评审说明仍要求以简体中文为主，但允许 `iPhone`、`NASA`、`OpenAI` 这类对象名、品牌、作品名、角色名、地点名或术语缩写保留英文原文。
 
-如果今日主题或榜单已经被不合理对象污染，优先使用后台“日赛主题”表单保存一个新主题。该接口为 `PATCH /api/admin/daily-contest/today`，保存后会清空今日所有提交和前五榜单，所有玩家日赛提交次数自然恢复为 3 次，并写入 `update_daily_contest` 审计。
+部署新的主题生成规则不会改写已经落库的当日比赛。如果今日主题或榜单已经被不合理对象污染，优先使用后台“日赛主题”表单保存一个新主题。该接口为 `PATCH /api/admin/daily-contest/today`，保存后会清空今日所有提交和前五榜单，所有玩家日赛提交次数自然恢复为 3 次，并写入 `update_daily_contest` 审计。
 
 装备词条补齐工具会为既有 `equipment` 补充 `background`、`specialty`、`weakness`。默认 scope 为已使用装备，即当前阵容装备和历史战斗快照中出现过的装备；其余旧装备会在未来参战前由战斗预检懒加载补齐。工具使用当前 LLM/mock 配置，正式写入前默认自动备份数据库，写入 `equipment_enrichment` 审计。
 
@@ -269,7 +295,7 @@ python tools/object_cluster_map.py \
 当前 smoke 测试覆盖：
 
 - 注册后获得水、火、土、风。
-- 账号对象进度重置会回到水、火、土、风，清空分类/偏好/广场展示/阵容，并保留体力、对战次数、钻石、许愿值和同步次数；旧 ELO 字段仅在数据库中历史保留。
+- 账号对象进度重置会回到水、火、土、风，清空分类/偏好/广场展示/阵容，并保留每日免费体力、永久体力、对战次数、钻石、许愿值和同步次数；旧 ELO 字段仅在数据库中历史保留。
 - 注册会初始化最后登录时间，登录会刷新最后登录时间，管理员玩家摘要可查看该字段。
 - A+B 与 B+A 命中同一合成结果。
 - 缓存命中不重新生成新对象。
@@ -282,7 +308,9 @@ python tools/object_cluster_map.py \
 - 管理员可撤下广场展示，撤下会写入审计日志且不删除历史广场合成记录。
 - 对象内容审查工具可封禁并清理色情/性化和中国政治敏感对象，同时保持全局对象 ID 连续。
 - 兑换码批次备注、查询、单码/整批禁用、重复/过期兑换失败。
+- 每日免费体力跨日刷新、新玩家 100 点永久体力、永久体力无上限购买、免费体力优先扣除和失败合成不扣体力。
 - 好友切磋、好友钻石挑战按 token 扣费、战斗详情权限、消息已读、未发现对象反作弊校验。
+- 战斗详情图片按玩家隔离；首次生成/重绘预扣 500 钻石，相同 token 不重复扣费，失败/重启退款，重绘失败保留旧图，另一名参战者不能读取图片文件。
 - 管理员玩家搜索、封禁/解封、改昵称、审计日志查询、一致性检查和 SQLite 备份脚本。
 - 管理员运行指标快照，包括 HTTP 状态段、LLM 调用、LLM token 用量聚合、合成缓存、战斗计数和 DB 连接池状态。
 - 战斗前会检查封禁对象，并对明显低估的生物背景执行自动纠偏，写入 `battle_background_correction` 审计；参战旧装备如果缺背景/特长/弱点，会先补齐并写入 `equipment_enrichment` 审计，装备快照随后会高置信重推 `inferred_background` 进入降权判定。
@@ -292,6 +320,7 @@ python tools/object_cluster_map.py \
 - 匹配战胜利方同事务获得 1 点许愿值；平局 `winner_user_id` 为空且不发许愿值，好友切磋也不发。
 - 同一玩家参与的战斗写入会按用户 ID 加锁串行化，防止并发发起时重复消耗或许愿值覆盖。
 - 对象 ID 必须保持 1 到 2,000,000 范围内连续；一致性检查发现 ID 缺口或越界会失败。
+- 悬赏撤销排查：`DELETE /api/bounties/{id}` 只允许发布人撤销 `active` 悬赏，成功应全额退回 `reward_diamonds` 并写入 `bounty_cancelled` 审计；`cancelled` 记录仍计入当天发布次数，已提交悬赏不能退款。
 - 并发相同合成只允许一次 LLM 生成；SQLite 提交成功后才刷新内存配方缓存。
 - 手动同步只在 `page=1` 计数，每日限 2 次；分页同步能覆盖大对象库。
 
@@ -403,7 +432,7 @@ PY
 ## 常见问题
 
 - 前端登录后没有对象：确认后端 `HEROCRAFT_DATABASE_URL` 指向同一个 SQLite 文件，并检查浏览器是否允许 localhost cookie。
-- 真实 LLM 没有生效：确认 `DEEPSEEK_API_KEY` 已设置，且 `HEROCRAFT_LLM_MOCK=false`。
+- 真实 LLM 没有生效：确认 `HEROCRAFT_LLM_MOCK=false`，再从管理员 `GET /api/admin/llm-provider` 核对当前供应商、实际模型、调用参数与 `configured`。DeepSeek 需要 `DEEPSEEK_API_KEY`；Qwen 至少需要完整的 `HEROCRAFT_QWEN_CHAT_COMPLETIONS_URL`，若上游要求认证再配置 `HEROCRAFT_QWEN_API_KEY`；智谱需要 `HEROCRAFT_ZHIPU_API_KEY` 和完整的 `HEROCRAFT_ZHIPU_CHAT_COMPLETIONS_URL`。切换失败先查 `switch_llm_provider` / `update_llm_provider_profile` 审计和 `llm_token_usage_records.provider/model/error_message`。调用参数保存后只影响新请求，不能设置 `model`、`messages`、`response_format`、`stream`。
 - `hcback` 重启后立即消失并报其他项目 venv 路径或 `ModuleNotFoundError`：使用新版 `./update_service.sh -b`，脚本会忽略调用终端已激活的 venv并固定后端解释器；需要覆盖时设置 `HEROCRAFT_BACKEND_PYTHON=/path/to/python`。当前配方缓存约 57 万条，启动约需 25 秒，在脚本健康检查成功前不要按端口暂未监听判断失败。
 - 战斗匹配失败：至少需要另一个玩家保存同模式阵容。
 - 后台指标为空：先执行一次合成、战斗或刷新接口；当前指标为单进程内存快照，重启后会重新计数。
@@ -414,4 +443,5 @@ PY
 - 大量对象详情请求后出现 `QueuePool limit`：新版会在鉴权后立即结束只读事务，并对 `GET /objects/{id}` 设置全局并发和玩家级 1 QPS 保护；先确认 36025 已重启到新代码，再从 `http.rate_limited.object_detail.*` 指标判断是瞬时并发还是持续高频。默认阈值由 `HEROCRAFT_OBJECT_DETAIL_MAX_CONCURRENT=16`、`HEROCRAFT_OBJECT_DETAIL_RATE_LIMIT=1` 和 `HEROCRAFT_OBJECT_DETAIL_RATE_WINDOW_SECONDS=1` 控制。限流 429 只计指标、不逐条写请求日志；生产 `screen` 启动关闭重复的 Uvicorn access log。数据库池超时只记录一条简短结构化错误并返回 503，不应再为同一请求输出重复 traceback。
 - 手机端合成长期停在“合成中”：先聚合后端 `path=/api/craft` 的 `duration_ms`，再检查 Nginx `/api/craft` 的 499；499 表示客户端在服务端返回前断开。前端 v5 会在 75 秒解除等待并自动对账，正常成功响应只增量写一个对象，不再在按钮锁定期间重写整个对象库或等待 `/auth/me`。若仍集中出现，继续核对 CDN/移动 WebView 的连接时限和 LLM 三次尝试耗时。
 - 一致性检查报对象 ID 缺口：不要继续直接写入对象表，先确认是否有手工删除或异常导入，再用备份恢复或编写迁移修复引用关系。
+- 战斗图片长期停在“生成中”：先查 `battle_image.*` 与 `llm.battle_image_prompt.*` 指标和错误日志；正常失败会自动退款。若服务在生成期间重启，启动恢复会把遗留 pending 标记失败/ready 并退款。若一致性检查报告图片文件缺失，从与数据库同一时间点的 `data/battle_images` 备份恢复，不能只恢复数据库。
 - 合成生成返回 502：通常是 LLM 连续失败或超时；结构化校验失败的后续尝试会携带脱敏校验摘要，网络超时仍按原请求重试。该组合不会写入配方缓存，玩家可稍后重试。

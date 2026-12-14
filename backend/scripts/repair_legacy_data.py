@@ -35,6 +35,7 @@ from backend.app.services.battle import BACKGROUND_LEVELS, elo_delta, elo_score_
 from backend.app.services.bitmap import set_object  # noqa: E402
 from backend.app.services.craft import load_recipe_cache  # noqa: E402
 from backend.app.services.llm_usage import parse_llm_usage, record_llm_usage  # noqa: E402
+from backend.app.services.llm_providers import initialize_llm_provider, provider_config  # noqa: E402
 
 
 VALID_TYPES = {"element", "item", "equipment", "creature", "concept"}
@@ -174,7 +175,8 @@ def _deterministic_decision(obj: GameObject) -> RepairDecision:
 
 
 async def _llm_review(objects: list[GameObject], decisions: dict[int, RepairDecision]) -> dict[int, RepairDecision]:
-    if not settings.deepseek_api_key or settings.llm_mock:
+    provider = provider_config(config=settings)
+    if not provider.configured or settings.llm_mock:
         return decisions
     candidates = [
         obj
@@ -226,15 +228,16 @@ async def _llm_review(objects: list[GameObject], decisions: dict[int, RepairDeci
             usage = None
             async with httpx.AsyncClient(timeout=60) as client:
                 response = await client.post(
-                    f"{settings.deepseek_base_url.rstrip('/')}/chat/completions",
-                    headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
+                    provider.chat_completions_url,
+                    headers=provider.headers(),
                     json={
-                        "model": settings.llm_model,
+                        "model": provider.model,
                         "messages": [
                             {"role": "system", "content": "你是严格的 JSON 数据审计员。只返回严格 JSON；除字段名和枚举值外，所有自然语言必须使用简体中文。"},
                             {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
                         ],
                         "response_format": {"type": "json_object"},
+                        **provider.extra_body,
                     },
                 )
                 response.raise_for_status()
@@ -243,7 +246,8 @@ async def _llm_review(objects: list[GameObject], decisions: dict[int, RepairDeci
             content = response_payload["choices"][0]["message"]["content"]
             record_llm_usage(
                 feature="legacy_repair",
-                model=settings.llm_model,
+                provider=provider.name,
+                model=provider.model,
                 status="success",
                 source="script",
                 attempt=1,
@@ -255,7 +259,8 @@ async def _llm_review(objects: list[GameObject], decisions: dict[int, RepairDeci
         except Exception as exc:
             record_llm_usage(
                 feature="legacy_repair",
-                model=settings.llm_model,
+                provider=provider.name,
+                model=provider.model,
                 status="validation_error" if isinstance(exc, (KeyError, json.JSONDecodeError, ValueError)) else "error",
                 source="script",
                 attempt=1,
@@ -470,6 +475,7 @@ def _apply_decisions(db: Session, decisions: dict[int, RepairDecision]) -> dict[
 
 
 async def build_decisions(db: Session) -> dict[int, RepairDecision]:
+    initialize_llm_provider(db)
     objects = db.scalars(select(GameObject).order_by(GameObject.id.asc())).all()
     decisions = {obj.id: _deterministic_decision(obj) for obj in objects}
     return await _llm_review(objects, decisions)
@@ -491,7 +497,7 @@ def _write_report(path: Path, decisions: dict[int, RepairDecision], applied: boo
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "applied": applied,
         "database_url": settings.database_url,
-        "llm_review": bool(settings.deepseek_api_key and not settings.llm_mock),
+        "llm_review": bool(provider_config(config=settings).configured and not settings.llm_mock),
         "counts": {
             "keep": sum(1 for decision in decisions.values() if decision.action == "keep"),
             "update": sum(1 for decision in decisions.values() if decision.action == "update"),

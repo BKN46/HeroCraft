@@ -4,7 +4,6 @@ import asyncio
 import copy
 import json
 import logging
-import math
 import random
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
@@ -36,8 +35,20 @@ from .backgrounds import (
     infer_equipment_background,
     object_text,
 )
-from .llm import LLMBattleResult, LLMEquipmentEnrichmentResult, generate_equipment_enrichment, judge_battle
-from .llm_usage import current_request_id, total_tokens_for_request
+from .llm import (
+    LLMBattleResult,
+    LLMEquipmentEnrichmentResult,
+    generate_equipment_enrichment,
+    judge_battle,
+    llm_failure_public_message,
+)
+from .llm_providers import DEFAULT_DIAMONDS_PER_MILLION_TOKENS, provider_config
+from .llm_usage import (
+    current_request_id,
+    diamond_numerator_for_request,
+    total_tokens_for_request,
+    usage_records_count_for_request,
+)
 from .metrics import increment
 from .object_bans import ensure_object_not_banned
 from .player_objects import grant_discovery
@@ -50,7 +61,10 @@ TROPHY_NO_CANDIDATE = "no_candidate"
 NO_RANKED_OPPONENT_DETAIL = "暂时没有可对战的对象了，请稍后再看"
 NO_SCENE_OPPONENT_DETAIL = "暂时没有该场景的防守阵容"
 FRIEND_DIAMOND_CHALLENGE_MIN_BALANCE = 100
+# Kept as a compatibility alias for callers that imported the old billing constant.
 DIAMOND_CHALLENGE_TOKENS_PER_DIAMOND = 100
+DIAMOND_CHALLENGE_TOKENS_PER_MILLION = 1_000_000
+DIAMOND_CHALLENGE_DIAMONDS_PER_MILLION = DEFAULT_DIAMONDS_PER_MILLION_TOKENS
 DIAMOND_BATTLE_TOKEN_FEATURES = ("battle", "equipment_enrichment")
 FRIEND_DIAMOND_CHALLENGE_BILLED_ACTION = "friend_diamond_challenge_billed"
 ELO_FIELDS: dict[tuple[str, str], str] = {
@@ -160,10 +174,14 @@ def _timed_result_total_tokens(timed: Any) -> int:
     return max(0, int(getattr(usage, "total_tokens", 0) or 0))
 
 
-def _diamond_challenge_cost(total_tokens: int) -> int:
+def _diamond_challenge_cost(
+    total_tokens: int,
+    diamonds_per_million_tokens: int = DIAMOND_CHALLENGE_DIAMONDS_PER_MILLION,
+) -> int:
     if total_tokens <= 0:
         return 0
-    return math.ceil(total_tokens / DIAMOND_CHALLENGE_TOKENS_PER_DIAMOND)
+    numerator = total_tokens * max(0, diamonds_per_million_tokens)
+    return (numerator + DIAMOND_CHALLENGE_TOKENS_PER_MILLION - 1) // DIAMOND_CHALLENGE_TOKENS_PER_MILLION
 
 
 def _battle_request_total_tokens(db: Session, attacker_id: int, fallback_tokens: int) -> int:
@@ -175,6 +193,29 @@ def _battle_request_total_tokens(db: Session, attacker_id: int, fallback_tokens:
         features=DIAMOND_BATTLE_TOKEN_FEATURES,
     )
     return recorded_total or max(0, fallback_tokens)
+
+
+def _battle_request_diamond_cost(db: Session, attacker_id: int, fallback_tokens: int) -> int:
+    request_id = current_request_id()
+    recorded_count = usage_records_count_for_request(
+        db,
+        request_id=request_id,
+        user_id=attacker_id,
+        features=DIAMOND_BATTLE_TOKEN_FEATURES,
+    )
+    recorded_numerator = diamond_numerator_for_request(
+        db,
+        request_id=request_id,
+        user_id=attacker_id,
+        features=DIAMOND_BATTLE_TOKEN_FEATURES,
+    )
+    if recorded_count <= 0:
+        recorded_numerator = max(0, fallback_tokens) * provider_config().diamonds_per_million_tokens
+    if recorded_numerator <= 0:
+        return 0
+    return (
+        recorded_numerator + DIAMOND_CHALLENGE_TOKENS_PER_MILLION - 1
+    ) // DIAMOND_CHALLENGE_TOKENS_PER_MILLION
 
 
 def loadout_data_to_snapshot(
@@ -709,7 +750,10 @@ async def _enrich_battle_equipment_preflight(
             exc,
             equipment_ids=equipment_ids,
         )
-        raise HTTPException(status_code=502, detail="装备词条补齐暂时失败，请稍后重试") from exc
+        raise HTTPException(
+            status_code=502,
+            detail=llm_failure_public_message(exc, "装备词条补齐暂时失败，请稍后重试"),
+        ) from exc
     assert isinstance(timed.data, LLMEquipmentEnrichmentResult)
     try:
         fresh_equipment = load_equipment_for_enrichment(db, object_ids=equipment_ids, only_missing=False)
@@ -1035,7 +1079,10 @@ async def run_battle_transaction(
                         battle_type=battle_type,
                         background_pool=attacker_pool,
                     )
-                    raise HTTPException(status_code=502, detail="战斗判定暂时失败，请稍后重试") from exc
+                    raise HTTPException(
+                        status_code=502,
+                        detail=llm_failure_public_message(exc, "战斗判定暂时失败，请稍后重试"),
+                    ) from exc
 
                 attacker, defender, _attacker_loadout, _defender_loadout, current_pool, current_scene = _load_battle_participants(
                     db,
@@ -1051,7 +1098,7 @@ async def run_battle_transaction(
                     raise HTTPException(status_code=409, detail="阵容背景池已变化，请重试战斗")
                 fallback_llm_tokens += _timed_result_total_tokens(timed)
                 llm_total_tokens = _battle_request_total_tokens(db, attacker_id, fallback_llm_tokens) if use_diamonds else 0
-                diamond_cost = _diamond_challenge_cost(llm_total_tokens) if use_diamonds else 0
+                diamond_cost = _battle_request_diamond_cost(db, attacker_id, fallback_llm_tokens) if use_diamonds else 0
                 battle = _record_battle_result(
                     db,
                     attacker,

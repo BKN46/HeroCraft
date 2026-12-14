@@ -39,7 +39,7 @@ cd frontend && npm run build
 alembic -c backend/alembic.ini upgrade head
 ```
 
-LLM 默认使用 mock 模式。接入真实 DeepSeek 时，复制 `.env.example` 为 `.env`，填写 `DEEPSEEK_API_KEY` 并设置 `HEROCRAFT_LLM_MOCK=false`。
+LLM 默认使用 mock 模式。真实环境可同时配置 DeepSeek、自部署 Qwen 与智谱官方 GLM，管理员在后台切换当前供应商；密钥和服务地址只保存在服务端 `.env`。
 
 ## 文档入口
 

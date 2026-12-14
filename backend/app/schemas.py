@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 ObjectType = Literal["element", "item", "equipment", "creature", "concept"]
@@ -43,10 +43,8 @@ class UserPublic(BaseModel):
     sync_remaining_today: int
     stamina: int
     stamina_max: int
-    stamina_next_recovery_at: datetime | None = None
-    stamina_reserve: int
-    stamina_reserve_max: int
-    stamina_reserve_next_recovery_at: datetime | None = None
+    stamina_refresh_at: datetime
+    permanent_stamina: int
     diamonds: int
     wish_points: int
     object_storage_count: int
@@ -555,6 +553,11 @@ class BountySubmitResponse(BaseModel):
     diamonds: int
 
 
+class BountyCancelResponse(BaseModel):
+    bounty: BountyOut
+    diamonds: int
+
+
 class PlazaDisplayOut(BaseModel):
     id: int
     user_id: int
@@ -656,6 +659,35 @@ class BattleTrophyOut(BaseModel):
     reason: str | None = None
 
 
+BattleImageGenerationStatus = Literal["pending", "ready", "failed"]
+
+
+class BattleImageGenerationRequest(BaseModel):
+    request_token: str = Field(min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    style_prompt: str | None = Field(default=None, min_length=1, max_length=1000)
+
+    @field_validator("style_prompt", mode="before")
+    @classmethod
+    def normalize_style_prompt(cls, value: Any) -> Any:
+        return value.strip() if isinstance(value, str) else value
+
+
+class BattleImageGenerationOut(BaseModel):
+    status: BattleImageGenerationStatus
+    has_image: bool
+    image_url: str | None = None
+    image_version: int = 0
+    cost_diamonds: int = 500
+    last_error: str | None = None
+    pending_started_at: datetime | None = None
+    generated_at: datetime | None = None
+
+
+class BattleImageGenerationResponse(BaseModel):
+    image_generation: BattleImageGenerationOut
+    diamonds: int
+
+
 class BattleOut(BaseModel):
     id: int
     mode: BattleMode
@@ -684,6 +716,7 @@ class BattleOut(BaseModel):
     defender_snapshot: dict | None = None
     trophy: BattleTrophyOut
     wish_points_awarded: int = 0
+    image_generation: BattleImageGenerationOut | None = None
     created_at: datetime
 
 
@@ -857,6 +890,7 @@ class RedeemResponse(BaseModel):
     reward_diamonds: int
     diamonds: int
     stamina: int
+    permanent_stamina: int
     battle_chances: int
 
 
@@ -1016,10 +1050,8 @@ class AdminPlayerOut(BaseModel):
     battle_chances: int
     stamina: int
     stamina_max: int
-    stamina_next_recovery_at: datetime | None = None
-    stamina_reserve: int
-    stamina_reserve_max: int
-    stamina_reserve_next_recovery_at: datetime | None = None
+    stamina_refresh_at: datetime
+    permanent_stamina: int
     diamonds: int
     wish_points: int
     discovered_count: int
@@ -1078,7 +1110,13 @@ class AdminGrantObjectResponse(BaseModel):
 
 class WalletExchangeRequest(BaseModel):
     target: Literal["stamina", "battle_chance", "plaza_craft", "object_storage"]
-    amount: int = Field(ge=1, le=1000)
+    amount: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def keep_non_stamina_request_limit(self):
+        if self.target != "stamina" and self.amount > 1000:
+            raise ValueError("non-stamina exchange amount must not exceed 1000")
+        return self
 
 
 class WalletExchangeResponse(BaseModel):
@@ -1088,10 +1126,8 @@ class WalletExchangeResponse(BaseModel):
     diamonds: int
     stamina: int
     stamina_max: int
-    stamina_next_recovery_at: datetime | None = None
-    stamina_reserve: int
-    stamina_reserve_max: int
-    stamina_reserve_next_recovery_at: datetime | None = None
+    stamina_refresh_at: datetime
+    permanent_stamina: int
     battle_chances: int
     object_storage_count: int
     object_storage_limit: int
@@ -1168,6 +1204,7 @@ class AdminLlmTokenUsageOut(BaseModel):
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
+    diamonds_per_million_tokens: int
     raw_usage: dict[str, Any] | None = None
     latency_ms: int | None
     error_type: str | None
@@ -1181,3 +1218,33 @@ class AdminLlmTokenUsageListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+LLMProviderName = Literal["deepseek", "qwen", "zhipu"]
+
+
+class AdminLlmProviderOption(BaseModel):
+    name: LLMProviderName
+    label: str
+    model: str
+    configured: bool
+    available: bool
+    request_parameters: dict[str, Any] = Field(default_factory=dict)
+    diamonds_per_million_tokens: int = Field(ge=0, le=1_000_000)
+    updated_at: datetime | None = None
+
+
+class AdminLlmProviderSettingsResponse(BaseModel):
+    active_provider: LLMProviderName
+    options: list[AdminLlmProviderOption]
+    updated_at: datetime | None = None
+
+
+class AdminLlmProviderUpdateRequest(BaseModel):
+    provider: LLMProviderName
+
+
+class AdminLlmProviderProfileUpdateRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=120)
+    request_parameters: dict[str, Any] = Field(default_factory=dict)
+    diamonds_per_million_tokens: int = Field(ge=0, le=1_000_000)

@@ -19,6 +19,8 @@ sys.path.insert(0, str(ROOT_DIR))
 db_path = Path(tempfile.gettempdir()) / f"herocraft-test-{uuid.uuid4().hex}.db"
 os.environ["HEROCRAFT_DATABASE_URL"] = f"sqlite:///{db_path}"
 os.environ["HEROCRAFT_LLM_MOCK"] = "true"
+os.environ["HEROCRAFT_BATTLE_IMAGE_MOCK"] = "true"
+os.environ["HEROCRAFT_BATTLE_IMAGE_STORAGE_DIR"] = str(Path(tempfile.gettempdir()) / f"herocraft-battle-images-{uuid.uuid4().hex}")
 
 from fastapi import HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -26,7 +28,7 @@ from sqlalchemy import func, inspect, select  # noqa: E402
 
 from backend.app.db import Base, SessionLocal, engine  # noqa: E402
 from backend.app.main import app  # noqa: E402
-from backend.app.models import AdminAudit, Battle, Bounty, BountyClaim, BountyTempMaterial, BountyTempMaterialUse, CustomBattleScene, DailyContest, DailyContestSubmission, Friendship, GameObject, LeaderboardCache, LLMTokenUsageRecord, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerBitmap, PlayerDiscovery, PlayerObjectPreference, PlazaCraftPurchase, PlazaCraftUse, PlazaDisplay, Recipe, SceneLeaderboardCache, Season, SpeedrunChallengeSetting, SpeedrunRecord, User  # noqa: E402
+from backend.app.models import AdminAudit, Battle, BattleImageGeneration, Bounty, BountyClaim, BountyTempMaterial, BountyTempMaterialUse, CustomBattleScene, DailyContest, DailyContestSubmission, Friendship, GameObject, LeaderboardCache, LLMProviderProfile, LLMProviderSetting, LLMTokenUsageRecord, Loadout, ObjectCategory, ObjectCategoryAssignment, PlayerBitmap, PlayerDiscovery, PlayerObjectPreference, PlazaCraftPurchase, PlazaCraftUse, PlazaDisplay, Recipe, SceneLeaderboardCache, Season, SpeedrunChallengeSetting, SpeedrunRecord, User  # noqa: E402
 from backend.app.services import battle as battle_service, craft as craft_service, equipment_enrichment as equipment_enrichment_service, object_catalog, player_objects  # noqa: E402
 from backend.app.services import daily_contest as daily_contest_service  # noqa: E402
 from backend.app.routers import plaza as plaza_router  # noqa: E402
@@ -35,7 +37,7 @@ from backend.app.services.consistency import combined_consistency_report  # noqa
 from backend.app.services.craft import load_recipe_cache, recipe_cache_key, recipe_cache_snapshot  # noqa: E402
 from backend.app.services.easter_eggs import EASTER_EGG_SOURCE, EASTER_EGG_UNOPENED_REASON  # noqa: E402
 from backend.app.services.economy import STAMINA_MAX  # noqa: E402
-from backend.app.services.llm import DailyContestJudgmentValidationError, LLMBattleResult, LLMCustomSceneReviewResult, LLMDailyContestJudgment, LLMDailyContestTheme, LLMEquipmentEnrichmentResult, LLMObjectCategoryResult, LLMObjectResult, LLMWishResult, TimedResult  # noqa: E402
+from backend.app.services.llm import DailyContestJudgmentValidationError, LLMBattleResult, LLMCustomSceneReviewResult, LLMDailyContestJudgment, LLMDailyContestTheme, LLMEquipmentEnrichmentResult, LLMObjectCategoryResult, LLMObjectResult, LLMProviderBusyError, LLMWishResult, TimedResult  # noqa: E402
 from backend.app.services.llm_usage import LLMTokenUsage, record_llm_usage  # noqa: E402
 from backend.app.services.metrics import snapshot as metrics_snapshot  # noqa: E402
 from backend.app.services.player_objects import PLAYER_OBJECT_STORAGE_LIMIT  # noqa: E402
@@ -333,6 +335,7 @@ def test_register_grants_initial_objects_and_craft_cache_is_orderless():
         cookies = _register(client, "craft-user", "合成玩家")
         before = client.get("/api/auth/me", cookies=cookies).json()["user"]
         assert before["stamina"] == STAMINA_MAX
+        assert before["permanent_stamina"] == 100
         assert before["diamonds"] == 0
         names = {item["name"] for item in _objects(client, cookies)}
         assert {"水", "火", "土", "风"}.issubset(names)
@@ -376,6 +379,7 @@ def test_reset_objects_restores_initial_library_and_preserves_account_resources(
             user = db.scalar(select(User).where(User.login == "reset-objects-player"))
             assert user is not None
             user.stamina = 17
+            user.permanent_stamina = 123
             user.stamina_updated_at = datetime.now(timezone.utc)
             user.battle_chances = 3
             user.battle_chances_date = date.today()
@@ -406,6 +410,7 @@ def test_reset_objects_restores_initial_library_and_preserves_account_resources(
         assert reset.status_code == 200, reset.text
         reset_user = reset.json()["user"]
         assert reset_user["stamina"] == 17
+        assert reset_user["permanent_stamina"] == 123
         assert reset_user["battle_chances"] == 3
         assert "solo_elo" not in reset_user
         assert "team_elo" not in reset_user
@@ -1692,6 +1697,22 @@ def test_wallet_exchange_can_buy_extra_plaza_craft_chances_with_daily_doubling_c
             assert purchased == 4
 
 
+def test_stamina_wallet_purchase_has_no_upper_limit():
+    with TestClient(app) as client:
+        cookies = _register(client, "unlimited-stamina-user", "无限永久体力玩家")
+        _set_diamonds("unlimited-stamina-user", 200_000)
+
+        response = client.post(
+            "/api/wallet/exchange",
+            json={"target": "stamina", "amount": 1001},
+            cookies=cookies,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["cost_diamonds"] == 100_100
+        assert response.json()["permanent_stamina"] == 1_101
+        assert response.json()["diamonds"] == 99_900
+
+
 def test_wallet_exchange_can_buy_object_storage_capacity_and_extend_craft_limit(monkeypatch):
     monkeypatch.setattr("backend.app.services.player_objects.PLAYER_OBJECT_STORAGE_LIMIT", 4)
     with TestClient(app) as client:
@@ -1734,9 +1755,14 @@ def test_wallet_exchange_can_buy_object_storage_capacity_and_extend_craft_limit(
         assert after["object_storage_count"] == 5
         assert after["object_storage_limit"] == 104
 
+        over_limit_amount = (
+            (player_objects.PLAYER_OBJECT_STORAGE_MAX_LIMIT - after["object_storage_limit"])
+            // player_objects.OBJECT_STORAGE_PURCHASE_UNIT
+            + 1
+        )
         too_much = client.post(
             "/api/wallet/exchange",
-            json={"target": "object_storage", "amount": 50},
+            json={"target": "object_storage", "amount": over_limit_amount},
             cookies=cookies,
         )
         assert too_much.status_code == 400
@@ -1792,6 +1818,9 @@ def test_bounty_create_submit_and_temp_material_success_consumption(monkeypatch)
         assert submitted.status_code == 200, submitted.text
         assert submitted.json()["payout_diamonds"] == 400
         assert submitted.json()["diamonds"] == 400
+
+        claimed_cancel = client.delete(f"/api/bounties/{bounty['id']}", cookies=publisher)
+        assert claimed_cancel.status_code == 409, claimed_cancel.text
 
         repeated = client.post(f"/api/bounties/{bounty['id']}/submit", json={"object_id": target_id}, cookies=hunter)
         assert repeated.status_code == 409
@@ -1907,6 +1936,50 @@ def test_bounty_validation_does_not_spend_diamonds():
         )
         assert expensive.status_code == 400
         assert client.get("/api/auth/me", cookies=cookies).json()["user"]["diamonds"] == 150
+
+
+def test_bounty_publisher_can_cancel_active_bounty_and_receive_refund():
+    label = _unique_label()
+    publisher_login = f"bounty-cancel-publisher-{label}"
+    other_login = f"bounty-cancel-other-{label}"
+    with TestClient(app) as client:
+        publisher = _register(client, publisher_login, f"撤销发布者{label}")
+        other = _register(client, other_login, f"撤销旁观者{label}")
+        _set_diamonds(publisher_login, 800)
+
+        created = client.post(
+            "/api/bounties",
+            json={"target_names": [f"撤销目标{label}"], "reward_diamonds": 500},
+            cookies=publisher,
+        )
+        assert created.status_code == 200, created.text
+        bounty_id = created.json()["id"]
+        assert _current_user(client, publisher)["diamonds"] == 300
+
+        forbidden = client.delete(f"/api/bounties/{bounty_id}", cookies=other)
+        assert forbidden.status_code == 403, forbidden.text
+        assert _current_user(client, publisher)["diamonds"] == 300
+
+        cancelled = client.delete(f"/api/bounties/{bounty_id}", cookies=publisher)
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["bounty"]["status"] == "cancelled"
+        assert cancelled.json()["diamonds"] == 800
+        assert _current_user(client, publisher)["diamonds"] == 800
+        assert client.get("/api/bounties", cookies=other).json()["total"] == 0
+        status = client.get("/api/bounties/status", cookies=publisher).json()
+        assert status["published_today"] == 1
+        assert status["remaining_today"] == 0
+        history = client.get("/api/bounties/mine", cookies=publisher).json()["published"]
+        assert history["total"] == 1
+        assert history["items"][0]["status"] == "cancelled"
+        with SessionLocal() as db:
+            audit = db.scalar(select(AdminAudit).where(AdminAudit.action == "bounty_cancelled").order_by(AdminAudit.id.desc()))
+            assert audit is not None
+            assert audit.target == f"bounty:{bounty_id}"
+            assert json.loads(audit.detail_json)["refund_diamonds"] == 500
+
+        repeated = client.delete(f"/api/bounties/{bounty_id}", cookies=publisher)
+        assert repeated.status_code == 409, repeated.text
 
 
 def test_plaza_read_api_is_player_rate_limited(monkeypatch):
@@ -2419,6 +2492,7 @@ def test_craft_requires_stamina_for_success():
             user = db.get(User, user_id)
             assert user is not None
             user.stamina = 0
+            user.permanent_stamina = 0
             db.commit()
 
         response = client.post("/api/craft", json={"ingredient_ids": [water["id"], fire["id"]]}, cookies=cookies)
@@ -2426,17 +2500,17 @@ def test_craft_requires_stamina_for_success():
         assert response.json()["detail"] == "体力不足"
 
 
-def test_craft_uses_stamina_reserve_before_normal_stamina(monkeypatch):
+def test_craft_uses_daily_stamina_before_permanent_stamina(monkeypatch):
     async def fake_generate(_a, _b, _operation="add", **_kwargs):
         return TimedResult(
             data=LLMObjectResult(
                 success=True,
-                name=f"储备合成产物{_unique_label()}",
+                name=f"永久体力合成产物{_unique_label()}",
                 emoji="✨",
                 type="item",
-                description="体力储备测试产物",
+                description="每日免费体力优先测试产物",
                 basis_category="现实机制",
-                basis_note="验证休息储备优先用于成功合成。",
+                basis_note="验证每日免费体力优先用于成功合成。",
             ),
             raw="{}",
             latency_ms=5,
@@ -2444,7 +2518,7 @@ def test_craft_uses_stamina_reserve_before_normal_stamina(monkeypatch):
 
     monkeypatch.setattr(craft_service, "generate_craft_result", fake_generate)
     with TestClient(app) as client:
-        cookies = _register(client, "stamina-reserve-craft-user", "储备合成玩家")
+        cookies = _register(client, "stamina-permanent-craft-user", "永久体力合成玩家")
         water = _object_named(client, cookies, "水")
         fire = _object_named(client, cookies, "火")
         user_id = client.get("/api/auth/me", cookies=cookies).json()["user"]["id"]
@@ -2452,15 +2526,15 @@ def test_craft_uses_stamina_reserve_before_normal_stamina(monkeypatch):
             user = db.get(User, user_id)
             assert user is not None
             user.stamina = 5
-            user.stamina_reserve = 1
+            user.permanent_stamina = 100
             db.commit()
 
         response = client.post("/api/craft", json={"ingredient_ids": [water["id"], fire["id"]]}, cookies=cookies)
         assert response.status_code == 200, response.text
         assert response.json()["success"] is True
         after = client.get("/api/auth/me", cookies=cookies).json()["user"]
-        assert after["stamina"] == 5
-        assert after["stamina_reserve"] == 0
+        assert after["stamina"] == 4
+        assert after["permanent_stamina"] == 100
 
 
 def test_concurrent_same_craft_combination_calls_llm_once(monkeypatch):
@@ -2644,6 +2718,122 @@ def test_craft_llm_failure_returns_clear_error_without_recipe(monkeypatch, caplo
                 select(Recipe).where(Recipe.operation == "add", Recipe.ingredient_a_id == pair[0], Recipe.ingredient_b_id == pair[1])
             )
         assert recipe is None
+
+
+def test_craft_llm_429_returns_ai_engine_busy_message(monkeypatch):
+    async def fail_busy(_a, _b, _operation="add", **_kwargs):
+        raise LLMProviderBusyError("upstream returned 429")
+
+    with TestClient(app) as client:
+        cookies = _register(client, "craft-busy-user", "合成繁忙玩家")
+        water = _object_named(client, cookies, "水")
+        wind = _object_named(client, cookies, "风")
+        monkeypatch.setattr(craft_service, "generate_craft_result", fail_busy)
+
+        response = client.post(
+            "/api/craft",
+            json={"ingredient_ids": [water["id"], wind["id"]]},
+            cookies=cookies,
+        )
+        assert response.status_code == 502, response.text
+        assert response.json()["detail"] == "当前AI引擎忙，请稍后再试"
+
+
+def test_craft_llm_failure_does_not_spend_stamina_or_plaza_attempt(monkeypatch):
+    async def fail_generate(_a, _b, _operation="add", **_kwargs):
+        raise RuntimeError("mock plaza craft timeout")
+
+    monkeypatch.setattr(craft_service, "generate_craft_result", fail_generate)
+    with TestClient(app) as client:
+        alice = _register(client, "plaza-llm-fail-alice", "广场失败玩家")
+        bob = _register(client, "plaza-llm-fail-bob", "广场展示玩家")
+        alice_object_id = _grant_extra_objects("plaza-llm-fail-alice", 296, "广场失败材料")[0]
+        bob_object_id = _grant_extra_objects("plaza-llm-fail-bob", 296, "广场展示材料")[0]
+        display = client.put("/api/plaza/display", json={"object_id": bob_object_id}, cookies=bob)
+        assert display.status_code == 200, display.text
+        display_id = display.json()["my_display"]["id"]
+        key = craft_service.recipe_cache_key("add", alice_object_id, bob_object_id)
+        craft_service.recipe_cache.pop(key, None)
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "plaza-llm-fail-alice"))
+            assert user is not None
+            stamina_before = user.stamina
+            permanent_before = user.permanent_stamina
+            db.query(Recipe).filter(
+                Recipe.operation == key[0], Recipe.ingredient_a_id == key[1], Recipe.ingredient_b_id == key[2]
+            ).delete()
+            db.commit()
+
+        response = client.post(
+            "/api/craft",
+            json={
+                "ingredient_sources": [
+                    {"object_id": alice_object_id, "source": "owned"},
+                    {"object_id": bob_object_id, "source": "plaza", "plaza_display_id": display_id},
+                ]
+            },
+            cookies=alice,
+        )
+        assert response.status_code == 502, response.text
+        assert client.get("/api/plaza/status", cookies=alice).json()["used_today"] == 0
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "plaza-llm-fail-alice"))
+            assert user is not None
+            assert user.stamina == stamina_before
+            assert user.permanent_stamina == permanent_before
+            use = db.scalar(select(PlazaCraftUse).where(PlazaCraftUse.user_id == user.id).order_by(PlazaCraftUse.id.desc()))
+            assert use is not None
+            assert use.result_status == "llm_error"
+
+
+def test_craft_generation_timeout_does_not_write_recipe_or_spend_stamina(monkeypatch):
+    async def slow_generate(_a, _b, _operation="add", **_kwargs):
+        await asyncio.sleep(0.05)
+        raise AssertionError("timed-out generation must be cancelled")
+
+    monkeypatch.setattr(craft_service, "CRAFT_GENERATION_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(craft_service, "generate_craft_result", slow_generate)
+    with TestClient(app) as client:
+        cookies = _register(client, "craft-timeout-no-charge", "合成超时不扣费")
+        water = _object_named(client, cookies, "水")
+        wind = _object_named(client, cookies, "风")
+        key = craft_service.recipe_cache_key("add", water["id"], wind["id"])
+        craft_service.recipe_cache.pop(key, None)
+        with SessionLocal() as db:
+            db.query(Recipe).filter(
+                Recipe.operation == key[0],
+                Recipe.ingredient_a_id == key[1],
+                Recipe.ingredient_b_id == key[2],
+            ).delete()
+            user = db.scalar(select(User).where(User.login == "craft-timeout-no-charge"))
+            assert user is not None
+            stamina_before = user.stamina
+            permanent_before = user.permanent_stamina
+            diamonds_before = user.diamonds
+            db.commit()
+
+        response = client.post(
+            "/api/craft",
+            json={"ingredient_ids": [water["id"], wind["id"]]},
+            cookies=cookies,
+        )
+        assert response.status_code == 504, response.text
+        assert response.json()["detail"] == "AI调用超时，本次不扣费，请稍后再试"
+
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "craft-timeout-no-charge"))
+            assert user is not None
+            assert user.stamina == stamina_before
+            assert user.permanent_stamina == permanent_before
+            assert user.diamonds == diamonds_before
+            recipe = db.scalar(
+                select(Recipe).where(
+                    Recipe.operation == key[0],
+                    Recipe.ingredient_a_id == key[1],
+                    Recipe.ingredient_b_id == key[2],
+                )
+            )
+            assert recipe is None
 
 
 def test_craft_same_object_does_not_fail_when_releasing_connection(monkeypatch):
@@ -3383,6 +3573,26 @@ def test_battle_llm_failure_rolls_back_chance(monkeypatch):
         assert client.get("/api/battles/mine", cookies=alice).json() == []
 
 
+def test_battle_llm_429_returns_ai_engine_busy_message(monkeypatch):
+    async def fail_busy(*_args, **_kwargs):
+        raise LLMProviderBusyError("upstream returned 429")
+
+    with TestClient(app) as client:
+        alice = _register(client, "busy-battle-alice", "战斗繁忙甲")
+        bob = _register(client, "busy-battle-bob", "战斗繁忙乙")
+        _prepare_solo_loadout(client, alice)
+        _prepare_solo_loadout(client, bob)
+        monkeypatch.setattr(battle_service, "judge_battle", fail_busy)
+
+        response = client.post(
+            "/api/battles/match",
+            json={"mode": "solo", "scene_id": "casual"},
+            cookies=alice,
+        )
+        assert response.status_code == 502, response.text
+        assert response.json()["detail"] == "当前AI引擎忙，请稍后再试"
+
+
 def test_battle_rejects_missing_loadout_and_no_chances():
     with TestClient(app) as client:
         no_loadout = _register(client, "no-loadout-player", "无阵容玩家")
@@ -3740,7 +3950,10 @@ def test_redemption_code_management_and_redeem_failures():
             json={"target": "stamina", "amount": 1},
             cookies=player,
         )
-        assert stamina_purchase.status_code == 400
+        assert stamina_purchase.status_code == 200, stamina_purchase.text
+        assert stamina_purchase.json()["cost_diamonds"] == 100
+        assert stamina_purchase.json()["stamina"] == STAMINA_MAX
+        assert stamina_purchase.json()["permanent_stamina"] == 101
         with SessionLocal() as db:
             user = db.scalar(select(User).where(User.login == "redeem-player"))
             assert user is not None
@@ -3752,9 +3965,9 @@ def test_redemption_code_management_and_redeem_failures():
             cookies=player,
         )
         assert stamina_purchase.status_code == 200, stamina_purchase.text
-        assert stamina_purchase.json()["stamina"] == STAMINA_MAX
-        assert stamina_purchase.json()["stamina_reserve"] == 0
-        assert stamina_purchase.json()["diamonds"] == 3800
+        assert stamina_purchase.json()["stamina"] == STAMINA_MAX - 2
+        assert stamina_purchase.json()["permanent_stamina"] == 103
+        assert stamina_purchase.json()["diamonds"] == 3700
 
         chance_purchase = client.post(
             "/api/wallet/exchange",
@@ -3762,7 +3975,7 @@ def test_redemption_code_management_and_redeem_failures():
             cookies=player,
         )
         assert chance_purchase.status_code == 200, chance_purchase.text
-        assert chance_purchase.json()["diamonds"] == 2800
+        assert chance_purchase.json()["diamonds"] == 2700
         assert chance_purchase.json()["battle_chances"] == before_redeem["battle_chances"] + 1
         repeated = client.post("/api/codes/redeem", json={"code": active_code}, cookies=player)
         assert repeated.status_code == 409
@@ -3924,6 +4137,174 @@ def test_friend_challenge_consumes_only_attacker_chance_and_battle_detail_is_pri
         assert read.status_code == 200, read.text
 
 
+def test_battle_image_generation_is_paid_private_idempotent_and_replaceable():
+    label = _unique_label()
+    owner_login = f"battle-image-owner-{label}"
+    opponent_login = f"battle-image-opponent-{label}"
+    with TestClient(app) as client:
+        owner = _register(client, owner_login, f"画师甲{label}")
+        opponent = _register(client, opponent_login, f"画师乙{label}")
+        stranger = _register(client, f"battle-image-stranger-{label}", f"看客{label}")
+        _set_diamonds(owner_login, 1_500)
+        _record_battle(owner_login, opponent_login, "solo", owner_login)
+        battle = client.get("/api/battles/mine", cookies=owner).json()[0]
+        battle_id = battle["id"]
+        assert battle["image_generation"] is None
+
+        blank_style = client.post(
+            f"/api/battles/{battle_id}/image-generation",
+            json={"request_token": f"blank-style-{label}", "style_prompt": "   "},
+            cookies=owner,
+        )
+        assert blank_style.status_code == 422
+        long_style = client.post(
+            f"/api/battles/{battle_id}/image-generation",
+            json={"request_token": f"long-style-{label}", "style_prompt": "风" * 1001},
+            cookies=owner,
+        )
+        assert long_style.status_code == 422
+        assert _current_user(client, owner)["diamonds"] == 1_500
+
+        denied = client.post(
+            f"/api/battles/{battle_id}/image-generation",
+            json={"request_token": f"stranger-{label}"},
+            cookies=stranger,
+        )
+        assert denied.status_code == 404
+
+        first_token = f"battle-image-first-{label}"
+        first_style = "写实照片风格，真实材质和自然光影。"
+        generated = client.post(
+            f"/api/battles/{battle_id}/image-generation",
+            json={"request_token": first_token, "style_prompt": first_style},
+            cookies=owner,
+        )
+        assert generated.status_code == 202, generated.text
+        assert generated.json()["image_generation"]["status"] == "pending"
+        assert generated.json()["diamonds"] == 1_000
+
+        ready = client.get(f"/api/battles/{battle_id}/image-generation", cookies=owner)
+        assert ready.status_code == 200, ready.text
+        ready_body = ready.json()
+        assert ready_body["image_generation"]["status"] == "ready"
+        assert ready_body["image_generation"]["has_image"] is True
+        assert ready_body["image_generation"]["image_version"] == 1
+        assert ready_body["diamonds"] == 1_000
+        image_url = ready_body["image_generation"]["image_url"]
+        image = client.get(image_url, cookies=owner)
+        assert image.status_code == 200
+        assert image.headers["content-type"] == "image/webp"
+        assert image.headers["cache-control"] == "private, max-age=31536000, immutable"
+        assert client.get(image_url, cookies=opponent).status_code == 404
+
+        duplicate = client.post(
+            f"/api/battles/{battle_id}/image-generation",
+            json={"request_token": first_token, "style_prompt": "不应覆盖第一次提交"},
+            cookies=owner,
+        )
+        assert duplicate.status_code == 202
+        assert duplicate.json()["image_generation"]["status"] == "ready"
+        assert _current_user(client, owner)["diamonds"] == 1_000
+        with SessionLocal() as db:
+            row = db.scalar(select(BattleImageGeneration).where(BattleImageGeneration.battle_id == battle_id))
+            assert row is not None
+            assert row.style_prompt == first_style
+
+        repaint_style = "美式超级英雄漫画风格，粗犷墨线和网点阴影。"
+        repainted = client.post(
+            f"/api/battles/{battle_id}/image-generation",
+            json={"request_token": f"battle-image-repaint-{label}", "style_prompt": repaint_style},
+            cookies=owner,
+        )
+        assert repainted.status_code == 202, repainted.text
+        repainted_status = client.get(f"/api/battles/{battle_id}/image-generation", cookies=owner).json()
+        assert repainted_status["image_generation"]["status"] == "ready"
+        assert repainted_status["image_generation"]["image_version"] == 2
+        assert repainted_status["image_generation"]["image_url"] != image_url
+        assert repainted_status["diamonds"] == 500
+        assert client.get(image_url, cookies=owner).status_code == 404
+
+        _set_diamonds(owner_login, 499)
+        insufficient = client.post(
+            f"/api/battles/{battle_id}/image-generation",
+            json={"request_token": f"battle-image-poor-{label}"},
+            cookies=owner,
+        )
+        assert insufficient.status_code == 400
+
+        with SessionLocal() as db:
+            row = db.scalar(
+                select(BattleImageGeneration).where(
+                    BattleImageGeneration.battle_id == battle_id,
+                    BattleImageGeneration.user_id == _current_user(client, owner)["id"],
+                )
+            )
+            assert row is not None
+            assert row.image_version == 2
+            assert row.charge_reserved is False
+            assert row.style_prompt == repaint_style
+            assert db.scalar(
+                select(func.count(AdminAudit.id)).where(AdminAudit.action == "battle_image_generation_success")
+            ) >= 2
+
+
+def test_battle_image_failure_refunds_and_preserves_existing_image(monkeypatch):
+    from backend.app.services import battle_images as battle_image_service
+
+    label = _unique_label()
+    owner_login = f"battle-image-refund-{label}"
+    opponent_login = f"battle-image-refund-opponent-{label}"
+    with TestClient(app) as client:
+        owner = _register(client, owner_login, f"退款画师{label}")
+        _register(client, opponent_login, f"退款对手{label}")
+        _set_diamonds(owner_login, 1_000)
+        _record_battle(owner_login, opponent_login, "solo", owner_login)
+        battle_id = client.get("/api/battles/mine", cookies=owner).json()[0]["id"]
+
+        original_provider = battle_image_service.request_battle_image_bytes
+
+        def fail_provider(_prompt: str):
+            raise battle_image_service.BattleImageProviderError("图片服务测试失败，本次钻石已退回")
+
+        monkeypatch.setattr(battle_image_service, "request_battle_image_bytes", fail_provider)
+        initial_failure = client.post(
+            f"/api/battles/{battle_id}/image-generation",
+            json={"request_token": f"battle-image-initial-fail-{label}"},
+            cookies=owner,
+        )
+        assert initial_failure.status_code == 202
+        initial_status = client.get(f"/api/battles/{battle_id}/image-generation", cookies=owner).json()
+        assert initial_status["image_generation"]["status"] == "failed"
+        assert initial_status["image_generation"]["has_image"] is False
+        assert initial_status["diamonds"] == 1_000
+
+        monkeypatch.setattr(battle_image_service, "request_battle_image_bytes", original_provider)
+        first = client.post(
+            f"/api/battles/{battle_id}/image-generation",
+            json={"request_token": f"battle-image-ok-{label}"},
+            cookies=owner,
+        )
+        assert first.status_code == 202
+        original = client.get(f"/api/battles/{battle_id}/image-generation", cookies=owner).json()["image_generation"]
+        assert original["status"] == "ready"
+        assert _current_user(client, owner)["diamonds"] == 500
+
+        monkeypatch.setattr(battle_image_service, "request_battle_image_bytes", fail_provider)
+        failed = client.post(
+            f"/api/battles/{battle_id}/image-generation",
+            json={"request_token": f"battle-image-fail-{label}"},
+            cookies=owner,
+        )
+        assert failed.status_code == 202
+        status = client.get(f"/api/battles/{battle_id}/image-generation", cookies=owner).json()
+        assert status["image_generation"]["status"] == "ready"
+        assert status["image_generation"]["has_image"] is True
+        assert status["image_generation"]["image_url"] == original["image_url"]
+        assert "已退回" in status["image_generation"]["last_error"]
+        assert status["diamonds"] == 500
+        assert _current_user(client, owner)["diamonds"] == 500
+
+
 def test_friend_diamond_challenge_bills_request_tokens_and_allows_negative_balance(monkeypatch):
     async def token_judge(*_args, **kwargs):
         usage = LLMTokenUsage(
@@ -3973,18 +4354,18 @@ def test_friend_diamond_challenge_bills_request_tokens_and_allows_negative_balan
         assert battle["battle_type"] == "friend"
         assert battle["payment_method"] == "diamonds"
         assert battle["llm_total_tokens"] == 12_345
-        assert battle["diamond_cost"] == 124
+        assert battle["diamond_cost"] == 112
 
         after = _current_user(client, alice)
         assert after["battle_chances"] == before["battle_chances"]
-        assert after["diamonds"] == -24
+        assert after["diamonds"] == -12
 
         with SessionLocal() as db:
             row = db.get(Battle, battle["id"])
             assert row is not None
             assert row.payment_method == "diamonds"
             assert row.llm_total_tokens == 12_345
-            assert row.diamond_cost == 124
+            assert row.diamond_cost == 112
             audit = db.scalar(
                 select(AdminAudit)
                 .where(AdminAudit.action == battle_service.FRIEND_DIAMOND_CHALLENGE_BILLED_ACTION)
@@ -3996,9 +4377,9 @@ def test_friend_diamond_challenge_bills_request_tokens_and_allows_negative_balan
             assert detail["attacker_id"] == before["id"]
             assert detail["defender_id"] == bob_id
             assert detail["llm_total_tokens"] == 12_345
-            assert detail["diamond_cost"] == 124
+            assert detail["diamond_cost"] == 112
             assert detail["diamonds_before"] == 100
-            assert detail["diamonds_after"] == -24
+            assert detail["diamonds_after"] == -12
             assert detail["request_id"]
 
 
@@ -4356,6 +4737,20 @@ def test_wishing_lamp_failures_do_not_spend_points(monkeypatch):
         assert failed.status_code == 502, failed.text
         assert client.get("/api/auth/me", cookies=cookies).json()["user"]["wish_points"] == 200
 
+        async def fail_generate(*_args, **_kwargs):
+            raise RuntimeError("mock wish timeout")
+
+        timeout_cookies = _register(client, "wish-timeout-player", "超时许愿玩家")
+        with SessionLocal() as db:
+            user = db.scalar(select(User).where(User.login == "wish-timeout-player"))
+            assert user is not None
+            user.wish_points = 200
+            db.commit()
+        monkeypatch.setattr("backend.app.services.wishing_lamp.generate_wish_result", fail_generate)
+        timeout = client.post("/api/wishing-lamp/wish", json={"wish": "龙"}, cookies=timeout_cookies)
+        assert timeout.status_code == 502, timeout.text
+        assert client.get("/api/auth/me", cookies=timeout_cookies).json()["user"]["wish_points"] == 200
+
 
 def test_llm_token_usage_records_player_requests_and_admin_query():
     with TestClient(app) as client:
@@ -4435,6 +4830,116 @@ def test_llm_token_usage_records_player_requests_and_admin_query():
         usage_metrics = metrics.json()["llm_token_usage"]
         assert usage_metrics["total_tokens"] >= 0
         assert "craft" in usage_metrics["by_feature"]
+
+
+def test_admin_can_switch_persisted_llm_provider_and_players_cannot():
+    with TestClient(app) as client:
+        player = _register(client, f"provider-player-{_unique_label()}", f"模型玩家{_unique_label()}")
+        admin_login = f"provider-admin-{_unique_label()}"
+        admin = _register(client, admin_login, f"模型管理员{_unique_label()}")
+        _make_admin(admin_login)
+
+        denied = client.get("/api/admin/llm-provider", cookies=player)
+        assert denied.status_code == 403
+        denied_update = client.patch("/api/admin/llm-provider", json={"provider": "qwen"}, cookies=player)
+        assert denied_update.status_code == 403
+        denied_profile = client.patch(
+            "/api/admin/llm-provider/zhipu/profile",
+            json={
+                "model": "glm-5.3-flash",
+                "request_parameters": {},
+                "diamonds_per_million_tokens": 9000,
+            },
+            cookies=player,
+        )
+        assert denied_profile.status_code == 403
+
+        initial = client.get("/api/admin/llm-provider", cookies=admin)
+        assert initial.status_code == 200, initial.text
+        assert {item["name"] for item in initial.json()["options"]} == {"deepseek", "qwen", "zhipu"}
+        zhipu = next(item for item in initial.json()["options"] if item["name"] == "zhipu")
+        assert zhipu["label"] == "智谱 GLM"
+        assert zhipu["model"] == "glm-5.3-flash"
+        assert zhipu["configured"] is True
+        assert zhipu["request_parameters"] == {}
+        assert zhipu["diamonds_per_million_tokens"] == 9000
+
+        invalid_profile = client.patch(
+            "/api/admin/llm-provider/zhipu/profile",
+            json={
+                "model": "glm-5.3-flash",
+                "request_parameters": {"messages": []},
+                "diamonds_per_million_tokens": 12000,
+            },
+            cookies=admin,
+        )
+        assert invalid_profile.status_code == 400
+
+        updated_profile = client.patch(
+            "/api/admin/llm-provider/zhipu/profile",
+            json={
+                "model": "glm-admin-flash",
+                "request_parameters": {"temperature": 0.4},
+                "diamonds_per_million_tokens": 12000,
+            },
+            cookies=admin,
+        )
+        assert updated_profile.status_code == 200, updated_profile.text
+        updated_zhipu = next(item for item in updated_profile.json()["options"] if item["name"] == "zhipu")
+        assert updated_zhipu["model"] == "glm-admin-flash"
+        assert updated_zhipu["request_parameters"] == {"temperature": 0.4}
+        assert updated_zhipu["diamonds_per_million_tokens"] == 12000
+        assert updated_profile.json()["active_provider"] == "deepseek"
+
+        switched = client.patch("/api/admin/llm-provider", json={"provider": "qwen"}, cookies=admin)
+        assert switched.status_code == 200, switched.text
+        assert switched.json()["active_provider"] == "qwen"
+        assert next(item for item in switched.json()["options"] if item["name"] == "qwen")["model"] == "qwen38"
+
+        switched_zhipu = client.patch("/api/admin/llm-provider", json={"provider": "zhipu"}, cookies=admin)
+        assert switched_zhipu.status_code == 200, switched_zhipu.text
+        assert switched_zhipu.json()["active_provider"] == "zhipu"
+
+        persisted = client.get("/api/admin/llm-provider", cookies=admin)
+        assert persisted.json()["active_provider"] == "zhipu"
+        with SessionLocal() as db:
+            setting = db.get(LLMProviderSetting, "primary")
+            assert setting is not None
+            assert setting.provider == "zhipu"
+            audit = db.scalar(
+                select(AdminAudit)
+                .where(AdminAudit.action == "switch_llm_provider")
+                .order_by(AdminAudit.id.desc())
+            )
+            assert audit is not None
+            detail = json.loads(audit.detail_json)
+            assert detail["after"] == "zhipu"
+            profile = db.get(LLMProviderProfile, "zhipu")
+            assert profile is not None
+            assert profile.model == "glm-admin-flash"
+            profile_audit = db.scalar(
+                select(AdminAudit)
+                .where(AdminAudit.action == "update_llm_provider_profile")
+                .order_by(AdminAudit.id.desc())
+            )
+            assert profile_audit is not None
+            profile_detail = json.loads(profile_audit.detail_json)
+            assert profile_detail["after"]["diamonds_per_million_tokens"] == 12000
+            assert profile_detail["after"]["request_parameter_keys"] == ["temperature"]
+
+        restored = client.patch("/api/admin/llm-provider", json={"provider": "deepseek"}, cookies=admin)
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["active_provider"] == "deepseek"
+        reset_profile = client.patch(
+            "/api/admin/llm-provider/zhipu/profile",
+            json={
+                "model": "glm-5.3-flash",
+                "request_parameters": {},
+                "diamonds_per_million_tokens": 9000,
+            },
+            cookies=admin,
+        )
+        assert reset_profile.status_code == 200, reset_profile.text
 
 
 def test_admin_player_audit_and_consistency_reports():

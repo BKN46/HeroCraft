@@ -10,6 +10,7 @@ from sqlalchemy import case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
+from ..config import settings
 from ..db import db_pool_snapshot, get_db, release_connection
 from ..models import (
     AdminAudit,
@@ -17,6 +18,8 @@ from ..models import (
     Friendship,
     GameObject,
     LLMTokenUsageRecord,
+    LLMProviderProfile,
+    LLMProviderSetting,
     PlayerDiscovery,
     PlazaDisplay,
     Recipe,
@@ -37,6 +40,10 @@ from ..schemas import (
     AdminMetricsResponse,
     AdminLlmTokenUsageListResponse,
     AdminLlmTokenUsageOut,
+    AdminLlmProviderOption,
+    AdminLlmProviderSettingsResponse,
+    AdminLlmProviderUpdateRequest,
+    AdminLlmProviderProfileUpdateRequest,
     AdminGrantObjectRequest,
     AdminGrantObjectResponse,
     AdminObjectListResponse,
@@ -70,11 +77,20 @@ from ..services.custom_battle_scenes import (
 )
 from ..services.craft_path import CraftPathResult, CraftPathTreeNode, shortest_craft_path
 from ..services.daily_contest import contest_payload, ensure_daily_contest, update_today_contest_theme
-from ..services.economy import STAMINA_MAX, STAMINA_RESERVE_MAX, settle_stamina, stamina_next_recovery_at, stamina_reserve_next_recovery_at
+from ..services.economy import STAMINA_MAX, settle_stamina, stamina_refresh_at
 from ..services.easter_eggs import EASTER_EGG_SOURCE, EASTER_EGG_UNOPENED_REASON
 from ..services.language import normalize_object_attrs, validate_failure_reason_language
-from ..services.llm import LLMObjectResult, generate_craft_result
+from ..services.llm import LLMObjectResult, generate_craft_result, llm_failure_public_message
 from ..services.llm_usage import token_usage_summary
+from ..services.llm_providers import (
+    LLM_PROVIDER_SETTING_KEY,
+    activate_runtime_provider_profile,
+    activate_runtime_provider,
+    active_provider_name,
+    configured_provider_options,
+    set_persisted_provider,
+    set_persisted_provider_profile,
+)
 from ..services.metrics import snapshot as metrics_snapshot
 from ..services.nickname_review import NicknameReviewDecision, sync_public_nickname_snapshots, validate_player_nickname
 from ..services.object_bans import ensure_object_not_banned
@@ -127,6 +143,7 @@ def _llm_token_usage_out(record: LLMTokenUsageRecord) -> AdminLlmTokenUsageOut:
         prompt_tokens=record.prompt_tokens,
         completion_tokens=record.completion_tokens,
         total_tokens=record.total_tokens,
+        diamonds_per_million_tokens=record.diamonds_per_million_tokens,
         raw_usage=_json_object_or_none(record.raw_usage_json),
         latency_ms=record.latency_ms,
         error_type=record.error_type,
@@ -254,10 +271,8 @@ def _player_out(db: Session, user: User) -> AdminPlayerOut:
         battle_chances=user.battle_chances,
         stamina=user.stamina,
         stamina_max=STAMINA_MAX,
-        stamina_next_recovery_at=stamina_next_recovery_at(user),
-        stamina_reserve=user.stamina_reserve,
-        stamina_reserve_max=STAMINA_RESERVE_MAX,
-        stamina_reserve_next_recovery_at=stamina_reserve_next_recovery_at(user),
+        stamina_refresh_at=stamina_refresh_at(user),
+        permanent_stamina=user.permanent_stamina,
         diamonds=user.diamonds,
         wish_points=int(getattr(user, "wish_points", 0) or 0),
         discovered_count=discovered_count,
@@ -636,6 +651,109 @@ def llm_token_usage(
         limit=limit,
         offset=offset,
     )
+
+
+def _llm_provider_settings_response(db: Session) -> AdminLlmProviderSettingsResponse:
+    row = db.get(LLMProviderSetting, LLM_PROVIDER_SETTING_KEY)
+    profiles = {
+        profile.provider: profile
+        for profile in db.scalars(select(LLMProviderProfile)).all()
+    }
+    options = configured_provider_options()
+    return AdminLlmProviderSettingsResponse(
+        active_provider=active_provider_name(),
+        options=[
+            AdminLlmProviderOption(
+                name=option.name,
+                label=option.label,
+                model=option.model,
+                configured=option.configured,
+                available=option.configured or settings.llm_mock,
+                request_parameters=option.request_parameters,
+                diamonds_per_million_tokens=option.diamonds_per_million_tokens,
+                updated_at=profiles[option.name].updated_at if option.name in profiles else None,
+            )
+            for option in options
+        ],
+        updated_at=row.updated_at if row is not None else None,
+    )
+
+
+@router.get("/llm-provider", response_model=AdminLlmProviderSettingsResponse)
+def llm_provider_settings(
+    _admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminLlmProviderSettingsResponse:
+    return _llm_provider_settings_response(db)
+
+
+@router.patch("/llm-provider", response_model=AdminLlmProviderSettingsResponse)
+def update_llm_provider(
+    payload: AdminLlmProviderUpdateRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminLlmProviderSettingsResponse:
+    before = active_provider_name()
+    try:
+        row = set_persisted_provider(db, payload.provider, updated_by_user_id=admin.id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _audit(
+        db,
+        admin,
+        "switch_llm_provider",
+        f"llm_provider:{row.key}",
+        {"before": before, "after": row.provider},
+    )
+    db.commit()
+    activate_runtime_provider(row.provider)
+    return _llm_provider_settings_response(db)
+
+
+@router.patch("/llm-provider/{provider}/profile", response_model=AdminLlmProviderSettingsResponse)
+def update_llm_provider_profile(
+    provider: str,
+    payload: AdminLlmProviderProfileUpdateRequest,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+) -> AdminLlmProviderSettingsResponse:
+    normalized_provider = provider.strip().lower()
+    before = next(
+        (option for option in configured_provider_options() if option.name == normalized_provider),
+        None,
+    )
+    try:
+        row = set_persisted_provider_profile(
+            db,
+            provider,
+            model=payload.model,
+            request_parameters=payload.request_parameters,
+            diamonds_per_million_tokens=payload.diamonds_per_million_tokens,
+            updated_by_user_id=admin.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _audit(
+        db,
+        admin,
+        "update_llm_provider_profile",
+        f"llm_provider:{row.provider}",
+        {
+            "before": {
+                "model": before.model if before else None,
+                "diamonds_per_million_tokens": before.diamonds_per_million_tokens if before else None,
+                "request_parameter_keys": sorted(before.request_parameters) if before else [],
+            },
+            "after": {
+                "model": row.model,
+                "diamonds_per_million_tokens": row.diamonds_per_million_tokens,
+                "request_parameter_keys": sorted(payload.request_parameters),
+            },
+        },
+    )
+    db.commit()
+    activate_runtime_provider_profile(row)
+    return _llm_provider_settings_response(db)
 
 
 @router.get("/metrics", response_model=AdminMetricsResponse)
@@ -1159,14 +1277,20 @@ async def regenerate_recipe(
     llm_ingredient_a = _llm_object_snapshot(ingredient_a)
     llm_ingredient_b = _llm_object_snapshot(ingredient_b)
     release_connection(db, commit=False)
-    timed = await generate_craft_result(  # type: ignore[arg-type]
-        llm_ingredient_a,
-        llm_ingredient_b,
-        operation,
-        user_id=admin_id,
-        source="admin",
-        context={"recipe_id": recipe_id, "ingredient_ids": [ingredient_a_id, ingredient_b_id]},
-    )
+    try:
+        timed = await generate_craft_result(  # type: ignore[arg-type]
+            llm_ingredient_a,
+            llm_ingredient_b,
+            operation,
+            user_id=admin_id,
+            source="admin",
+            context={"recipe_id": recipe_id, "ingredient_ids": [ingredient_a_id, ingredient_b_id]},
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=llm_failure_public_message(exc, "合成生成暂时失败，请稍后重试"),
+        ) from exc
     result = timed.data
     assert isinstance(result, LLMObjectResult)
     recipe, ingredient_a, ingredient_b, _ = _get_recipe_joined(db, recipe_id)

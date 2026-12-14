@@ -9,7 +9,7 @@
 - `POST /auth/register`：注册，昵称会按当前内容安全规则拦截色情/性化内容和中国政治敏感内容；成功后写入四个初始元素发现记录，并记录首次登录时间与真实 IP。
 - `POST /auth/login`：登录，并刷新 `last_login_at` 与 `last_login_ip`；`last_login_ip` 仅管理员玩家接口返回。
 - `POST /auth/logout`：退出。
-- `GET /auth/me`：当前用户；用户字段包含普通体力 `stamina/stamina_max/stamina_next_recovery_at`，以及满体后自然恢复写入的休息储备 `stamina_reserve/stamina_reserve_max/stamina_reserve_next_recovery_at`，还包含 `craft_category_inheritance_enabled` 合成分类继承偏好和 `wish_points` 许愿值。
+- `GET /auth/me`：当前用户；用户字段包含每日免费体力 `stamina/stamina_max`（每天刷新至 30）、下一次刷新时间 `stamina_refresh_at` 和永久体力 `permanent_stamina`。新玩家注册时获得 100 点永久体力，永久体力可购买、无上限且不过期；还包含 `craft_category_inheritance_enabled` 合成分类继承偏好和 `wish_points` 许愿值。
 - `PATCH /auth/profile`：更新账号资料/偏好。请求体支持可选 `nickname` 和 `craft_category_inheritance_enabled`；传入昵称时同样执行昵称内容安全拦截和唯一性校验，昵称实际变化时会在同一事务同步对象首发人、日赛公开昵称，并清除普通排行榜与场景排行榜昵称缓存；传入分类继承偏好时保存布尔值。
 - `PATCH /auth/password`：修改密码。
 - `POST /auth/reset-objects`：重置当前玩家对象进度，清空额外解锁、对象分类/偏好、广场展示和阵容后重新发放水、火、土、风；体力、对战次数、钻石、许愿值、账号资料和历史记录不变，返回 `{ user }`。
@@ -30,7 +30,7 @@
 
 ## 合成
 
-- `POST /craft`：提交两个对象 ID。服务端校验 bitmap、查询进程内全局缓存；内存未命中时会按配方唯一键回查数据库，数据库仍未命中才调用 LLM/mock，并写入 recipe cache。若玩家的 `craft_category_inheritance_enabled` 开启且两个材料在当前玩家对象库中拥有共同自定义分类，成功产物会自动增量加入这些共同分类，关闭后只影响后续合成且不删除已有分类。新生成对象的名称、描述、角色简介、特长、弱点和依据说明强烈建议使用自然简体中文或通行中文译名，但服务端不再因为这些字段是英文或中英混合而拒绝；它们仍会拦截无效控制字符、色情/性化内容和中国政治敏感内容。新生成的 `equipment` 与 `creature` 都会带 `background`、`specialty`、`weakness`，装备不需要 `character_summary`。
+- `POST /craft`：提交两个对象 ID。服务端校验 bitmap、查询进程内全局缓存；内存未命中时会按配方唯一键回查数据库，数据库仍未命中才调用 LLM/mock，并写入 recipe cache。若玩家的 `craft_category_inheritance_enabled` 开启且两个材料在当前玩家对象库中拥有共同自定义分类，成功产物会自动增量加入这些共同分类，关闭后只影响后续合成且不删除已有分类。新生成对象的名称、描述、角色简介、特长、弱点和依据说明强烈建议使用自然简体中文或通行中文译名，但服务端不再因为这些字段是英文或中英混合而拒绝；它们仍会拦截无效控制字符、色情/性化内容和中国政治敏感内容。新生成的 `equipment` 与 `creature` 都会带 `background`、`specialty`、`weakness`，装备不需要 `character_summary`。模型生成有 65 秒服务端总时限，早于前端 75 秒等待时限；超时返回 504 和“AI调用超时，本次不扣费，请稍后再试”，不写配方、不扣每日免费/永久体力、不消耗广场次数或悬赏临时材料。供应商错误或返回内容校验失败时同样不扣体力；上游 AI 返回 429 时接口 detail 明确为“当前AI引擎忙，请稍后再试”，并立即停止本次重试；成功合成按“每日免费体力优先、永久体力其次”扣 1 点。
 - `POST /craft` 带 `ingredient_sources` 时除广场材料外还支持 `source=bounty_temp`。临时悬赏材料必须携带 `bounty_temp_material_id`，且一次合成只能和 1 个自有对象搭配，不能与广场材料或另一个临时材料叠加；只有成功合成会扣 1 次临时使用次数，失败配方、缓存失败和 LLM 错误都不扣次数。
 
 ## 竞速
@@ -52,7 +52,7 @@
 - `PUT /plaza/display`：设置自己的展示对象，只允许展示自己已发现且未封禁的对象。
 - `DELETE /plaza/display`：清除自己的展示对象。
 - `POST /craft` 带 `ingredient_sources` 时支持广场材料；后端会校验展示记录仍有效、对象未封禁、且不能使用自己的展示对象作为广场材料。
-- 广场每日基础合成次数为 3 次；玩家可在兑换中购买额外广场合成次数，当天第 1/2/3 次购买价格分别为 1000/2000/4000 钻石，之后继续翻倍。
+- 广场每日基础合成次数为 3 次；玩家可在兑换中购买额外广场合成次数，当天第 1/2/3 次购买价格分别为 1000/2000/4000 钻石，之后继续翻倍。LLM 超时、供应商错误或返回内容校验失败的广场合成会保留失败审计，但不计入已用次数。
 
 ## 悬赏
 
@@ -61,6 +61,7 @@
 - `GET /bounties/mine`：分页返回我发布的悬赏和我完成的悬赏。
 - `POST /bounties`：发布悬赏，请求体 `{ target_names, reward_diamonds }`。每名玩家每天最多发布 1 个悬赏，目标名 1-5 个，发布时直接扣除全额钻石。
 - `POST /bounties/{bounty_id}/submit`：提交对象完成悬赏，请求体 `{ object_id }`。提交者必须拥有该对象，不能提交自己的悬赏；对象名经规范化后必须精确匹配任一目标名。首个有效提交者获得 `floor(reward_diamonds * 0.8)` 钻石，悬赏关闭，发布者获得该对象 3 次临时合成材料使用权。
+- `DELETE /bounties/{bounty_id}`：仅发布人可撤销自己的进行中悬赏；全额退回预扣奖励钻石，悬赏保留在我的历史记录并标记为 `cancelled`，当天发布次数不恢复。已完成或已撤销的悬赏不可再次撤销。
 
 ## 阵容与战斗
 
@@ -74,9 +75,12 @@
 - `PUT /loadouts/{mode}`：保存阵容。请求体 `{ scene_id, members }`；`mode` 为 `solo` 或 `team`。休闲场景只做常规生物/装备/发现权限校验。严格场景会先为缺少背景/特长/弱点的装备走补齐流程，再调用 LLM `loadout_review` 审核；审核输入会忽略装备 `background` 与背景推断降权字段，只按装备文本事实和场景规则判断。对玩家自定义场景，安全和 JSON 结构之后以原始 `scene.description` 为最高世界设定依据，内部 `review_rules` 与通用现实性/背景/装备规则只能补充、不能收窄明确允许的高概念或跨界设定。模型明确判定阵容不符合玩家所选场景时返回带原因的 400；模型语言、格式、装备补齐或供应商异常由后端重试并以本地保守结果兜底，不阻止保存。
 - `DELETE /loadouts/{mode}/{scene_id}`：清空当前玩家指定场景和模式的已保存阵容，响应 `{ mode, scene_id, deleted }`；接口幂等。删除后该阵容立即退出匹配和好友挑战候选，另一模式及历史战斗不受影响。
 - `POST /battles/match`：请求体 `{ mode, scene_id }`。竞技模式、ELO 和赛季榜单已下线；传旧 `battle_type=ranked` 会返回 400。严格场景只在同 `scene_id + mode` 且审核通过的阵容中匹配，不使用 ELO、排名、背景池或重复对手冷却；休闲场景继续按双方最高生物背景池匹配。自定义场景的战斗判定同样以原始描述为世界设定真值，通用背景降权、装备适配和平衡规则只处理描述未定义部分。非好友匹配战胜利方同事务获得 1 点许愿值，平局或失败不发；严格场景中挑战方获胜时，还会按旧竞技战利品规则从防守方对象库复制 1 个挑战方未拥有的未封禁对象。
-- `POST /battles/friend`：好友切磋。请求体 `{ friend_id, mode, scene_id, payment_method? }`，双方必须都有同场景同模式阵容；不发许愿值、不计场景榜。`payment_method=chance` 消耗发起方 1 次今日对战次数；`diamonds` 时发起方至少 100 钻石，不消耗今日对战次数，并按本次请求实际 LLM token 总量 `ceil(total_tokens / 100)` 扣钻石。LLM 失败、校验失败或未写入战斗都不扣费。
-- `GET /battles/mine`：战斗日志，返回场景信息、`created_at`、双方昵称、支付字段、`wish_points_awarded`、`trophy` 和阵容快照摘要；平局战斗的 `winner_user_id` 为 `null`。
-- `GET /battles/{battle_id}`：战斗详情，只有参战双方可见，包含双方昵称、双方阵容快照、场景、支付字段、许愿值奖励、战利品结果与 LLM 审计字段；新战斗的 ELO 变化字段固定为 `null`。
+- `POST /battles/friend`：好友切磋。请求体 `{ friend_id, mode, scene_id, payment_method? }`，双方必须都有同场景同模式阵容；不发许愿值、不计场景榜。`payment_method=chance` 消耗发起方 1 次今日对战次数；`diamonds` 时发起方至少 100 钻石，不消耗今日对战次数，并按本次请求实际 LLM token 流水中各模型保存的费率计价：每条流水按 `total_tokens * diamonds_per_million_tokens` 累加后除以 1,000,000 向上取整，默认每百万 token 9,000 钻石。LLM 失败、校验失败或未写入战斗都不扣费。
+- `GET /battles/mine`：战斗日志，返回场景信息、`created_at`、双方昵称、支付字段、`wish_points_awarded`、`trophy`、阵容快照摘要，以及当前查看者自己的 `image_generation`；平局战斗的 `winner_user_id` 为 `null`。
+- `GET /battles/{battle_id}`：战斗详情，只有参战双方可见，包含双方昵称、双方阵容快照、场景、支付字段、许愿值奖励、战利品结果、LLM 审计字段和当前查看者自己的图片生成状态；新战斗的 ELO 变化字段固定为 `null`。
+- `POST /battles/{battle_id}/image-generation`：请求 `{ request_token, style_prompt? }`，只有参战者可为自己生成该记录的 3:2 战斗图片。`style_prompt` 为 1–1000 字符的纯画风偏好，省略时使用服务端默认战斗插画风格；它作为低优先级不可信数据与场景、战报和双方快照一起交给当前文本 LLM 供应商，不能覆盖战斗事实、自定义场景或安全规则。每次首次生成或重绘预扣 500 钻石并返回 `202`；相同 token 幂等且保持首次提交的画风，已有任务进行中返回 409。后台生成镜头提示词后调用 Seedream；成功保存玩家私有 WebP，失败或服务重启自动退款，重绘失败保留旧图。
+- `GET /battles/{battle_id}/image-generation`：轮询当前玩家对该战斗的图片状态与最新钻石余额，状态为 `pending`、`ready` 或 `failed`。
+- `GET /battle-images/{token}.webp`：读取当前登录玩家自己的战斗图片；即使另一名参战者知道 token 也不能读取。图片 token 随成功重绘更新。
 
 ## 好友与消息
 
@@ -92,10 +96,10 @@
 
 ## 兑换码与后台
 
-- `GET /daily-contest/today`：读取今日日赛主题、前五榜单、当前玩家剩余提交次数和我的提交；同一个日赛中同名对象只能被提交一次。
+- `GET /daily-contest/today`：读取今日日赛主题、前五榜单、当前玩家剩余提交次数和我的提交；同一个日赛中同名对象只能被提交一次。首次生成主题时按日期在历史、奇幻、科幻、自然、生物、概念、文化、荒诞、冒险和日常发明十类主题族间稳定轮换，当天已落库主题保持不变。
 - `POST /daily-contest/submit`：提交当前玩家已发现且未封禁对象进入日赛评审；如果同名对象今天已由任意玩家提交过，返回 409 且不消耗提交次数、不调用 LLM。Prompt 要求评审说明和比较说明以简体中文为主，但模型返回英文或繁体展示文本时由后端规范化或保留，不再把语言质量问题作为玩家错误；排名 ID、资格与名次一致性等会改变比赛结果的结构仍严格校验。
 - `POST /codes/redeem`：兑换钻石。
-- `POST /wallet/exchange`：钻石兑换钱包资源，`target` 支持 `stamina`、`battle_chance`、`plaza_craft`、`object_storage`；购买体力只补普通体力且不能超过 `stamina_max`，不补休息储备；购买广场合成次数要求广场已解锁；购买对象库容量按每 100 钻石增加 100 上限，最高 5000；响应返回更新后的体力/储备、对象库数量/上限、广场每日上限、剩余次数和下一次价格。
+- `POST /wallet/exchange`：钻石兑换钱包资源，`target` 支持 `stamina`、`battle_chance`、`plaza_craft`、`object_storage`；`target=stamina` 按每 100 钻石增加 1 点永久体力，无上限且不过期；购买广场合成次数要求广场已解锁；购买对象库容量按每 100 钻石增加 100 上限，最高 5000；响应返回更新后的每日免费/永久体力、对象库数量/上限、广场每日上限、剩余次数和下一次价格。
 - `POST /admin/codes/batches`：管理员批量生成兑换码。
 - `GET /admin/codes/batches`：管理员查看兑换码批次与备注。
 - `GET /admin/codes`：管理员查询兑换码，支持批次和状态筛选。
@@ -110,7 +114,7 @@
 - `DELETE /admin/plaza/displays/{display_id}`：管理员撤下指定广场展示，保留历史广场合成记录并写入审计日志。
 - `PATCH /admin/recipes/{recipe_id}`：管理员手动修改配方结果或标记失败，清空旧 LLM 原始响应/耗时并同步内存 recipe cache。
 - `POST /admin/recipes/{recipe_id}/regenerate`：管理员重新调用 LLM/mock 生成配方结果，并同步内存缓存。
-- `GET /admin/players`：管理员搜索玩家并查看登录名、昵称、钻石、许愿值、普通体力、休息储备、发现数、战斗数、好友数、最后登录时间和最后登录 IP；支持登录名、昵称、最近登录 IP 和数字 ID 搜索。
+- `GET /admin/players`：管理员搜索玩家并查看登录名、昵称、钻石、许愿值、每日免费体力、永久体力、发现数、战斗数、好友数、最后登录时间和最后登录 IP；支持登录名、昵称、最近登录 IP 和数字 ID 搜索。
 - `GET /admin/players/{user_id}`：管理员查看单个玩家摘要。
 - `POST /admin/players/{user_id}/objects`：管理员给玩家发放已有未封禁对象，忽略对象库容量上限，写入 bitmap、发现记录 `method=admin_grant` 和审计日志；重复发放返回 `granted=false`。
 - `POST /admin/players/{user_id}/wish-points`：管理员给指定玩家增加许愿值。请求体 `{ amount, note? }`，`amount` 必须为正整数；成功后返回后台玩家操作响应并写 `add_player_wish_points` 审计。
@@ -122,4 +126,7 @@
 - `PATCH /admin/battle-scenes/custom/{scene_id}`：请求 `{ status: "active" | "admin_disabled", reason }`，管理员强制下架或恢复场景并写审计；原因必填。
 - `GET /admin/audits`：管理员查看审计日志；离线工具产生的系统审计 `admin_user_id` 可为空。
 - `GET /admin/metrics`：管理员查看进程启动时间、HTTP/LLM/合成缓存/战斗计数、延迟聚合、`db_pool` 连接池实时状态和 LLM token 用量聚合；`db_pool` 包含 pool size、checked in/out、overflow、checkout 等待均值/最大值和 timeout 计数，`llm_token_usage` 包含 prompt/completion/total tokens 与按 feature 汇总的 total tokens。
-- `GET /admin/llm-token-usage`：管理员分页查询 LLM token 用量流水，支持 `user_id`、`feature`、`model`、`status`、`created_from`、`created_to`、`limit`、`offset` 过滤。流水按每一次实际发给模型供应商的请求尝试记录，包含 `request_id`、玩家归因、来源、feature、operation、model、mock 标记、attempt、status、token 数、延迟、错误和上下文摘要；普通玩家不可访问。
+- `GET /admin/llm-token-usage`：管理员分页查询 LLM token 用量流水，支持 `user_id`、`feature`、`model`、`status`、`created_from`、`created_to`、`limit`、`offset` 过滤。流水按每一次实际发给模型供应商的请求尝试记录，包含 `request_id`、玩家归因、来源、feature、operation、provider、model、mock 标记、attempt、status、token 数、调用时的 `diamonds_per_million_tokens` 费率快照、延迟、错误和上下文摘要；普通玩家不可访问。
+- `GET /admin/llm-provider`：管理员读取当前文本 LLM 供应商及 DeepSeek/Qwen/智谱 GLM 候选项，返回每个供应商的生效模型、调用参数 JSON、每百万 token 钻石比例、配置状态和更新时间，不返回 API URL 或密钥。
+- `PATCH /admin/llm-provider`：请求 `{ provider: "deepseek" | "qwen" | "zhipu" }`，立即切换后续文本 LLM 调用并持久化到 `llm_provider_settings`；未配置的真实供应商不能启用，切换写 `switch_llm_provider` 管理员审计。已开始的调用继续使用开始时选定的供应商。
+- `PATCH /admin/llm-provider/{provider}/profile`：管理员更新单个供应商的 `{ model, request_parameters, diamonds_per_million_tokens }`。调用参数必须是 JSON 对象，不能覆盖 `model`、`messages`、`response_format`、`stream` 等核心字段；保存写 `update_llm_provider_profile` 审计并立即影响之后开始的调用，但不会自动切换当前供应商。token 流水会保存调用当时的费率快照，保证后续改价不改变历史扣费。

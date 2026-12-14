@@ -16,6 +16,7 @@ from sqlalchemy import select  # noqa: E402
 from backend.app.db import SessionLocal  # noqa: E402
 from backend.app.models import GameObject  # noqa: E402
 from backend.app.services.object_review import apply_review_decision, review_objects  # noqa: E402
+from backend.app.services.llm_providers import initialize_llm_provider  # noqa: E402
 from backend.scripts.backup_database import backup_database  # noqa: E402
 
 
@@ -34,6 +35,8 @@ def parse_args() -> argparse.Namespace:
 
 def load_objects(limit: int | None, offset: int, include_banned: bool) -> list[GameObject]:
     with SessionLocal() as db:
+        initialize_llm_provider(db)
+        db.commit()
         query = select(GameObject)
         if not include_banned:
             query = query.where(GameObject.is_banned.is_(False))

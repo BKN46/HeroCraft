@@ -8,7 +8,7 @@ from ..models import User
 from ..schemas import WalletExchangeRequest, WalletExchangeResponse
 from ..security import get_current_user
 from ..services.battle import reset_daily_counters
-from ..services.economy import STAMINA_MAX, STAMINA_RESERVE_MAX, exchange_diamonds, stamina_next_recovery_at, stamina_reserve_next_recovery_at
+from ..services.economy import STAMINA_MAX, exchange_diamonds, stamina_refresh_at
 from ..services.player_objects import object_storage_limit, player_object_count, purchase_object_storage_capacity
 from ..services.plaza import (
     PLAZA_WRITE_RATE_LIMIT_PER_MINUTE,
@@ -50,10 +50,8 @@ def exchange_wallet(
         diamonds=user.diamonds,
         stamina=user.stamina,
         stamina_max=STAMINA_MAX,
-        stamina_next_recovery_at=stamina_next_recovery_at(user),
-        stamina_reserve=user.stamina_reserve,
-        stamina_reserve_max=STAMINA_RESERVE_MAX,
-        stamina_reserve_next_recovery_at=stamina_reserve_next_recovery_at(user),
+        stamina_refresh_at=stamina_refresh_at(user),
+        permanent_stamina=user.permanent_stamina,
         battle_chances=user.battle_chances,
         object_storage_count=player_object_count(db, user.id),
         object_storage_limit=object_storage_limit(user),

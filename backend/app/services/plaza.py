@@ -45,6 +45,9 @@ def plaza_usage_today(db: Session, user_id: int) -> int:
             select(func.count(PlazaCraftUse.id)).where(
                 PlazaCraftUse.user_id == user_id,
                 PlazaCraftUse.usage_date == date.today(),
+                # A provider timeout/invalid LLM response is not a player's
+                # consumed attempt, but the row remains for auditability.
+                PlazaCraftUse.result_status != "llm_error",
             )
         )
         or 0

@@ -1,5 +1,6 @@
 import type {
   Battle,
+  BattleImageGenerationResponse,
   BattleScene,
   CustomBattleScene,
   CustomBattleSceneMutationResponse,
@@ -7,6 +8,7 @@ import type {
   BattleMode,
   BattlePaymentMethod,
   Bounty,
+  BountyCancelResponse,
   BountyListResponse,
   BountyMineResponse,
   BountyStatus,
@@ -31,6 +33,8 @@ import type {
   AdminSpeedrunMainChallengeResponse,
   AdminAuditListResponse,
   AdminMetrics,
+  AdminLlmProviderSettings,
+  AdminLlmProviderProfileUpdatePayload,
   AdminPlayerListResponse,
   AdminCraftPathResponse,
   AutoObjectCategoryResponse,
@@ -288,6 +292,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ object_id })
     }, options),
+  cancelBounty: (bountyId: number, options?: ApiRequestOptions) =>
+    request<BountyCancelResponse>(`/bounties/${bountyId}`, { method: "DELETE" }, options),
   plazaStatus: (options?: ApiRequestOptions) => request<PlazaStatus>("/plaza/status", {}, options),
   plazaDisplays: (params = "", options?: ApiRequestOptions) => request<PlazaDisplayListResponse>(`/plaza/displays${params}`, {}, options),
   setPlazaDisplay: (object_id: number, options?: ApiRequestOptions) =>
@@ -345,6 +351,13 @@ export const api = {
     }, options),
   battles: (options?: ApiRequestOptions) => request<Battle[]>("/battles/mine", {}, options),
   battleDetail: (battleId: number, options?: ApiRequestOptions) => request<Battle>(`/battles/${battleId}`, {}, options),
+  generateBattleImage: (battleId: number, request_token: string, style_prompt: string, options?: ApiRequestOptions) =>
+    request<BattleImageGenerationResponse>(`/battles/${battleId}/image-generation`, {
+      method: "POST",
+      body: JSON.stringify({ request_token, style_prompt })
+    }, options),
+  battleImageGeneration: (battleId: number, options?: ApiRequestOptions) =>
+    request<BattleImageGenerationResponse>(`/battles/${battleId}/image-generation`, {}, options),
   adminCustomBattleScenes: (options?: ApiRequestOptions) =>
     request<CustomBattleScene[]>("/admin/battle-scenes/custom", {}, options),
   adminSetCustomBattleSceneStatus: (
@@ -386,7 +399,7 @@ export const api = {
   messages: (options?: ApiRequestOptions) => request<Message[]>("/messages", {}, options),
   markMessageRead: (messageId: number, options?: ApiRequestOptions) => request<{ ok: boolean }>(`/messages/${messageId}/read`, { method: "POST" }, options),
   redeem: (code: string, options?: ApiRequestOptions) =>
-    request<{ reward_diamonds: number; diamonds: number; stamina: number; battle_chances: number }>("/codes/redeem", {
+    request<{ reward_diamonds: number; diamonds: number; stamina: number; permanent_stamina: number; battle_chances: number }>("/codes/redeem", {
       method: "POST",
       body: JSON.stringify({ code })
     }, options),
@@ -481,5 +494,21 @@ export const api = {
       body: JSON.stringify({ new_password })
     }, options),
   adminAudits: (params = "", options?: ApiRequestOptions) => request<AdminAuditListResponse>(`/admin/audits${params}`, {}, options),
-  adminMetrics: (options?: ApiRequestOptions) => request<AdminMetrics>("/admin/metrics", {}, options)
+  adminMetrics: (options?: ApiRequestOptions) => request<AdminMetrics>("/admin/metrics", {}, options),
+  adminLlmProvider: (options?: ApiRequestOptions) =>
+    request<AdminLlmProviderSettings>("/admin/llm-provider", {}, options),
+  adminUpdateLlmProvider: (provider: "deepseek" | "qwen" | "zhipu", options?: ApiRequestOptions) =>
+    request<AdminLlmProviderSettings>("/admin/llm-provider", {
+      method: "PATCH",
+      body: JSON.stringify({ provider })
+    }, options),
+  adminUpdateLlmProviderProfile: (
+    provider: "deepseek" | "qwen" | "zhipu",
+    payload: AdminLlmProviderProfileUpdatePayload,
+    options?: ApiRequestOptions
+  ) =>
+    request<AdminLlmProviderSettings>(`/admin/llm-provider/${provider}/profile`, {
+      method: "PATCH",
+      body: JSON.stringify(payload)
+    }, options)
 };

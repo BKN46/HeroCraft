@@ -180,7 +180,7 @@ export function CraftPanel({
   const specialSlotCount = plazaSlotCount + bountyTempSlotCount;
   const hasPlazaSlot = plazaSlotCount > 0;
   const hasBountyTempSlot = bountyTempSlotCount > 0;
-  const availableStamina = user.stamina + user.stamina_reserve;
+  const availableStamina = user.stamina + user.permanent_stamina;
   const craftDisabled = !slots[0] || !slots[1] || busy || availableStamina <= 0 || Boolean(selectedBannedObject);
 
   useEffect(() => {

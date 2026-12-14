@@ -5,7 +5,8 @@ from dataclasses import dataclass, field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import DailyContestSubmission, GameObject, PlayerBitmap, PlayerDiscovery, Recipe, User
+from ..models import BattleImageGeneration, DailyContestSubmission, GameObject, PlayerBitmap, PlayerDiscovery, Recipe, User
+from .battle_images import battle_image_file_path
 from .bitmap import MAX_OBJECT_ID, discovered_ids_from_bitmap
 from .craft import RecipeCacheValue, load_recipe_cache, normalize_pair, recipe_cache_key, recipe_cache_snapshot
 
@@ -145,14 +146,56 @@ def check_daily_contest_consistency(db: Session) -> ConsistencyReport:
     return report
 
 
+def check_battle_image_consistency(db: Session) -> ConsistencyReport:
+    report = ConsistencyReport()
+    rows = db.scalars(select(BattleImageGeneration)).all()
+    report.stats["battle_image_generations"] = len(rows)
+    report.stats["battle_images_ready"] = sum(1 for row in rows if row.image_token)
+    report.stats["battle_images_pending"] = sum(1 for row in rows if row.status == "pending")
+    for row in rows:
+        if row.status not in {"pending", "ready", "failed"}:
+            report.add_error(f"battle image generation {row.id} has invalid status {row.status}")
+        if row.status == "pending" and not row.charge_reserved:
+            report.add_error(f"pending battle image generation {row.id} has no reserved charge")
+        if row.status != "pending" and row.charge_reserved:
+            report.add_error(f"completed battle image generation {row.id} still has a reserved charge")
+        if row.status == "failed" and row.image_token:
+            report.add_error(f"failed battle image generation {row.id} unexpectedly has an image token")
+        if row.image_token:
+            try:
+                path = battle_image_file_path(row.image_token)
+            except ValueError:
+                report.add_error(f"battle image generation {row.id} has an invalid image token")
+                continue
+            if not path.is_file():
+                report.add_error(f"battle image generation {row.id} is missing image file {path.name}")
+    return report
+
+
 def combined_consistency_report(db: Session) -> ConsistencyReport:
     bitmap_report = check_bitmap_discovery_consistency(db)
     recipe_report = check_recipe_cache_consistency(db)
     daily_contest_report = check_daily_contest_consistency(db)
+    battle_image_report = check_battle_image_consistency(db)
     combined = ConsistencyReport(
-        ok=bitmap_report.ok and recipe_report.ok and daily_contest_report.ok,
-        errors=[*bitmap_report.errors, *recipe_report.errors, *daily_contest_report.errors],
-        warnings=[*bitmap_report.warnings, *recipe_report.warnings, *daily_contest_report.warnings],
-        stats={**bitmap_report.stats, **recipe_report.stats, **daily_contest_report.stats},
+        ok=bitmap_report.ok and recipe_report.ok and daily_contest_report.ok and battle_image_report.ok,
+        errors=[
+            *bitmap_report.errors,
+            *recipe_report.errors,
+            *daily_contest_report.errors,
+            *battle_image_report.errors,
+        ],
+        warnings=[
+            *bitmap_report.warnings,
+            *recipe_report.warnings,
+            *daily_contest_report.warnings,
+            *battle_image_report.warnings,
+        ],
+        stats={
+            **bitmap_report.stats,
+            **recipe_report.stats,
+            **daily_contest_report.stats,
+            **battle_image_report.stats,
+        },
     )
     return combined

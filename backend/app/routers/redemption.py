@@ -70,6 +70,7 @@ def redeem_code(
         reward_diamonds=code.reward_diamonds,
         diamonds=user.diamonds,
         stamina=user.stamina,
+        permanent_stamina=user.permanent_stamina,
         battle_chances=user.battle_chances,
     )
 

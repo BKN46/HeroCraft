@@ -4,6 +4,7 @@ import { api } from "../../api";
 import { EmptyState, LoadingState, errorText, formatUtc8DateTime } from "../../shared/common";
 import type { Battle, BattleMode, BattleScene, BattleSnapshot, SceneLeaderboardResponse, User } from "../../types";
 import { SceneCarousel } from "./SceneCarousel";
+import { BattleImagePanel } from "./BattleImagePanel";
 import { SceneWorkshop } from "./SceneWorkshop";
 
 export function battleResultLabel(battle: Pick<Battle, "winner_user_id">, viewerId?: number, compact = false) {
@@ -62,7 +63,17 @@ export function BattleSnapshotView({ title, snapshot }: { title: string; snapsho
   );
 }
 
-export function BattleResultDetail({ battle, viewerId }: { battle: Battle; viewerId?: number }) {
+export function BattleResultDetail({
+  battle,
+  viewerId,
+  diamonds = 0,
+  onUserChanged
+}: {
+  battle: Battle;
+  viewerId?: number;
+  diamonds?: number;
+  onUserChanged?: () => Promise<void>;
+}) {
   const sceneLabel = battle.scene ? `${battle.scene.icon} ${battle.scene.title}` : battle.background_pool ? `${battle.background_pool}池` : "旧战斗";
   const trophyText = battleTrophyText(battle, viewerId);
   return (
@@ -85,6 +96,7 @@ export function BattleResultDetail({ battle, viewerId }: { battle: Battle; viewe
         <BattleSnapshotView title="挑战方" snapshot={battle.attacker_snapshot} />
         <BattleSnapshotView title="防守方" snapshot={battle.defender_snapshot} />
       </div>
+      <BattleImagePanel battle={battle} diamonds={diamonds} onUserChanged={onUserChanged} />
     </article>
   );
 }
@@ -255,7 +267,7 @@ export function BattlePanel({
         {starting ? "匹配中" : "开始匹配"}
       </button>
       {leaderboard && <SceneLeaderboardPanel leaderboard={leaderboard} currentUserId={currentUser.id} onRefresh={() => reloadLeaderboard(sceneId)} />}
-      {battle && <BattleResultDetail battle={battle} viewerId={currentUser.id} />}
+      {battle && <BattleResultDetail battle={battle} viewerId={currentUser.id} diamonds={currentUser.diamonds} onUserChanged={onUserChanged} />}
       <section className="battle-history-panel">
         <div className="section-heading">
           <h3>战斗日志</h3>

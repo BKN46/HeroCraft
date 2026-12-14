@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi.responses import FileResponse
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..db import get_db
-from ..models import Battle, User
+from ..models import Battle, BattleImageGeneration, User
 from ..schemas import (
+    BattleImageGenerationOut,
+    BattleImageGenerationRequest,
+    BattleImageGenerationResponse,
     BattleSceneOut,
     BattleOut,
     BattleStartRequest,
@@ -16,6 +20,15 @@ from ..schemas import (
 )
 from ..security import get_current_user
 from ..services.battle import are_friends, run_battle_transaction
+from ..services.battle_images import (
+    battle_image_file_path,
+    battle_image_generation_map,
+    battle_image_generation_payload,
+    get_battle_image_generation,
+    require_battle_participant,
+    run_battle_image_generation,
+    start_battle_image_generation,
+)
 from ..services.scenes import get_battle_scene, scene_payload
 
 router = APIRouter(tags=["battles"])
@@ -52,7 +65,13 @@ def battle_participant_nicknames(db: Session, battles: list[Battle]) -> dict[int
     return {int(user_id): nickname for user_id, nickname in rows}
 
 
-def battle_out(db: Session, battle: Battle, participant_nicknames: dict[int, str] | None = None) -> BattleOut:
+def battle_out(
+    db: Session,
+    battle: Battle,
+    participant_nicknames: dict[int, str] | None = None,
+    *,
+    image_generation: BattleImageGeneration | None = None,
+) -> BattleOut:
     if participant_nicknames is None:
         participant_nicknames = battle_participant_nicknames(db, [battle])
     scene_snapshot = None
@@ -92,6 +111,11 @@ def battle_out(db: Session, battle: Battle, participant_nicknames: dict[int, str
         defender_snapshot=json.loads(battle.defender_snapshot),
         trophy=battle_trophy_payload(battle),
         wish_points_awarded=int(getattr(battle, "wish_points_awarded", 0) or 0),
+        image_generation=(
+            BattleImageGenerationOut(**battle_image_generation_payload(image_generation))
+            if image_generation is not None
+            else None
+        ),
         created_at=battle.created_at,
     )
 
@@ -142,7 +166,97 @@ def my_battles(
         .limit(limit)
     ).all()
     participant_nicknames = battle_participant_nicknames(db, list(battles))
-    return [battle_out(db, item, participant_nicknames) for item in battles]
+    image_generations = battle_image_generation_map(db, [int(item.id) for item in battles], user.id)
+    return [
+        battle_out(
+            db,
+            item,
+            participant_nicknames,
+            image_generation=image_generations.get(int(item.id)),
+        )
+        for item in battles
+    ]
+
+
+@router.post(
+    "/battles/{battle_id}/image-generation",
+    response_model=BattleImageGenerationResponse,
+    status_code=202,
+)
+async def create_battle_image_generation(
+    battle_id: int,
+    payload: BattleImageGenerationRequest,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> BattleImageGenerationResponse:
+    battle = require_battle_participant(db.get(Battle, battle_id), user.id)
+    generation, diamonds, scheduled = start_battle_image_generation(
+        db,
+        battle,
+        user,
+        payload.request_token,
+        payload.style_prompt,
+    )
+    if scheduled:
+        background_tasks.add_task(run_battle_image_generation, generation.id, payload.request_token)
+    image_payload = battle_image_generation_payload(generation)
+    assert image_payload is not None
+    return BattleImageGenerationResponse(
+        image_generation=BattleImageGenerationOut(**image_payload),
+        diamonds=diamonds,
+    )
+
+
+@router.get(
+    "/battles/{battle_id}/image-generation",
+    response_model=BattleImageGenerationResponse,
+)
+def battle_image_generation_status(
+    battle_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> BattleImageGenerationResponse:
+    require_battle_participant(db.get(Battle, battle_id), user.id)
+    generation = get_battle_image_generation(db, battle_id, user.id)
+    if generation is None:
+        raise HTTPException(status_code=404, detail="这条战斗记录还没有生成图片")
+    image_payload = battle_image_generation_payload(generation)
+    assert image_payload is not None
+    return BattleImageGenerationResponse(
+        image_generation=BattleImageGenerationOut(**image_payload),
+        diamonds=int(user.diamonds),
+    )
+
+
+@router.get("/battle-images/{image_token}.webp", response_class=FileResponse)
+def battle_image_file(
+    image_token: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    generation = db.scalar(
+        select(BattleImageGeneration).where(
+            BattleImageGeneration.image_token == image_token,
+            BattleImageGeneration.user_id == user.id,
+        )
+    )
+    if generation is None:
+        raise HTTPException(status_code=404, detail="战斗图片不存在")
+    require_battle_participant(db.get(Battle, generation.battle_id), user.id)
+    try:
+        path = battle_image_file_path(image_token)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="战斗图片不存在") from exc
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="战斗图片文件不存在")
+    return FileResponse(
+        path,
+        media_type="image/webp",
+        filename=f"herocraft-battle-{generation.battle_id}.webp",
+        content_disposition_type="inline",
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
+    )
 
 
 @router.get("/battles/{battle_id}", response_model=BattleOut)
@@ -154,4 +268,8 @@ def battle_detail(
     battle = db.get(Battle, battle_id)
     if not battle or (battle.attacker_id != user.id and battle.defender_id != user.id):
         raise HTTPException(status_code=404, detail="战斗不存在")
-    return battle_out(db, battle)
+    return battle_out(
+        db,
+        battle,
+        image_generation=get_battle_image_generation(db, battle.id, user.id),
+    )

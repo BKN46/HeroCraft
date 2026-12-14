@@ -23,7 +23,7 @@ from .bitmap import has_object, set_object, unset_object
 from .bootstrap import grant_initial_objects
 
 PLAYER_OBJECT_STORAGE_LIMIT = 2000
-PLAYER_OBJECT_STORAGE_MAX_LIMIT = 5000
+PLAYER_OBJECT_STORAGE_MAX_LIMIT = 20000
 OBJECT_STORAGE_PURCHASE_UNIT = 100
 OBJECT_STORAGE_PURCHASE_COST_DIAMONDS = 100
 PROTECTED_INITIAL_OBJECT_NAMES = {"水", "火", "土", "风"}

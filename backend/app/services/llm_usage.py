@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..db import session_scope
 from ..models import LLMTokenUsageRecord
+from .llm_providers import DEFAULT_DIAMONDS_PER_MILLION_TOKENS
 from .metrics import increment
 from .runtime_logging import log_exception_event
 
@@ -101,6 +102,7 @@ def record_llm_usage(
     is_mock: bool = False,
     attempt: int = 1,
     usage: LLMTokenUsage | None = None,
+    diamonds_per_million_tokens: int = DEFAULT_DIAMONDS_PER_MILLION_TOKENS,
     latency_ms: int | None = None,
     error_type: str | None = None,
     error_message: str | None = None,
@@ -127,6 +129,7 @@ def record_llm_usage(
                     prompt_tokens=token_usage.prompt_tokens,
                     completion_tokens=token_usage.completion_tokens,
                     total_tokens=token_usage.total_tokens,
+                    diamonds_per_million_tokens=max(0, int(diamonds_per_million_tokens or 0)),
                     raw_usage_json=_json_dumps(token_usage.raw),
                     latency_ms=latency_ms,
                     error_type=_trim(error_type, 80),
@@ -190,6 +193,57 @@ def total_tokens_for_request(
                 LLMTokenUsageRecord.request_id == request_id,
                 LLMTokenUsageRecord.user_id == user_id,
                 LLMTokenUsageRecord.feature.in_(features),
+            )
+        )
+        or 0
+    )
+
+
+def usage_records_count_for_request(
+    db: Session,
+    *,
+    request_id: str | None,
+    user_id: int,
+    features: tuple[str, ...],
+) -> int:
+    if not request_id:
+        return 0
+    return int(
+        db.scalar(
+            select(func.count(LLMTokenUsageRecord.id)).where(
+                LLMTokenUsageRecord.request_id == request_id,
+                LLMTokenUsageRecord.user_id == user_id,
+                LLMTokenUsageRecord.feature.in_(features),
+            )
+        )
+        or 0
+    )
+
+
+def diamond_numerator_for_request(
+    db: Session,
+    *,
+    request_id: str | None,
+    user_id: int,
+    features: tuple[str, ...],
+) -> int:
+    if not request_id:
+        return 0
+    return int(
+        db.scalar(
+            select(
+                func.coalesce(
+                    func.sum(
+                        LLMTokenUsageRecord.total_tokens
+                        * LLMTokenUsageRecord.diamonds_per_million_tokens
+                    ),
+                    0,
+                )
+            ).where(
+                LLMTokenUsageRecord.request_id == request_id,
+                LLMTokenUsageRecord.user_id == user_id,
+                LLMTokenUsageRecord.feature.in_(features),
+                LLMTokenUsageRecord.status != "timeout",
             )
         )
         or 0

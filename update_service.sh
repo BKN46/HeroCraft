@@ -19,7 +19,7 @@ Without options, both frontend and backend are updated.
 Environment overrides:
   FRONTEND_API_BASE_URL       API base used for production build. Defaults to /api.
   HEROCRAFT_FRONTEND_PORT     Frontend health port. Defaults to 36024.
-  HEROCRAFT_BACKEND_SERVICE   systemd service name. If set, systemctl restart is used.
+  HEROCRAFT_BACKEND_SERVICE   systemd service name; defaults to herocraft.service when installed.
   HEROCRAFT_BACKEND_SCREEN    screen session name for backend. Defaults to hcback.
   HEROCRAFT_BACKEND_HOST      Backend bind host for screen mode. Defaults to 0.0.0.0.
   HEROCRAFT_BACKEND_PORT      Backend port for screen mode. Defaults to 36025.
@@ -173,8 +173,13 @@ update_backend() {
   log "Running backend migrations"
   "$python_bin" -m alembic -c backend/alembic.ini upgrade head
 
-  if [[ -n "${HEROCRAFT_BACKEND_SERVICE:-}" ]]; then
-    restart_backend_with_systemd "$HEROCRAFT_BACKEND_SERVICE"
+  local backend_service="${HEROCRAFT_BACKEND_SERVICE:-}"
+  if [[ -z "$backend_service" ]] && command -v systemctl >/dev/null 2>&1 && \
+    [[ "$(systemctl show herocraft.service -p LoadState --value 2>/dev/null)" == loaded ]]; then
+    backend_service=herocraft.service
+  fi
+  if [[ -n "$backend_service" ]]; then
+    restart_backend_with_systemd "$backend_service"
     wait_for_health "${HEROCRAFT_BACKEND_HEALTH_URL:-http://127.0.0.1:${HEROCRAFT_BACKEND_PORT:-36025}/health}" "Backend" 40
     return
   fi

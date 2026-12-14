@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import (
+    AdminAudit,
     Bounty,
     BountyClaim,
     BountyTarget,
@@ -37,6 +38,7 @@ BOUNTY_TARGET_MAX_COUNT = 5
 BOUNTY_TEMP_MATERIAL_USES = 3
 BOUNTY_STATUS_ACTIVE = "active"
 BOUNTY_STATUS_CLAIMED = "claimed"
+BOUNTY_STATUS_CANCELLED = "cancelled"
 BOUNTY_TEMP_STATUS_ACTIVE = "active"
 BOUNTY_TEMP_STATUS_USED_UP = "used_up"
 
@@ -251,6 +253,55 @@ def submit_bounty(db: Session, user: User, bounty_id: int, object_id: int) -> tu
             payout_diamonds=payout,
         )
         return bounty, claim, temp_material
+
+
+def cancel_bounty(db: Session, user: User, bounty_id: int) -> Bounty:
+    """Cancel an own active bounty and refund its reserved reward."""
+    # Serialize cancellation with publishing for the same player and with a
+    # concurrent submitter for the bounty, so the reward is refunded once.
+    with _locked(_publisher_locks, _publisher_locks_guard, user.id):
+        with _locked(_bounty_locks, _bounty_locks_guard, bounty_id):
+            bounty = db.get(Bounty, bounty_id)
+            if bounty is None:
+                raise HTTPException(status_code=404, detail="悬赏不存在")
+            if bounty.publisher_user_id != user.id:
+                raise HTTPException(status_code=403, detail="只能撤销自己发布的悬赏")
+            if bounty.status != BOUNTY_STATUS_ACTIVE:
+                raise HTTPException(status_code=409, detail="只有进行中的悬赏可以撤销")
+
+            db.refresh(user)
+            now = utcnow()
+            refund = int(bounty.reward_diamonds)
+            user.diamonds += refund
+            bounty.status = BOUNTY_STATUS_CANCELLED
+            bounty.updated_at = now
+            db.add(
+                AdminAudit(
+                    admin_user_id=None,
+                    action="bounty_cancelled",
+                    target=f"bounty:{bounty.id}",
+                    detail_json=json.dumps(
+                        {
+                            "bounty_id": bounty.id,
+                            "publisher_user_id": user.id,
+                            "refund_diamonds": refund,
+                            "diamonds_after": user.diamonds,
+                        },
+                        ensure_ascii=False,
+                        sort_keys=True,
+                    ),
+                )
+            )
+            db.commit()
+            db.refresh(bounty)
+            log_event(
+                logging.INFO,
+                "bounty.cancelled",
+                bounty_id=bounty.id,
+                publisher_user_id=user.id,
+                refund_diamonds=refund,
+            )
+            return bounty
 
 
 def get_valid_bounty_temp_material(db: Session, user: User, temp_material_id: int, object_id: int) -> tuple[BountyTempMaterial, GameObject]:

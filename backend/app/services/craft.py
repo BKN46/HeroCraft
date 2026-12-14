@@ -16,7 +16,7 @@ from ..db import release_connection
 from ..models import GameObject, ObjectCategoryAssignment, PlazaCraftUse, Recipe, User
 from .bitmap import has_object
 from .bounties import consume_bounty_temp_material, get_valid_bounty_temp_material
-from .llm import LLMObjectResult, generate_craft_result
+from .llm import LLMObjectResult, generate_craft_result, llm_failure_public_message
 from .language import to_simplified_text
 from .metrics import increment, observe
 from .object_bans import ensure_object_not_banned
@@ -35,6 +35,7 @@ from .runtime_logging import log_event
 
 CraftOperation = Literal["add", "subtract"]
 RecipeCacheKey = tuple[str, int, int]
+CRAFT_GENERATION_TIMEOUT_SECONDS = 65
 
 
 @dataclass(frozen=True)
@@ -309,6 +310,15 @@ def _finish_plaza_use(
     db.flush()
 
 
+def _cancel_plaza_use_for_llm_error(db: Session, record: PlazaCraftUse | None) -> None:
+    """Keep the failed provider attempt auditable without charging a use."""
+    if record is None:
+        return
+    record.result_status = "llm_error"
+    record.result_object_id = None
+    db.flush()
+
+
 def _reload_plaza_use(db: Session, record: PlazaCraftUse | None) -> PlazaCraftUse | None:
     if record is None:
         return None
@@ -565,14 +575,32 @@ async def craft_objects(
         release_connection(db, commit=False)
         increment("craft.cache_misses")
         try:
-            timed = await generate_craft_result(
-                llm_a,
-                llm_b,
-                operation,
-                user_id=user_id,
-                source="player",
-                context={"pair": list(key[1:]), "plaza": plaza_input is not None},
+            async with asyncio.timeout(CRAFT_GENERATION_TIMEOUT_SECONDS):
+                timed = await generate_craft_result(
+                    llm_a,
+                    llm_b,
+                    operation,
+                    user_id=user_id,
+                    source="player",
+                    context={"pair": list(key[1:]), "plaza": plaza_input is not None},
+                )
+        except TimeoutError as exc:
+            increment("craft.errors")
+            log_event(
+                logging.WARNING,
+                "craft.generation_timeout",
+                operation=operation,
+                pair=key[1:],
+                timeout_seconds=CRAFT_GENERATION_TIMEOUT_SECONDS,
             )
+            plaza_use = _reload_plaza_use(db, plaza_use)
+            _cancel_plaza_use_for_llm_error(db, plaza_use)
+            if plaza_use is not None:
+                db.commit()
+            raise HTTPException(
+                status_code=504,
+                detail="AI调用超时，本次不扣费，请稍后再试",
+            ) from exc
         except RuntimeError as exc:
             increment("craft.errors")
             log_event(
@@ -584,10 +612,13 @@ async def craft_objects(
                 failure_reason=str(exc),
             )
             plaza_use = _reload_plaza_use(db, plaza_use)
-            _finish_plaza_use(db, plaza_use, "error")
+            _cancel_plaza_use_for_llm_error(db, plaza_use)
             if plaza_use is not None:
                 db.commit()
-            raise HTTPException(status_code=502, detail="合成生成暂时失败，请稍后重试") from exc
+            raise HTTPException(
+                status_code=502,
+                detail=llm_failure_public_message(exc, "合成生成暂时失败，请稍后重试"),
+            ) from exc
         user = db.get(User, user_id)
         if user is None:
             raise HTTPException(status_code=401, detail="登录状态已失效")

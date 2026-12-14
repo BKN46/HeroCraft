@@ -16,11 +16,13 @@ from .db import Base, engine, session_scope
 from .routers import admin, auth, battles, bounties, craft, daily_contest, loadouts, objects, plaza, redemption, scenes, social, speedruns, wallet, wishing_lamp
 from .security import COOKIE_NAME, decode_token
 from .services.bootstrap import bootstrap_database
+from .services.battle_images import recover_pending_battle_image_generations
 from .services.craft import load_recipe_cache
 from .services.metrics import increment, observe
 from .services.request_limits import RequestLimiter, is_object_detail_request
 from .services.runtime_logging import configure_logging, log_event, log_exception_event, sanitize_for_log
 from .services.llm_usage import reset_current_request_id, set_current_request_id
+from .services.llm_providers import initialize_llm_provider
 from .services.scene_leaderboard import refresh_all_scene_leaderboards
 from .services.tasks import create_task_manager
 
@@ -50,6 +52,8 @@ def create_app() -> FastAPI:
         Base.metadata.create_all(bind=engine)
         with session_scope() as db:
             bootstrap_database(db)
+            initialize_llm_provider(db)
+            recover_pending_battle_image_generations(db)
             refresh_all_scene_leaderboards(db)
             load_recipe_cache(db)
         if task_manager is not None:

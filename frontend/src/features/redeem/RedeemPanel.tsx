@@ -6,7 +6,7 @@ import type { AdminCodeBatch, PlazaStatus, User, WalletExchangeTarget } from "..
 
 const OBJECT_STORAGE_PURCHASE_UNIT = 100;
 const OBJECT_STORAGE_PURCHASE_COST = 100;
-const OBJECT_STORAGE_MAX_LIMIT = 5000;
+const OBJECT_STORAGE_MAX_LIMIT = 20000;
 
 export function RedeemPanel({
   isAdmin,
@@ -24,14 +24,12 @@ export function RedeemPanel({
       | "diamonds"
       | "stamina"
       | "stamina_max"
-      | "stamina_reserve"
-      | "stamina_reserve_max"
+      | "stamina_refresh_at"
+      | "permanent_stamina"
       | "battle_chances"
       | "object_storage_count"
       | "object_storage_limit"
     > & {
-      stamina_next_recovery_at?: string | null;
-      stamina_reserve_next_recovery_at?: string | null;
     }
   ) => void;
   currentUser: User;
@@ -88,10 +86,8 @@ export function RedeemPanel({
         diamonds: result.diamonds,
         stamina: result.stamina,
         stamina_max: result.stamina_max,
-        stamina_next_recovery_at: result.stamina_next_recovery_at,
-        stamina_reserve: result.stamina_reserve,
-        stamina_reserve_max: result.stamina_reserve_max,
-        stamina_reserve_next_recovery_at: result.stamina_reserve_next_recovery_at,
+        stamina_refresh_at: result.stamina_refresh_at,
+        permanent_stamina: result.permanent_stamina,
         battle_chances: result.battle_chances,
         object_storage_count: result.object_storage_count,
         object_storage_limit: result.object_storage_limit
@@ -168,9 +164,8 @@ export function RedeemPanel({
     Math.floor((OBJECT_STORAGE_MAX_LIMIT - currentUser.object_storage_limit) / OBJECT_STORAGE_PURCHASE_UNIT)
   );
   const plazaCost = plazaStatus?.next_purchase_cost ?? 1000;
-  const staminaWouldExceed = currentUser.stamina + staminaAmount > currentUser.stamina_max;
   const storageWouldExceed = currentUser.object_storage_limit + storageAdded > OBJECT_STORAGE_MAX_LIMIT;
-  const staminaExchangeDisabled = !!exchanging || staminaAmount <= 0 || staminaWouldExceed || currentUser.diamonds < staminaCost;
+  const staminaExchangeDisabled = !!exchanging || staminaAmount <= 0 || currentUser.diamonds < staminaCost;
   const chanceExchangeDisabled = !!exchanging || chanceAmount <= 0 || currentUser.diamonds < chanceCost;
   const storageExchangeDisabled =
     !!exchanging || storageAmount <= 0 || storageWouldExceed || currentUser.diamonds < storageCost;
@@ -207,8 +202,8 @@ export function RedeemPanel({
         <div className="wallet-stats">
           <span><strong>{currentUser.diamonds}</strong> 钻石</span>
           <span><strong>{currentUser.wish_points}</strong> 许愿值</span>
-          <span><strong>{currentUser.stamina}/{currentUser.stamina_max}</strong> 体力</span>
-          <span><strong>{currentUser.stamina_reserve}/{currentUser.stamina_reserve_max}</strong> 休息储备</span>
+          <span><strong>{currentUser.stamina}/{currentUser.stamina_max}</strong> 今日免费体力</span>
+          <span><strong>{currentUser.permanent_stamina}</strong> 永久体力</span>
           <span><strong>{currentUser.battle_chances}</strong> 挑战次数</span>
           <span><strong>{currentUser.object_storage_count}/{currentUser.object_storage_limit}</strong> 对象库</span>
           <span><strong>{plazaStatus ? plazaStatus.remaining_today : "--"}</strong> 广场合成</span>
@@ -217,11 +212,11 @@ export function RedeemPanel({
           <article className="wallet-exchange-card">
             <div>
               <h4><FlaskConical size={17} /> 购买体力</h4>
-              <p>每 100 钻石兑换 1 点普通体力，不能超过上限 {currentUser.stamina_max}，不会补充休息储备。</p>
+              <p>每 100 钻石兑换 1 点永久体力，无上限且不会过期。</p>
             </div>
             <label>
               兑换数量
-              <input type="number" min={1} max={currentUser.stamina_max} value={staminaAmount} onChange={(event) => setStaminaAmount(Number(event.target.value))} />
+              <input type="number" min={1} value={staminaAmount} onChange={(event) => setStaminaAmount(Number(event.target.value))} />
             </label>
             <div className="wallet-exchange-footer">
               <span>消耗 {staminaCost} 钻石</span>
@@ -230,7 +225,7 @@ export function RedeemPanel({
                 onClick={() => exchange("stamina", staminaAmount)}
                 disabled={staminaExchangeDisabled}
               >
-                {exchanging === "stamina" ? "兑换中" : staminaWouldExceed ? "已达上限" : "兑换体力"}
+                  {exchanging === "stamina" ? "兑换中" : "兑换体力"}
               </button>
             </div>
           </article>

@@ -20,7 +20,7 @@ from .language import (
     validate_no_china_sensitive_political_content,
     validate_no_disallowed_adult_content,
 )
-from .llm import LLMWishResult, generate_wish_result
+from .llm import LLMWishResult, generate_wish_result, llm_failure_public_message
 from .metrics import increment
 from .object_bans import ensure_object_not_banned
 from .object_catalog import ObjectCatalogFull, create_game_object
@@ -124,7 +124,10 @@ async def make_wish(db: Session, user: User, wish: str) -> dict[str, Any]:
                 db.commit()
             increment("wish_lamp.errors")
             log_exception_event("wish_lamp.generation_failed", exc, user_id=user_id)
-            raise HTTPException(status_code=502, detail="神灯暂时失灵，请稍后再试") from exc
+            raise HTTPException(
+                status_code=502,
+                detail=llm_failure_public_message(exc, "神灯暂时失灵，请稍后再试"),
+            ) from exc
 
         user = db.get(User, user_id)
         if user is None:

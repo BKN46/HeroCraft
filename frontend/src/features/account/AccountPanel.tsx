@@ -142,7 +142,7 @@ export function AccountPanel({
           <div className="account-stat-row">
             <span>钻石 {user.diamonds}</span>
             <span>许愿值 {user.wish_points}</span>
-            <span>体力 {user.stamina}/{user.stamina_max} · 储备 {user.stamina_reserve}/{user.stamina_reserve_max}</span>
+            <span>今日免费体力 {user.stamina}/{user.stamina_max} · 永久体力 {user.permanent_stamina}</span>
             <span>战斗次数 {user.battle_chances}</span>
           </div>
           {profileError && <p className="form-error">{profileError}</p>}

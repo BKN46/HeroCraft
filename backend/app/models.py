@@ -54,6 +54,9 @@ class User(Base):
     battle_chances: Mapped[int] = mapped_column(Integer, default=5)
     battle_chances_date: Mapped[date] = mapped_column(Date, default=date.today)
     stamina: Mapped[int] = mapped_column(Integer, default=30)
+    stamina_date: Mapped[date] = mapped_column(Date, default=date.today)
+    permanent_stamina: Mapped[int] = mapped_column(Integer, default=0)
+    # Legacy columns are retained so the additive migration stays reversible.
     stamina_reserve: Mapped[int] = mapped_column(Integer, default=0)
     stamina_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     diamonds: Mapped[int] = mapped_column(Integer, default=0)
@@ -370,6 +373,36 @@ class Battle(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class BattleImageGeneration(Base):
+    __tablename__ = "battle_image_generations"
+    __table_args__ = (
+        UniqueConstraint("battle_id", "user_id", name="uq_battle_image_generation_battle_user"),
+        UniqueConstraint("request_token", name="uq_battle_image_generation_request_token"),
+        UniqueConstraint("image_token", name="uq_battle_image_generation_image_token"),
+        Index("ix_battle_image_generations_status_updated", "status", "updated_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    battle_id: Mapped[int] = mapped_column(ForeignKey("battles.id"), index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="failed", index=True)
+    request_token: Mapped[str] = mapped_column(String(64))
+    charge_reserved: Mapped[bool] = mapped_column(Boolean, default=False)
+    cost_diamonds: Mapped[int] = mapped_column(Integer, default=500)
+    image_token: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    image_version: Mapped[int] = mapped_column(Integer, default=0)
+    style_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    prompt_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    prompt_llm_raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    provider: Mapped[str] = mapped_column(String(40), default="volcengine_ark")
+    model: Mapped[str] = mapped_column(String(120), default="")
+    last_error: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    pending_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    generated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class SceneLeaderboardCache(Base):
     __tablename__ = "scene_leaderboard_caches"
 
@@ -630,6 +663,26 @@ class AdminAudit(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class LLMProviderSetting(Base):
+    __tablename__ = "llm_provider_settings"
+
+    key: Mapped[str] = mapped_column(String(32), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(40), default="deepseek")
+    updated_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+class LLMProviderProfile(Base):
+    __tablename__ = "llm_provider_profiles"
+
+    provider: Mapped[str] = mapped_column(String(40), primary_key=True)
+    model: Mapped[str] = mapped_column(String(120))
+    request_parameters_json: Mapped[str] = mapped_column(Text, default="{}")
+    diamonds_per_million_tokens: Mapped[int] = mapped_column(Integer, default=9000)
+    updated_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class LLMTokenUsageRecord(Base):
     __tablename__ = "llm_token_usage_records"
     __table_args__ = (
@@ -654,6 +707,7 @@ class LLMTokenUsageRecord(Base):
     prompt_tokens: Mapped[int] = mapped_column(Integer, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, default=0)
     total_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    diamonds_per_million_tokens: Mapped[int] = mapped_column(Integer, default=9000)
     raw_usage_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_type: Mapped[str | None] = mapped_column(String(80), nullable=True)

@@ -12,7 +12,13 @@ from ..schemas import BattleMode, LoadoutDeleteResponse, LoadoutOut, LoadoutSave
 from ..security import get_current_user
 from ..services.battle import loadout_data_to_snapshot, loadout_review_snapshot, validate_loadout_data
 from ..services.equipment_enrichment import apply_equipment_enrichment_result, load_equipment_for_enrichment
-from ..services.llm import LLMLoadoutReviewResult, LLMEquipmentEnrichmentResult, generate_equipment_enrichment, review_loadout_for_scene
+from ..services.llm import (
+    LLMLoadoutReviewResult,
+    LLMEquipmentEnrichmentResult,
+    generate_equipment_enrichment,
+    llm_failure_public_message,
+    review_loadout_for_scene,
+)
 from ..services.scenes import BATTLE_SCENES, CASUAL_SCENE_ID, require_battle_scene, scene_review_payload
 
 router = APIRouter(prefix="/loadouts", tags=["loadouts"])
@@ -118,7 +124,10 @@ async def save_loadout(
                     },
                 )
             except RuntimeError as exc:
-                raise HTTPException(status_code=502, detail="装备词条补齐暂时失败，请稍后重试") from exc
+                raise HTTPException(
+                    status_code=502,
+                    detail=llm_failure_public_message(exc, "装备词条补齐暂时失败，请稍后重试"),
+                ) from exc
             assert isinstance(timed.data, LLMEquipmentEnrichmentResult)
             fresh_equipment = load_equipment_for_enrichment(db, object_ids=enrichment_ids, only_missing=False)
             apply_equipment_enrichment_result(
@@ -140,7 +149,10 @@ async def save_loadout(
                 context={"scene_id": scene.id, "mode": mode},
             )
         except RuntimeError as exc:
-            raise HTTPException(status_code=502, detail="阵容场景审核暂时失败，请稍后重试") from exc
+            raise HTTPException(
+                status_code=502,
+                detail=llm_failure_public_message(exc, "阵容场景审核暂时失败，请稍后重试"),
+            ) from exc
         assert isinstance(timed_review.data, LLMLoadoutReviewResult)
         review_raw_response = timed_review.raw
         review_reason = timed_review.data.reason

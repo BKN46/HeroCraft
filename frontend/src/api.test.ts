@@ -45,10 +45,8 @@ describe("api client", () => {
         sync_remaining_today: 5,
         stamina: 30,
         stamina_max: 30,
-        stamina_next_recovery_at: null,
-        stamina_reserve: 0,
-        stamina_reserve_max: 60,
-        stamina_reserve_next_recovery_at: null,
+        stamina_refresh_at: "2026-07-04T00:00:00+08:00",
+        permanent_stamina: 100,
         diamonds: 0,
         wish_points: 0,
         object_storage_count: 4,
@@ -86,10 +84,8 @@ describe("api client", () => {
         sync_remaining_today: 5,
         stamina: 30,
         stamina_max: 30,
-        stamina_next_recovery_at: null,
-        stamina_reserve: 0,
-        stamina_reserve_max: 60,
-        stamina_reserve_next_recovery_at: null,
+        stamina_refresh_at: "2026-07-04T00:00:00+08:00",
+        permanent_stamina: 100,
         diamonds: 0,
         wish_points: 0,
         object_storage_count: 4,
@@ -236,6 +232,7 @@ describe("api client", () => {
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => mine } as Response)
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => bounty } as Response)
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ bounty, payout_diamonds: 400, diamonds: 900 }) } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ bounty: { ...bounty, status: "cancelled" }, diamonds: 1_400 }) } as Response)
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ success: false, cached: true, new_discovery: false, first_discovery: false }) } as Response);
 
     await expect(api.bountyStatus()).resolves.toEqual(status);
@@ -258,6 +255,11 @@ describe("api client", () => {
         method: "POST",
         body: JSON.stringify({ object_id: 9 })
       })
+    );
+    await expect(api.cancelBounty(3)).resolves.toEqual({ bounty: { ...bounty, status: "cancelled" }, diamonds: 1_400 });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/bounties/3",
+      expect.objectContaining({ method: "DELETE" })
     );
     await expect(api.plazaCraft([
       { object_id: 1, source: "owned" },
@@ -439,6 +441,34 @@ describe("api client", () => {
     expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/battle-scenes/casual/leaderboard", expect.any(Object));
   });
 
+  it("starts and polls battle image generation", async () => {
+    const responseBody = {
+      image_generation: {
+        status: "pending",
+        has_image: false,
+        image_version: 0,
+        cost_diamonds: 500
+      },
+      diamonds: 500
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({ ok: true, status: 202, json: async () => responseBody } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => responseBody } as Response);
+
+    await expect(api.generateBattleImage(7, "request-token-123456", "写实照片风格")).resolves.toEqual(responseBody);
+    await expect(api.battleImageGeneration(7)).resolves.toEqual(responseBody);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/battles/7/image-generation",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ request_token: "request-token-123456", style_prompt: "写实照片风格" })
+      })
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "/api/battles/7/image-generation", expect.any(Object));
+  });
+
   it("manages player and admin custom battle scenes", async () => {
     const scene = {
       id: "custom-7",
@@ -497,10 +527,8 @@ describe("api client", () => {
       diamonds: 900,
       stamina: 30,
       stamina_max: 30,
-      stamina_next_recovery_at: null,
-      stamina_reserve: 0,
-      stamina_reserve_max: 60,
-      stamina_reserve_next_recovery_at: null,
+      stamina_refresh_at: "2026-07-04T00:00:00+08:00",
+      permanent_stamina: 100,
       battle_chances: 5,
       object_storage_count: 2000,
       object_storage_limit: 2100,
@@ -603,6 +631,52 @@ describe("api client", () => {
 
     await expect(api.adminCraftPath(9)).resolves.toEqual(craftPath);
     expect(fetchMock).toHaveBeenLastCalledWith("/api/admin/objects/9/craft-path", expect.any(Object));
+  });
+
+  it("reads and switches the admin LLM provider", async () => {
+    const providerSettings = {
+      active_provider: "deepseek",
+      options: [
+        { name: "deepseek", label: "DeepSeek", model: "deepseek-v4-flash", configured: true, available: true, request_parameters: {}, diamonds_per_million_tokens: 9000 },
+        { name: "qwen", label: "自部署 Qwen", model: "qwen38", configured: true, available: true, request_parameters: {}, diamonds_per_million_tokens: 9000 },
+        { name: "zhipu", label: "智谱 GLM", model: "glm-5.3-flash", configured: true, available: true, request_parameters: {}, diamonds_per_million_tokens: 9000 }
+      ],
+      updated_at: "2026-08-21T00:00:00Z"
+    };
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => providerSettings
+    } as Response);
+
+    await expect(api.adminLlmProvider()).resolves.toEqual(providerSettings);
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/admin/llm-provider", expect.any(Object));
+
+    await api.adminUpdateLlmProvider("qwen");
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/admin/llm-provider",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ provider: "qwen" })
+      })
+    );
+
+    await api.adminUpdateLlmProviderProfile("zhipu", {
+      model: "glm-5.3-flash",
+      request_parameters: { temperature: 0.4 },
+      diamonds_per_million_tokens: 12000
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/admin/llm-provider/zhipu/profile",
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({
+          model: "glm-5.3-flash",
+          request_parameters: { temperature: 0.4 },
+          diamonds_per_million_tokens: 12000
+        })
+      })
+    );
   });
 
   it("calls admin recipe creation and manual updates", async () => {

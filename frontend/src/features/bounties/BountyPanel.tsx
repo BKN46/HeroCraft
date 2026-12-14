@@ -1,4 +1,4 @@
-import { Gem, LoaderCircle, PlusCircle, RefreshCcw, Search, Send, Target } from "lucide-react";
+import { Ban, Gem, LoaderCircle, PlusCircle, RefreshCcw, Search, Send, Target } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api, type ApiRequestOptions } from "../../api";
 import { isObjectUsable } from "../../gameRules";
@@ -40,6 +40,7 @@ export function matchingObjects(objects: GameObject[], bounty: Bounty): GameObje
 function bountyStatusLabel(status: string): string {
   if (status === "active") return "进行中";
   if (status === "claimed") return "已完成";
+  if (status === "cancelled") return "已撤销";
   return status;
 }
 
@@ -140,6 +141,23 @@ export function BountyPanel({
       const response = await api.submitBounty(bounty.id, Number(objectId));
       onUserPatched({ diamonds: response.diamonds });
       onToast(`悬赏完成，获得 ${response.payout_diamonds} 钻石`);
+      await loadBounties({ suppressRecoverableError: true });
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setAction(null);
+    }
+  }
+
+  async function cancelBounty(bounty: Bounty) {
+    if (bounty.publisher_user_id !== user.id || bounty.status !== "active") return;
+    if (!window.confirm(`确认撤销“${bounty.target_names.join(" / ")}”悬赏？${bounty.reward_diamonds} 钻石将退回。`)) return;
+    setAction(`cancel:${bounty.id}`);
+    setError("");
+    try {
+      const response = await api.cancelBounty(bounty.id);
+      onUserPatched({ diamonds: response.diamonds });
+      onToast(`悬赏已撤销，退回 ${bounty.reward_diamonds} 钻石`);
       await loadBounties({ suppressRecoverableError: true });
     } catch (err) {
       setError(errorText(err));
@@ -281,23 +299,37 @@ export function BountyPanel({
                 <span>{bountyStatusLabel(bounty.status)}</span>
               </div>
               <div className="bounty-submit-row">
-                <select
-                  value={selected}
-                  onChange={(event) => setSelectedSubmitObjects((current) => ({ ...current, [bounty.id]: Number(event.target.value) || "" }))}
-                  disabled={isOwn || !options.length || !!action}
-                  aria-label="选择提交对象"
-                >
-                  <option value="">{isOwn ? "我的悬赏" : options.length ? "选择对象" : "无匹配对象"}</option>
-                  {options.map((object) => (
-                    <option key={object.id} value={object.id}>
-                      {object.emoji} {object.name} · {typeLabels[object.type]}
-                    </option>
-                  ))}
-                </select>
-                <button className="primary-button" onClick={() => void submitBounty(bounty)} disabled={isOwn || !selected || !!action}>
-                  {action === `submit:${bounty.id}` ? <LoaderCircle size={16} className="spin-icon" /> : <Send size={16} />}
-                  提交
-                </button>
+                {isOwn ? (
+                  <button
+                    className="danger-button subtle"
+                    onClick={() => void cancelBounty(bounty)}
+                    disabled={!!action}
+                    title="撤销悬赏并退回奖励钻石"
+                  >
+                    {action === `cancel:${bounty.id}` ? <LoaderCircle size={16} className="spin-icon" /> : <Ban size={16} />}
+                    撤销
+                  </button>
+                ) : (
+                  <>
+                    <select
+                      value={selected}
+                      onChange={(event) => setSelectedSubmitObjects((current) => ({ ...current, [bounty.id]: Number(event.target.value) || "" }))}
+                      disabled={!options.length || !!action}
+                      aria-label="选择提交对象"
+                    >
+                      <option value="">{options.length ? "选择对象" : "无匹配对象"}</option>
+                      {options.map((object) => (
+                        <option key={object.id} value={object.id}>
+                          {object.emoji} {object.name} · {typeLabels[object.type]}
+                        </option>
+                      ))}
+                    </select>
+                    <button className="primary-button" onClick={() => void submitBounty(bounty)} disabled={!selected || !!action}>
+                      {action === `submit:${bounty.id}` ? <LoaderCircle size={16} className="spin-icon" /> : <Send size={16} />}
+                      提交
+                    </button>
+                  </>
+                )}
               </div>
             </article>
           );

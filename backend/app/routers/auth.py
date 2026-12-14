@@ -13,7 +13,7 @@ from ..schemas import AuthRequest, AuthResponse, ChangePasswordRequest, ProfileU
 from ..security import clear_auth_cookie, get_current_user, hash_password, set_auth_cookie, verify_password
 from ..services.bootstrap import grant_initial_objects
 from ..services.battle import reset_daily_counters
-from ..services.economy import STAMINA_MAX, STAMINA_RESERVE_MAX, settle_stamina, stamina_next_recovery_at, stamina_reserve_next_recovery_at
+from ..services.economy import NEW_PLAYER_PERMANENT_STAMINA, STAMINA_MAX, game_date, settle_stamina, stamina_refresh_at
 from ..services.client_ip import client_ip_from_request
 from ..services.nickname_review import sync_public_nickname_snapshots, validate_player_nickname
 from ..services.player_objects import object_storage_limit, player_object_count, reset_player_objects
@@ -36,10 +36,8 @@ def user_public(db: Session, user: User) -> UserPublic:
         sync_remaining_today=max(0, SYNC_DAILY_LIMIT - user.sync_count),
         stamina=user.stamina,
         stamina_max=STAMINA_MAX,
-        stamina_next_recovery_at=stamina_next_recovery_at(user),
-        stamina_reserve=user.stamina_reserve,
-        stamina_reserve_max=STAMINA_RESERVE_MAX,
-        stamina_reserve_next_recovery_at=stamina_reserve_next_recovery_at(user),
+        stamina_refresh_at=stamina_refresh_at(user),
+        permanent_stamina=user.permanent_stamina,
         diamonds=user.diamonds,
         wish_points=int(getattr(user, "wish_points", 0) or 0),
         object_storage_count=player_object_count(db, user.id),
@@ -72,8 +70,8 @@ def register(
         password_hash=hash_password(payload.password),
         battle_chances_date=date.today(),
         stamina=STAMINA_MAX,
-        stamina_reserve=0,
-        stamina_updated_at=now,
+        stamina_date=game_date(now),
+        permanent_stamina=NEW_PLAYER_PERMANENT_STAMINA,
         diamonds=0,
         wish_points=0,
         sync_count_date=date.today(),
@@ -109,6 +107,7 @@ def login(
     login_ip = client_ip_from_request(request)
     if login_ip is not None:
         user.last_login_ip = login_ip
+    settle_stamina(user)
     set_auth_cookie(response, user.id)
     db.commit()
     return AuthResponse(user=user_public(db, user))
@@ -123,6 +122,7 @@ def logout(response: Response) -> dict[str, bool]:
 @router.get("/me", response_model=AuthResponse)
 def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> AuthResponse:
     reset_daily_counters(user)
+    settle_stamina(user)
     db.commit()
     return AuthResponse(user=user_public(db, user))
 
@@ -145,6 +145,7 @@ def update_profile(
             sync_public_nickname_snapshots(db, user_id=user.id, nickname=nickname)
         if payload.craft_category_inheritance_enabled is not None:
             user.craft_category_inheritance_enabled = payload.craft_category_inheritance_enabled
+        settle_stamina(user)
         db.commit()
     except IntegrityError as exc:
         db.rollback()
@@ -168,5 +169,6 @@ def change_password(
 @router.post("/reset-objects", response_model=AuthResponse)
 def reset_objects(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> AuthResponse:
     reset_player_objects(db, user)
+    settle_stamina(user)
     db.commit()
     return AuthResponse(user=user_public(db, user))

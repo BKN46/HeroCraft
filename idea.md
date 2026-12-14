@@ -8,7 +8,7 @@
 
 - 前端：React（优先适配移动端）
 - 后端：Python
-- 大模型：deepseek-v4-pro（合成与战斗共用），API Key 留在配置文件中手动填写
+- 大模型：DeepSeek、自部署 Qwen 或智谱官方 GLM（合成与战斗共用），由管理员在预配置供应商间切换，API Key 只保留在服务端配置
 - 持久化：SQLite
 - 客户端存储：IndexedDB（玩家已发现对象列表）
 - 缓存：内存中以 `sorted(原材料ID列表)` 为 key、合成结果 ID 为 value，定时同步至 SQLite
@@ -200,7 +200,7 @@
 
 ## 十、LLM 调用策略
 
-- 合成判定与战斗判定共用 deepseek-v4-flash
+- 合成判定与战斗判定共用管理员当前选择的文本 LLM 供应商；可在 deepseek-v4-flash、自部署 Qwen 和智谱 glm-5.3-flash 间切换，每个供应商的模型、额外调用参数和 token 折合钻石比例可单独配置
 - 不做全局限流
 - 所有 LLM 接口异常兜底重试，最多 3 次
 - 合成结果全局缓存（只生成一次）

@@ -40,10 +40,17 @@ source .env
 set +a
 ```
 
-默认建议保持 `HEROCRAFT_LLM_MOCK=true`，这样本地测试和开发不会消耗真实 LLM 额度。接入真实 DeepSeek 时设置：
+默认建议保持 `HEROCRAFT_LLM_MOCK=true`，这样本地测试和开发不会消耗真实 LLM 额度。接入真实供应商时设置：
 
 ```bash
 DEEPSEEK_API_KEY=...
+HEROCRAFT_LLM_DEFAULT_PROVIDER=deepseek
+HEROCRAFT_QWEN_CHAT_COMPLETIONS_URL=https://qwen.example/v1/chat/completions
+HEROCRAFT_QWEN_API_KEY=
+HEROCRAFT_QWEN_MODEL=qwen38
+HEROCRAFT_ZHIPU_CHAT_COMPLETIONS_URL=https://open.bigmodel.cn/api/paas/v4/chat/completions
+HEROCRAFT_ZHIPU_API_KEY=...
+HEROCRAFT_ZHIPU_MODEL=glm-5.3-flash
 HEROCRAFT_LLM_MOCK=false
 HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true
 ```
@@ -105,7 +112,24 @@ http://localhost:5173
 
 ## 生产部署
 
+### 本机 systemd 托管（2026-09-10）
+
+正式后端已由 `/etc/systemd/system/herocraft.service` 托管并启用开机自启，
+工作目录 `/ssd/herocraft`，加载现有 `.env`，使用 `/usr/bin/python3` 在
+`0.0.0.0:36025` 启动 Uvicorn。内存预算为 8 GiB，异常退出后自动重启。
+当前 PostgreSQL 容器 `herocraft-postgres` 沿用已有 Docker 重启策略。
+生产前端仍由 Nginx 托管 `frontend/dist`。
+
+`./update_service.sh -b` 会自动识别已安装的 `herocraft.service`；没有该单元
+时才使用原来的 screen 启动方式，也可显式设置 `HEROCRAFT_BACKEND_SERVICE`。
+纯服务恢复用 `systemctl restart herocraft`，无需重复构建或执行迁移。
+
+本次恢复确认数据库迁移为 `0043_llm_provider_profiles`，与源码 head 一致；
+`/health` 返回 200，Nginx `/api/plaza/status` 未登录返回预期 401。
+
 ### 环境变量
+
+生产环境需要独立的 `HEROCRAFT_SECRET_KEY`。未配置时，应用会在当前进程内生成临时密钥。
 
 生产环境至少应配置：
 
@@ -117,7 +141,17 @@ DEEPSEEK_API_KEY=<deepseek-key>
 HEROCRAFT_LLM_MOCK=false
 HEROCRAFT_LLM_MODEL=deepseek-v4-pro
 HEROCRAFT_WISH_LAMP_LLM_MODEL=deepseek-v4-pro
+HEROCRAFT_LLM_DEFAULT_PROVIDER=deepseek
+HEROCRAFT_QWEN_CHAT_COMPLETIONS_URL=https://qwen.example/v1/chat/completions
+HEROCRAFT_QWEN_API_KEY=
+HEROCRAFT_QWEN_MODEL=qwen38
 HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true
+HEROCRAFT_BATTLE_IMAGE_API_KEY=<volcengine-ark-key>
+HEROCRAFT_BATTLE_IMAGE_API_URL=https://ark.cn-beijing.volces.com/api/v3/images/generations
+HEROCRAFT_BATTLE_IMAGE_MODEL=doubao-seedream-5-0-260128
+HEROCRAFT_BATTLE_IMAGE_SIZE=2400x1600
+HEROCRAFT_BATTLE_IMAGE_STORAGE_DIR=/ssd/herocraft/data/battle_images
+HEROCRAFT_BATTLE_IMAGE_MOCK=false
 HEROCRAFT_ADMIN_LOGIN=admin
 HEROCRAFT_ADMIN_PASSWORD=<bootstrap-password>
 HEROCRAFT_ADMIN_NICKNAME=管理员
@@ -137,7 +171,7 @@ VITE_API_BASE_URL=/api
 
 后台调度器默认启用；当前只刷新场景胜场 TOP10 缓存并执行一致性检查。场景榜默认每 10 分钟刷新，可通过 `HEROCRAFT_SCENE_LEADERBOARD_REFRESH_INTERVAL_SECONDS` 调整。旧 ELO/赛季/自动平衡结构保留历史兼容，但不再注册活跃后台任务。
 
-标准合成、战斗、日赛等 LLM 流程继续使用 `HEROCRAFT_LLM_MODEL`。神灯许愿单独读取 `HEROCRAFT_WISH_LAMP_LLM_MODEL`，默认 `deepseek-v4-pro`，日志和指标使用 `llm.wish_lamp.*` 前缀并记录实际 model，便于排查是否误走标准模型。每次真实或 mock LLM provider 请求尝试会写入 `llm_token_usage_records`，用于未来按实际 token 用量计费；生产默认保持 `HEROCRAFT_LLM_USAGE_RECORDING_ENABLED=true`。
+DeepSeek 使用 `DEEPSEEK_BASE_URL`、`DEEPSEEK_API_KEY`、`HEROCRAFT_LLM_MODEL`，神灯在 DeepSeek 模式下可单独使用 `HEROCRAFT_WISH_LAMP_LLM_MODEL`。自部署 Qwen 使用完整的 `HEROCRAFT_QWEN_CHAT_COMPLETIONS_URL`、可选 Bearer key 和 `HEROCRAFT_QWEN_MODEL`，并附加 `enable_thinking=false`。智谱官方 GLM 使用 `HEROCRAFT_ZHIPU_CHAT_COMPLETIONS_URL`、Bearer `HEROCRAFT_ZHIPU_API_KEY` 和 `HEROCRAFT_ZHIPU_MODEL`；当前 `glm-5.3-flash` 始终思考，调用时不发送关闭思考参数。三者均使用 OpenAI Chat Completions 请求体。`HEROCRAFT_LLM_DEFAULT_PROVIDER` 只在数据库尚无选择记录时生效，之后由管理员后台切换并持久化；所有配置都只留在服务端。管理员还可在“运营 -> AI 服务”给每个供应商保存生效模型、额外 JSON 调用参数和每百万 token 钻石比例，profile 保存在 `llm_provider_profiles`，不覆盖核心 `model/messages/response_format/stream` 字段，保存不会自动切换当前供应商。所有文本功能共用当前供应商，已开始的调用不受中途切换影响。战斗图片成图仍使用独立 Ark/Seedream 配置；每次真实或 mock LLM 请求尝试继续写入 `llm_token_usage_records`，其中 `provider`、`model` 和 `diamonds_per_million_tokens` 为实际调用快照。
 
 彩蛋对象 JSON 默认读取仓库内 `backend/app/data/easter_egg_objects.json`，生产也可以把 `HEROCRAFT_EASTER_EGG_OBJECTS_PATH` 指到受运维管理的外部文件。后端启动时会按该文件覆盖 `source=easter_egg` 对象字段。
 
@@ -193,6 +227,8 @@ python -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
 
 ### SQLite 文件与备份
 
+战斗图片默认持久化到 `data/battle_images`，它与数据库中的付费生成记录共同构成玩家资产。无论生产数据库使用 SQLite 还是 PostgreSQL，备份和恢复都必须同时覆盖该目录；部署用户需要对目录有读写权限。前端重新构建不会改动这里的文件。
+
 建议将数据库放在持久化目录，例如：
 
 ```text
@@ -205,6 +241,8 @@ python -m uvicorn backend.app.main:app --reload --host 127.0.0.1 --port 8000
 cd /ssd/herocraft
 set -a; source .env; set +a
 python backend/scripts/backup_database.py --dest /var/backups/herocraft
+mkdir -p /ssd/herocraft/data/battle_images
+tar -C /ssd/herocraft/data -czf /var/backups/herocraft/battle_images_$(date +%Y%m%d_%H%M%S).tar.gz battle_images
 ```
 
 恢复前先停止后端进程，再替换 SQLite 文件并运行：

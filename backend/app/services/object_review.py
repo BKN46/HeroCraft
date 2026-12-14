@@ -24,6 +24,8 @@ from ..models import (
 from .bitmap import unset_object
 from .language import contains_china_sensitive_political_content, contains_disallowed_adult_content
 from .llm_usage import parse_llm_usage, record_llm_usage, zero_usage
+from .llm import LLMProviderBusyError
+from .llm_providers import provider_config
 from .player_objects import cleanup_loadouts_for_removed_object
 from .plaza import detach_plaza_display_uses
 
@@ -183,14 +185,18 @@ def parse_llm_review(content: str, expected_ids: set[int]) -> list[ObjectReviewD
 def review_objects_with_llm(objects: list[GameObject]) -> list[ObjectReviewDecision]:
     if not objects:
         return []
+    provider = provider_config(config=settings)
+    model = provider.model
     if settings.llm_mock:
         record_llm_usage(
             feature="object_review",
-            model=settings.llm_model,
+            provider=provider.name,
+            model=model,
             status="success",
             source="tool",
             is_mock=True,
             usage=zero_usage(),
+            diamonds_per_million_tokens=provider.diamonds_per_million_tokens,
             context={"object_ids": [int(obj.id) for obj in objects], "batch_size": len(objects)},
         )
         return [
@@ -204,8 +210,8 @@ def review_objects_with_llm(objects: list[GameObject]) -> list[ObjectReviewDecis
             )
             for obj in objects
         ]
-    if not settings.deepseek_api_key:
-        raise RuntimeError("DEEPSEEK_API_KEY is required when HEROCRAFT_LLM_MOCK=false")
+    if not provider.configured:
+        raise RuntimeError(f"{provider.label} 尚未完成服务端配置")
     prompt = json.dumps(_llm_review_payload(objects), ensure_ascii=False)
     expected_ids = {obj.id for obj in objects}
     last_error: BaseException | None = None
@@ -215,17 +221,21 @@ def review_objects_with_llm(objects: list[GameObject]) -> list[ObjectReviewDecis
         try:
             with httpx.Client(timeout=90) as client:
                 response = client.post(
-                    f"{settings.deepseek_base_url.rstrip('/')}/chat/completions",
-                    headers={"Authorization": f"Bearer {settings.deepseek_api_key}"},
+                    provider.chat_completions_url,
+                    headers=provider.headers(),
                     json={
-                        "model": settings.llm_model,
+                        "model": model,
                         "messages": [
                             {"role": "system", "content": "You are a strict JSON safety reviewer for a Chinese game dataset."},
                             {"role": "user", "content": prompt},
                         ],
                         "response_format": {"type": "json_object"},
+                        **provider.extra_body,
+                        **provider.request_parameters,
                     },
                 )
+                if getattr(response, "status_code", None) == 429:
+                    raise LLMProviderBusyError("当前AI引擎忙，请稍后再试")
                 response.raise_for_status()
             response_payload = response.json()
             usage = parse_llm_usage(response_payload)
@@ -233,24 +243,30 @@ def review_objects_with_llm(objects: list[GameObject]) -> list[ObjectReviewDecis
             decisions = parse_llm_review(content, expected_ids)
             record_llm_usage(
                 feature="object_review",
-                model=settings.llm_model,
+                provider=provider.name,
+                model=model,
                 status="success",
                 source="tool",
                 attempt=attempt,
                 usage=usage,
+                diamonds_per_million_tokens=provider.diamonds_per_million_tokens,
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 context={"object_ids": sorted(int(item) for item in expected_ids), "batch_size": len(objects)},
             )
             return decisions
         except (httpx.HTTPError, KeyError, json.JSONDecodeError, ValueError) as exc:
+            if isinstance(exc, LLMProviderBusyError):
+                raise
             last_error = exc
             record_llm_usage(
                 feature="object_review",
-                model=settings.llm_model,
+                provider=provider.name,
+                model=model,
                 status="validation_error" if isinstance(exc, (KeyError, json.JSONDecodeError, ValueError)) else "error",
                 source="tool",
                 attempt=attempt,
                 usage=usage,
+                diamonds_per_million_tokens=provider.diamonds_per_million_tokens,
                 latency_ms=int((time.perf_counter() - started) * 1000),
                 error_type=type(exc).__name__,
                 error_message=str(exc),

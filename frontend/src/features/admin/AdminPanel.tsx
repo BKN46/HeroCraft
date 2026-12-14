@@ -8,6 +8,7 @@ import {
   RotateCcw,
   Save,
   Search,
+  Settings2,
   ShieldCheck,
   Trash2,
   Users
@@ -29,6 +30,8 @@ import type {
   AdminAudit,
   AdminCraftPathResponse,
   AdminMetrics,
+  AdminLlmProviderOption,
+  AdminLlmProviderSettings,
   AdminObjectUpdatePayload,
   AdminOverview,
   AdminPlayer,
@@ -50,6 +53,14 @@ const objectSourceLabels: Record<ObjectSource, string> = {
 
 type AdminTab = "overview" | "content" | "operations" | "scenes" | "players";
 type CustomSceneStatusFilter = "all" | CustomBattleScene["status"];
+
+type LlmProviderEditorState = {
+  provider: AdminLlmProviderOption["name"];
+  label: string;
+  model: string;
+  requestParametersText: string;
+  diamondsPerMillionTokens: string;
+};
 
 const adminTabs = [
   { id: "overview", label: "总览", icon: LayoutDashboard },
@@ -125,6 +136,16 @@ function customSceneStatusLabel(status: CustomBattleScene["status"]) {
   return "管理员下架";
 }
 
+function llmProviderEditorFromOption(option: AdminLlmProviderOption): LlmProviderEditorState {
+  return {
+    provider: option.name,
+    label: option.label,
+    model: option.model,
+    requestParametersText: JSON.stringify(option.request_parameters, null, 2),
+    diamondsPerMillionTokens: String(option.diamonds_per_million_tokens)
+  };
+}
+
 export function AdminPanel({ onToast }: { onToast: (message: string) => void }) {
   const [activeTab, setActiveTab] = useState<AdminTab>("overview");
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -157,6 +178,8 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
   const [playersSearched, setPlayersSearched] = useState(false);
   const [audits, setAudits] = useState<AdminAudit[]>([]);
   const [metrics, setMetrics] = useState<AdminMetrics | null>(null);
+  const [llmProviderSettings, setLlmProviderSettings] = useState<AdminLlmProviderSettings | null>(null);
+  const [llmProviderEditor, setLlmProviderEditor] = useState<LlmProviderEditorState | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [recipesLoading, setRecipesLoading] = useState(false);
   const [objectsLoading, setObjectsLoading] = useState(false);
@@ -164,6 +187,8 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
   const [playersLoading, setPlayersLoading] = useState(false);
   const [auditsLoading, setAuditsLoading] = useState(false);
   const [metricsLoading, setMetricsLoading] = useState(false);
+  const [llmProviderLoading, setLlmProviderLoading] = useState(false);
+  const [llmProviderSaving, setLlmProviderSaving] = useState(false);
   const [dailyLoading, setDailyLoading] = useState(false);
   const [dailySaving, setDailySaving] = useState(false);
   const [speedrunChallengeLoading, setSpeedrunChallengeLoading] = useState(false);
@@ -300,6 +325,7 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
     loadOverview();
     loadAudits();
     loadMetrics();
+    loadLlmProvider();
     loadDailyContest();
     loadSpeedrunMainChallenge();
     loadCustomBattleScenes();
@@ -656,6 +682,73 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
     }
   }
 
+  async function loadLlmProvider() {
+    setLlmProviderLoading(true);
+    try {
+      setLlmProviderSettings(await api.adminLlmProvider());
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setLlmProviderLoading(false);
+    }
+  }
+
+  async function switchLlmProvider(provider: "deepseek" | "qwen" | "zhipu") {
+    if (provider === llmProviderSettings?.active_provider) return;
+    setLlmProviderSaving(true);
+    try {
+      const updated = await api.adminUpdateLlmProvider(provider);
+      setLlmProviderSettings(updated);
+      await loadAudits();
+      const selected = updated.options.find((option) => option.name === updated.active_provider);
+      onToast(`AI 服务已切换为 ${selected?.label ?? updated.active_provider}`);
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setLlmProviderSaving(false);
+    }
+  }
+
+  async function saveLlmProviderProfile(event: FormEvent) {
+    event.preventDefault();
+    if (!llmProviderEditor) return;
+
+    let requestParameters: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(llmProviderEditor.requestParametersText.trim() || "{}");
+      if (parsed === null || Array.isArray(parsed) || typeof parsed !== "object") {
+        throw new Error("not an object");
+      }
+      requestParameters = parsed as Record<string, unknown>;
+    } catch {
+      onToast("调用参数必须是有效的 JSON 对象");
+      return;
+    }
+
+    const diamondsPerMillionTokens = Number(llmProviderEditor.diamondsPerMillionTokens);
+    if (!Number.isInteger(diamondsPerMillionTokens) || diamondsPerMillionTokens < 0 || diamondsPerMillionTokens > 1_000_000) {
+      onToast("每百万 token 钻石比例必须是 0 到 1000000 的整数");
+      return;
+    }
+
+    setLlmProviderSaving(true);
+    try {
+      const updated = await api.adminUpdateLlmProviderProfile(llmProviderEditor.provider, {
+        model: llmProviderEditor.model.trim(),
+        request_parameters: requestParameters,
+        diamonds_per_million_tokens: diamondsPerMillionTokens
+      });
+      setLlmProviderSettings(updated);
+      setLlmProviderEditor(null);
+      await loadAudits();
+      onToast(`${llmProviderEditor.label} 配置已保存`);
+    } catch (err) {
+      onToast(errorText(err));
+    } finally {
+      setLlmProviderSaving(false);
+    }
+  }
+
   async function loadDailyContest() {
     setDailyLoading(true);
     try {
@@ -862,6 +955,7 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
         aria-labelledby="admin-content-tab"
         hidden={activeTab !== "content"}
       >
+
       <section className="admin-subsection">
         <div className="section-heading">
           <h3>配方管理</h3>
@@ -1169,6 +1263,110 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
       >
       <section className="admin-subsection">
         <div className="section-heading">
+          <h3>AI 服务</h3>
+          <button className="icon-text-button" onClick={loadLlmProvider} disabled={llmProviderLoading || llmProviderSaving}>
+            <RefreshCcw size={16} />
+            {llmProviderLoading ? "读取中" : "刷新"}
+          </button>
+        </div>
+        {llmProviderLoading && !llmProviderSettings ? (
+          <LoadingState label="读取 AI 服务" />
+        ) : llmProviderSettings ? (
+          <div className="admin-llm-provider-control">
+            <div className="segmented" role="group" aria-label="AI 服务供应商">
+              {llmProviderSettings.options.map((option) => (
+                <button
+                  type="button"
+                  className={llmProviderSettings.active_provider === option.name ? "active" : ""}
+                  disabled={!option.available || llmProviderSaving}
+                  onClick={() => void switchLlmProvider(option.name)}
+                  title={option.available ? `切换到 ${option.label}` : `${option.label} 尚未配置`}
+                  key={option.name}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <div className="admin-llm-provider-options">
+              {llmProviderSettings.options.map((option) => (
+                <div className="admin-llm-provider-option" key={option.name}>
+                  <strong>{option.label}</strong>
+                  <span>{option.model}</span>
+                  <span>{option.diamonds_per_million_tokens.toLocaleString()} 钻石 / 百万 token</span>
+                  <span className={`status-pill ${option.configured ? "" : "danger"}`}>
+                    {option.configured ? "已配置" : "未配置"}
+                  </span>
+                  <button
+                    className="icon-button"
+                    type="button"
+                    disabled={llmProviderSaving}
+                    onClick={() => setLlmProviderEditor(llmProviderEditorFromOption(option))}
+                    title={`配置 ${option.label}`}
+                    aria-label={`配置 ${option.label}`}
+                  >
+                    <Settings2 size={17} />
+                  </button>
+                </div>
+              ))}
+            </div>
+            {llmProviderEditor && (
+              <form className="admin-llm-provider-form" onSubmit={saveLlmProviderProfile}>
+                <div className="section-heading">
+                  <h4>{llmProviderEditor.label}</h4>
+                </div>
+                <label>
+                  模型
+                  <input
+                    value={llmProviderEditor.model}
+                    onChange={(event) => setLlmProviderEditor({ ...llmProviderEditor, model: event.target.value })}
+                    minLength={1}
+                    maxLength={120}
+                    required
+                    disabled={llmProviderSaving}
+                  />
+                </label>
+                <label>
+                  每百万 token 折合钻石
+                  <input
+                    type="number"
+                    value={llmProviderEditor.diamondsPerMillionTokens}
+                    onChange={(event) => setLlmProviderEditor({ ...llmProviderEditor, diamondsPerMillionTokens: event.target.value })}
+                    min={0}
+                    max={1_000_000}
+                    step={1}
+                    required
+                    disabled={llmProviderSaving}
+                  />
+                </label>
+                <label>
+                  调用参数（JSON）
+                  <textarea
+                    value={llmProviderEditor.requestParametersText}
+                    onChange={(event) => setLlmProviderEditor({ ...llmProviderEditor, requestParametersText: event.target.value })}
+                    maxLength={8_000}
+                    spellCheck={false}
+                    disabled={llmProviderSaving}
+                  />
+                </label>
+                <div className="action-row">
+                  <button className="text-button" type="button" onClick={() => setLlmProviderEditor(null)} disabled={llmProviderSaving}>
+                    取消
+                  </button>
+                  <button className="primary-button" disabled={llmProviderSaving || !llmProviderEditor.model.trim()}>
+                    <Save size={17} />
+                    {llmProviderSaving ? "保存中" : "保存配置"}
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        ) : (
+          <EmptyState text="暂无 AI 服务配置" />
+        )}
+      </section>
+
+      <section className="admin-subsection">
+        <div className="section-heading">
           <h3>日赛主题</h3>
           <button className="icon-text-button" onClick={loadDailyContest} disabled={dailyLoading || dailySaving}>
             <RefreshCcw size={16} />
@@ -1362,7 +1560,7 @@ export function AdminPanel({ onToast }: { onToast: (message: string) => void }) 
                 <span>{player.login}</span>
                 <em>{player.is_admin ? "管理员" : player.is_banned ? "已封禁" : "玩家"}</em>
               </div>
-              <small>钻石 {player.diamonds} · 许愿值 {player.wish_points} · 体力 {player.stamina}/{player.stamina_max} · 储备 {player.stamina_reserve}/{player.stamina_reserve_max} · 挑战 {player.battle_chances}</small>
+              <small>钻石 {player.diamonds} · 许愿值 {player.wish_points} · 免费体力 {player.stamina}/{player.stamina_max} · 永久体力 {player.permanent_stamina} · 挑战 {player.battle_chances}</small>
               <small>{player.discovered_count} 发现 · {player.battle_count} 战斗</small>
               <small>
                 最后登录 {player.last_login_at ? new Date(player.last_login_at).toLocaleString() : "未记录"} · IP {player.last_login_ip || "未记录"}

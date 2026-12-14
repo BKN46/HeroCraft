@@ -51,14 +51,7 @@ export function AppContent() {
   const now = useNow();
   const isNarrowViewport = useMediaQuery("(max-width: 860px)");
   const staminaRefreshAtRef = useRef<number | null>(null);
-  const nextStaminaAt = user?.stamina_next_recovery_at ? new Date(user.stamina_next_recovery_at).getTime() : null;
-  const nextStaminaReserveAt = user?.stamina_reserve_next_recovery_at ? new Date(user.stamina_reserve_next_recovery_at).getTime() : null;
-  const nextStaminaRefreshAt =
-    user && user.stamina < user.stamina_max
-      ? nextStaminaAt
-      : user && user.stamina_reserve < user.stamina_reserve_max
-        ? nextStaminaReserveAt
-        : null;
+  const nextStaminaRefreshAt = user?.stamina_refresh_at ? new Date(user.stamina_refresh_at).getTime() : null;
 
   useEffect(() => {
     if (!user) setActiveTab("craft");
@@ -173,7 +166,7 @@ export function AppContent() {
       />
     );
   } else if (activeTab === "messages") {
-    sidePanel = <MessagesPanel currentUser={user} />;
+    sidePanel = <MessagesPanel currentUser={user} onUserChanged={refreshUser} />;
   } else if (activeTab === "redeem") {
     sidePanel = (
       <RedeemPanel
@@ -215,17 +208,9 @@ export function AppContent() {
     sidePanel = <AdminPanel onToast={notify} />;
   }
 
-  const staminaReserveText = `储备 ${user.stamina_reserve}/${user.stamina_reserve_max}`;
-  const staminaCountdown =
-    user.stamina < user.stamina_max
-      ? nextStaminaAt
-        ? formatCompactCountdown((nextStaminaAt - now) / 1000)
-        : "--:--"
-      : user.stamina_reserve < user.stamina_reserve_max
-        ? nextStaminaReserveAt
-          ? `${staminaReserveText} · ${formatCompactCountdown((nextStaminaReserveAt - now) / 1000)}`
-          : `${staminaReserveText} · --:--`
-        : "储备已满";
+  const staminaCountdown = nextStaminaRefreshAt
+    ? `每日刷新 ${formatCompactCountdown((nextStaminaRefreshAt - now) / 1000)}`
+    : "每日刷新 --:--";
   const showMobileFeaturePage = isNarrowViewport && activeTab !== "craft" && sidePanel !== null && sidePanel !== undefined;
   const activeObjectCardScale = isNarrowViewport ? mobileObjectCardScale : desktopObjectCardScale;
 
@@ -246,8 +231,8 @@ export function AppContent() {
             <FlaskConical size={16} />
             <span className="stamina-values">
               <span>{user.stamina}/{user.stamina_max}</span>
-              {user.stamina_reserve > 0 && <span className="stamina-reserve-desktop">+{user.stamina_reserve}</span>}
-              <span className="stamina-reserve-mobile">{user.stamina_reserve}/{user.stamina_reserve_max}</span>
+              {user.permanent_stamina > 0 && <span className="stamina-reserve-desktop">+{user.permanent_stamina}</span>}
+              <span className="stamina-reserve-mobile">永久 {user.permanent_stamina}</span>
             </span>
             <small>{staminaCountdown}</small>
           </span>

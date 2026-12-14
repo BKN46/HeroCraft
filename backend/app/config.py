@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from secrets import token_urlsafe
 
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -60,7 +61,7 @@ class Settings:
         "HEROCRAFT_DATABASE_URL",
         f"sqlite:///{ROOT_DIR / 'data' / 'herocraft.db'}",
     )
-    secret_key: str = os.getenv("HEROCRAFT_SECRET_KEY", "dev-change-me")
+    secret_key: str = os.getenv("HEROCRAFT_SECRET_KEY") or token_urlsafe(32)
     cors_origins: tuple[str, ...] = tuple(
         origin.strip()
         for origin in os.getenv(
@@ -84,7 +85,39 @@ class Settings:
     deepseek_base_url: str = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
     llm_model: str = os.getenv("HEROCRAFT_LLM_MODEL", "deepseek-v4-pro")
     wish_lamp_llm_model: str = os.getenv("HEROCRAFT_WISH_LAMP_LLM_MODEL", "deepseek-v4-pro")
-    llm_mock: bool = _bool_env("HEROCRAFT_LLM_MOCK", not bool(os.getenv("DEEPSEEK_API_KEY")))
+    llm_default_provider: str = os.getenv("HEROCRAFT_LLM_DEFAULT_PROVIDER", "deepseek")
+    qwen_chat_completions_url: str = os.getenv("HEROCRAFT_QWEN_CHAT_COMPLETIONS_URL", "")
+    qwen_api_key: str = os.getenv("HEROCRAFT_QWEN_API_KEY", "")
+    qwen_model: str = os.getenv("HEROCRAFT_QWEN_MODEL", "qwen38")
+    zhipu_chat_completions_url: str = os.getenv(
+        "HEROCRAFT_ZHIPU_CHAT_COMPLETIONS_URL",
+        "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+    )
+    zhipu_api_key: str = os.getenv("HEROCRAFT_ZHIPU_API_KEY", "")
+    zhipu_model: str = os.getenv("HEROCRAFT_ZHIPU_MODEL", "glm-5.3-flash")
+    llm_mock: bool = _bool_env(
+        "HEROCRAFT_LLM_MOCK",
+        not bool(
+            os.getenv("DEEPSEEK_API_KEY")
+            or os.getenv("HEROCRAFT_QWEN_CHAT_COMPLETIONS_URL")
+            or os.getenv("HEROCRAFT_ZHIPU_API_KEY")
+        ),
+    )
+    battle_image_api_key: str = os.getenv("HEROCRAFT_BATTLE_IMAGE_API_KEY", "")
+    battle_image_api_url: str = os.getenv(
+        "HEROCRAFT_BATTLE_IMAGE_API_URL",
+        "https://ark.cn-beijing.volces.com/api/v3/images/generations",
+    )
+    battle_image_model: str = os.getenv("HEROCRAFT_BATTLE_IMAGE_MODEL", "doubao-seedream-5-0-260128")
+    battle_image_size: str = os.getenv("HEROCRAFT_BATTLE_IMAGE_SIZE", "2400x1600")
+    battle_image_storage_dir: str = os.getenv(
+        "HEROCRAFT_BATTLE_IMAGE_STORAGE_DIR",
+        str(ROOT_DIR / "data" / "battle_images"),
+    )
+    battle_image_mock: bool = _bool_env(
+        "HEROCRAFT_BATTLE_IMAGE_MOCK",
+        _bool_env("HEROCRAFT_LLM_MOCK", not bool(os.getenv("DEEPSEEK_API_KEY"))),
+    )
     llm_usage_recording_enabled: bool = _bool_env("HEROCRAFT_LLM_USAGE_RECORDING_ENABLED", True)
     db_pool_size: int = max(1, _int_env("HEROCRAFT_DB_POOL_SIZE", 40))
     db_max_overflow: int = max(0, _int_env("HEROCRAFT_DB_MAX_OVERFLOW", 40))

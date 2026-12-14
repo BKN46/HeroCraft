@@ -25,7 +25,7 @@ from ..services.custom_battle_scenes import (
     restore_custom_scene,
     update_custom_scene,
 )
-from ..services.llm import LLMCustomSceneReviewResult, review_custom_battle_scene
+from ..services.llm import LLMCustomSceneReviewResult, llm_failure_public_message, review_custom_battle_scene
 from ..services.scene_leaderboard import (
     cached_scene_leaderboard_entries,
     current_player_scene_entry,
@@ -78,7 +78,10 @@ async def create_player_battle_scene(
             context={"action": "create"},
         )
     except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail="自定义场景审核暂时失败，请稍后重试") from exc
+        raise HTTPException(
+            status_code=502,
+            detail=llm_failure_public_message(exc, "自定义场景审核暂时失败，请稍后重试"),
+        ) from exc
     assert isinstance(timed.data, LLMCustomSceneReviewResult)
     if not timed.data.approved:
         raise HTTPException(status_code=400, detail=timed.data.reason)
@@ -123,7 +126,10 @@ async def update_player_battle_scene(
             context={"action": "update", "scene_id": scene_id},
         )
     except RuntimeError as exc:
-        raise HTTPException(status_code=502, detail="自定义场景审核暂时失败，请稍后重试") from exc
+        raise HTTPException(
+            status_code=502,
+            detail=llm_failure_public_message(exc, "自定义场景审核暂时失败，请稍后重试"),
+        ) from exc
     assert isinstance(timed.data, LLMCustomSceneReviewResult)
     if not timed.data.approved:
         raise HTTPException(status_code=400, detail=timed.data.reason)

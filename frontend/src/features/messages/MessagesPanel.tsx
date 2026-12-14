@@ -4,7 +4,7 @@ import { EmptyState, LoadingState, errorText } from "../../shared/common";
 import type { Battle, Message, User } from "../../types";
 import { BattleResultDetail } from "../battle/BattlePanel";
 
-export function MessagesPanel({ currentUser }: { currentUser: User }) {
+export function MessagesPanel({ currentUser, onUserChanged }: { currentUser: User; onUserChanged: () => Promise<void> }) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [expandedMessageId, setExpandedMessageId] = useState<number | null>(null);
   const [expandedBattle, setExpandedBattle] = useState<Battle | null>(null);
@@ -94,7 +94,7 @@ export function MessagesPanel({ currentUser }: { currentUser: User }) {
             <small>{new Date(message.created_at).toLocaleString()}</small>
             {expandedMessageId === message.id && expandedBattle && (
               <div className="message-battle-detail">
-                <BattleResultDetail battle={expandedBattle} viewerId={currentUser.id} />
+                <BattleResultDetail battle={expandedBattle} viewerId={currentUser.id} diamonds={currentUser.diamonds} onUserChanged={onUserChanged} />
               </div>
             )}
           </article>

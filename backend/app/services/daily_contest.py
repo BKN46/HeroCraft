@@ -22,6 +22,7 @@ from .llm import (
     LLMDailyContestTheme,
     generate_daily_contest_theme,
     judge_daily_contest_submission,
+    llm_failure_public_message,
 )
 from .language import validate_simplified_chinese_text
 from .metrics import increment
@@ -220,7 +221,10 @@ async def ensure_daily_contest(db: Session, contest_date: date | None = None) ->
             db.rollback()
             increment("daily_contest.theme.errors")
             log_exception_event("daily_contest.theme_failed", exc, contest_date=target_date.isoformat())
-            raise HTTPException(status_code=502, detail="日赛主题生成暂时失败，请稍后重试") from exc
+            raise HTTPException(
+                status_code=502,
+                detail=llm_failure_public_message(exc, "日赛主题生成暂时失败，请稍后重试"),
+            ) from exc
         contest = db.scalar(select(DailyContest).where(DailyContest.contest_date == target_date))
         if contest is not None:
             return contest
@@ -371,7 +375,10 @@ async def submit_daily_contest_object(db: Session, user: User, object_id: int) -
                 db.rollback()
                 increment("daily_contest.submit.errors")
                 log_exception_event("daily_contest.judgment_failed", exc, contest_id=contest_id, object_id=object_id)
-                raise HTTPException(status_code=502, detail="日赛评审暂时失败，请稍后重试") from exc
+                raise HTTPException(
+                    status_code=502,
+                    detail=llm_failure_public_message(exc, "日赛评审暂时失败，请稍后重试"),
+                ) from exc
 
             contest = db.get(DailyContest, contest_id)
             if contest is None:

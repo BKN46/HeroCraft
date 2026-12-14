@@ -5,8 +5,24 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/svg+xml" href="/brand-mark.svg" />
     <title>HeroCraft</title>
+    <style>
+      .shutdown-notice {
+        padding: 12px 18px;
+        border-bottom: 1px solid #e1b87c;
+        background: #fff2d9;
+        color: #513517;
+        text-align: center;
+        line-height: 1.5;
+      }
+      .shutdown-notice p { margin: 4px 0 0; }
+    </style>
   </head>
   <body>
+    <aside class="shutdown-notice" aria-labelledby="shutdown-notice-title">
+      <strong id="shutdown-notice-title">HeroCraft 停服公告</strong>
+      <p>HeroCraft 将于 <time datetime="2026-12-31">2026 年 12 月 31 日</time>（北京时间）停止运营。停服后将无法登录游戏或查看游戏内收藏。</p>
+      <p>如想留念，请在停服前截图保存喜欢的对象和战斗记录。感谢大家一路以来的陪伴与支持。</p>
+    </aside>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

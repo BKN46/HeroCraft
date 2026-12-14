@@ -121,7 +121,7 @@ export function SpeedrunPanel({
 
   const initialIds = useMemo(() => new Set((bootstrap?.initial_objects ?? []).map((object) => object.id)), [bootstrap]);
   const maxSteps = bootstrap?.max_steps ?? 200;
-  const availableStamina = user.stamina + user.stamina_reserve;
+  const availableStamina = user.stamina + user.permanent_stamina;
   const selectedBannedObject = slots.find((object): object is GameObject => Boolean(object?.is_banned));
 
   const knownObjects = useMemo(() => {
