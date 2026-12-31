@@ -52,3 +52,7 @@ LLM 默认使用 mock 模式。真实环境可同时配置 DeepSeek、自部署 
 - [docs/deployment.md](./docs/deployment.md)：本地启动与生产部署。
 - [docs/decisions.md](./docs/decisions.md)：实现决策记录。
 - [docs/runbook.md](./docs/runbook.md)：运行、测试与排障。
+
+## 开源许可证
+
+HeroCraft 源代码采用 GNU General Public License 第 3 版（仅此版本，`GPL-3.0-only`），完整条款见 [LICENSE](./LICENSE)。
